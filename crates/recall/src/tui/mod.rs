@@ -2,9 +2,10 @@
 //!
 //! The reducer in [`app`] is pure. This module owns the event loop: it draws,
 //! polls for input, dispatches ticks only while something animates and
-//! executes the effects the reducer returns. Network calls run on a worker
-//! thread that feeds a bounded channel; the UI thread never blocks on the
-//! network and never loses streamed content.
+//! executes the effects the reducer returns. Network calls run as tasks on one
+//! shared Tokio runtime owned here - never in the renderer - and feed a
+//! bounded async channel. Cancellation is per request generation, so a
+//! cancelled request can never block or corrupt the next one.
 
 pub mod app;
 pub mod commands;
@@ -18,24 +19,23 @@ pub mod terminal;
 pub mod text;
 pub mod theme;
 
+use crate::async_transport::{AsyncSubqTransport, StreamEvent, TimeoutPolicy};
 use crate::auth::{AuthState, CredentialStatus, SaveChoice};
-use crate::chat::{ChatTransport, Message, SubqChatTransport};
+use crate::chat::Message;
 use crate::provider::ProviderError;
 use app::{AppEvent, AppState, ChatOutcome, Effect, FailureKind, Screen};
-use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::Arc;
-use std::thread::JoinHandle;
+use std::io;
 use std::time::Instant;
 use theme::Theme;
+use tokio::sync::mpsc::{self as async_mpsc, Receiver as AsyncReceiver, Sender as AsyncSender};
+use tokio::sync::watch;
 
-/// Bounded queue between the worker and the UI. The worker blocks when the
-/// UI is behind, so no streamed text is ever dropped.
+/// Bounded queue between workers and the UI. Senders await capacity, so no
+/// streamed text is ever dropped during normal backpressure.
 pub const EVENT_QUEUE: usize = 1024;
 
-/// Reduced motion is honored from the environment in this PR; a preferences
-/// screen will own it later.
+/// Reduced motion is honored from the environment; a preferences screen will
+/// own it later.
 pub fn reduced_motion() -> bool {
     std::env::var("RECALL_REDUCED_MOTION")
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
@@ -70,111 +70,141 @@ pub fn current_branch() -> Option<String> {
     }
 }
 
-/// Writes streamed text into the event queue instead of the terminal.
-struct ChannelSink {
-    sender: SyncSender<AppEvent>,
+fn failure_kind(error: &ProviderError) -> FailureKind {
+    match error {
+        ProviderError::Unauthorized => FailureKind::Unauthorized,
+        ProviderError::Throttled => FailureKind::Throttled,
+        ProviderError::Timeout => FailureKind::Timeout,
+        ProviderError::Network(_) => FailureKind::Network,
+        ProviderError::ServerError(_) => FailureKind::Server,
+        _ => FailureKind::Other,
+    }
+}
+
+/// Forward stream events to the UI with backpressure that cancellation can
+/// interrupt. Owns one generation's cancellation receiver.
+async fn forward_events(
+    mut events: async_mpsc::Receiver<StreamEvent>,
+    ui: AsyncSender<AppEvent>,
+    mut cancel: watch::Receiver<bool>,
     request_id: u64,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => break,
+            event = events.recv() => match event {
+                Some(StreamEvent::Delta(text)) => {
+                    let event = AppEvent::ChatDelta { request_id, text };
+                    if ui.send(event).await.is_err() { break; }
+                }
+                Some(StreamEvent::Usage(usage)) => {
+                    let event = AppEvent::ChatUsage { request_id, usage };
+                    if ui.send(event).await.is_err() { break; }
+                }
+                None => break,
+            },
+        }
+    }
 }
 
-impl Write for ChannelSink {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let text = String::from_utf8_lossy(buffer).into_owned();
-        // Bounded send: backpressure, never loss.
-        let _ = self.sender.send(AppEvent::ChatDelta {
-            request_id: self.request_id,
-            text,
-        });
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Owns the streaming worker thread and its cancellation flag.
+/// Owns the shared runtime and the cancellation handle of the active request.
+///
+/// Dispatching never joins or waits: the previous generation is signalled and
+/// abandoned, and its tasks end on their own when the request future drops.
 struct Worker {
-    sender: SyncSender<AppEvent>,
-    cancel: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    runtime: Option<tokio::runtime::Runtime>,
+    transport: AsyncSubqTransport,
+    ui: AsyncSender<AppEvent>,
+    cancel: Option<watch::Sender<bool>>,
 }
 
 impl Worker {
-    fn new(sender: SyncSender<AppEvent>) -> Self {
+    fn new(transport: AsyncSubqTransport, ui: AsyncSender<AppEvent>) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a Tokio runtime can be created");
         Self {
-            sender,
-            cancel: Arc::new(AtomicBool::new(false)),
-            handle: None,
+            runtime: Some(runtime),
+            transport,
+            ui,
+            cancel: None,
         }
     }
 
-    /// Run one request on a worker thread. The previous worker must have
-    /// finished (the reducer only sends when no request is active).
     fn dispatch(&mut self, request_id: u64, messages: Vec<Message>, key: Option<String>) {
-        if let Some(handle) = self.handle.take() {
-            // Bounded cleanup: the previous request has already reported a
-            // terminal event, so this join returns immediately.
-            let _ = handle.join();
-        }
-        self.cancel.store(false, Ordering::SeqCst);
-        let cancel = Arc::clone(&self.cancel);
-        let sender = self.sender.clone();
-        self.handle = Some(std::thread::spawn(move || {
-            let started = Instant::now();
-            let mut transport = SubqChatTransport::default_timeout();
-            let mut sink = ChannelSink {
-                sender: sender.clone(),
-                request_id,
-            };
-            let result = transport.send(&messages, key.as_deref(), &cancel, &mut sink);
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            let event = match result {
-                Ok(reply) => AppEvent::ChatFinished {
+        // Cancel the previous generation; never wait for it.
+        self.cancel_active();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.cancel = Some(cancel_tx);
+        let transport = self.transport.clone();
+        let ui = self.ui.clone();
+        self.runtime
+            .as_ref()
+            .expect("runtime lives until drop")
+            .spawn(async move {
+                let (mut event_tx, event_rx) = async_mpsc::channel::<StreamEvent>(256);
+                let forwarder = tokio::spawn(forward_events(
+                    event_rx,
+                    ui.clone(),
+                    cancel_rx.clone(),
                     request_id,
-                    outcome: ChatOutcome::Completed,
-                    usage: reply.usage_nonempty(),
-                    elapsed_ms,
-                },
-                Err(ProviderError::Cancelled) => AppEvent::ChatFinished {
-                    request_id,
-                    outcome: ChatOutcome::Cancelled(app::CancelReason::Superseded),
-                    usage: None,
-                    elapsed_ms,
-                },
-                Err(ProviderError::InvalidDecision(_)) if cancel.load(Ordering::SeqCst) => {
-                    AppEvent::ChatFinished {
+                ));
+                let started = Instant::now();
+                let result = match key {
+                    Some(key) => {
+                        transport
+                            .stream(&messages, &key, cancel_rx, &mut event_tx)
+                            .await
+                    }
+                    None => Err(ProviderError::MissingKey),
+                };
+                drop(event_tx);
+                let _ = forwarder.await;
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let event = match result {
+                    Ok(()) => AppEvent::ChatFinished {
+                        request_id,
+                        outcome: ChatOutcome::Completed,
+                        usage: None,
+                        elapsed_ms,
+                    },
+                    Err(ProviderError::Cancelled) => AppEvent::ChatFinished {
                         request_id,
                         outcome: ChatOutcome::Cancelled(app::CancelReason::Superseded),
                         usage: None,
                         elapsed_ms,
-                    }
-                }
-                Err(error) => {
-                    let kind = match &error {
-                        ProviderError::Unauthorized => FailureKind::Unauthorized,
-                        ProviderError::Throttled => FailureKind::Throttled,
-                        ProviderError::Timeout => FailureKind::Timeout,
-                        ProviderError::Network(_) => FailureKind::Network,
-                        ProviderError::ServerError(_) => FailureKind::Server,
-                        _ => FailureKind::Other,
-                    };
-                    AppEvent::ChatFinished {
+                    },
+                    Err(error) => AppEvent::ChatFinished {
                         request_id,
                         outcome: ChatOutcome::Failed {
                             message: error.to_string(),
-                            kind,
+                            kind: failure_kind(&error),
                         },
                         usage: None,
                         elapsed_ms,
-                    }
-                }
-            };
-            let _ = sender.send(event);
-        }));
+                    },
+                };
+                let _ = ui.send(event).await;
+            });
     }
 
-    fn cancel(&mut self) {
-        self.cancel.store(true, Ordering::SeqCst);
+    fn cancel_active(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(true);
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancel_active();
+        // Bounded shutdown: tasks are cancelled, the wait is capped.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(self.transport.policy.shutdown);
+        }
     }
 }
 
@@ -227,7 +257,7 @@ fn execute(effect: Effect, state: &mut AppState, auth: &mut AuthState, worker: &
             worker.dispatch(request_id, messages, key);
         }
         Effect::CancelRequest { .. } => {
-            worker.cancel();
+            worker.cancel_active();
         }
         Effect::Logout => {
             if let Err(error) = auth.logout() {
@@ -284,18 +314,20 @@ pub fn run(theme: Theme) -> io::Result<()> {
     if auth.key().is_some() {
         app::enter_chat(&mut state);
     }
-    let (sender, receiver) = mpsc::sync_channel::<AppEvent>(EVENT_QUEUE);
-    let mut worker = Worker::new(sender);
+    let (ui_sender, mut ui_receiver) = async_mpsc::channel::<AppEvent>(EVENT_QUEUE);
+    let transport = AsyncSubqTransport::new(TimeoutPolicy::defaults());
+    let mut worker = Worker::new(transport, ui_sender);
     let started = Instant::now();
     let result = event_loop(
         &mut terminal,
         &mut state,
         &mut auth,
         &mut worker,
-        &receiver,
+        &mut ui_receiver,
         &theme,
         started,
     );
+    drop(worker);
     drop(guard);
     result
 }
@@ -306,7 +338,7 @@ fn event_loop(
     state: &mut AppState,
     auth: &mut AuthState,
     worker: &mut Worker,
-    receiver: &Receiver<AppEvent>,
+    receiver: &mut AsyncReceiver<AppEvent>,
     theme: &Theme,
     started: Instant,
 ) -> io::Result<()> {
@@ -314,19 +346,6 @@ fn event_loop(
     let mut cache = render::chat::TranscriptCache::default();
     loop {
         terminal.draw(|frame| render::draw(frame, state, theme, &mut cache))?;
-        // Measurement feedback: the renderer knows the real transcript size,
-        // the reducer needs it to clamp scrolling and anchor the view.
-        if let Some((total_lines, view_height)) = cache.viewport.take() {
-            apply(
-                AppEvent::ViewportInfo {
-                    total_lines,
-                    view_height,
-                },
-                state,
-                auth,
-                worker,
-            );
-        }
         if state.should_quit {
             return Ok(());
         }
@@ -359,17 +378,21 @@ fn event_loop(
 mod tests {
     use super::*;
     use crate::auth::{FakeStore, Secret};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
 
-    fn worker() -> (Worker, Receiver<AppEvent>) {
-        let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE);
-        (Worker::new(sender), receiver)
+    fn worker_with(endpoint: &str) -> (Worker, AsyncReceiver<AppEvent>) {
+        let (ui_sender, ui_receiver) = async_mpsc::channel(EVENT_QUEUE);
+        let transport = AsyncSubqTransport::with_endpoint(endpoint, TimeoutPolicy::fast());
+        (Worker::new(transport, ui_sender), ui_receiver)
     }
 
     #[test]
     fn effects_are_executed_outside_the_reducer() {
         let mut state = AppState::new(true, 100, 30);
         let mut auth = AuthState::with_fake(FakeStore::default(), None);
-        let (mut worker, _receiver) = worker();
+        let (mut worker, _receiver) = worker_with("http://127.0.0.1:1/v1/chat/completions");
         apply(
             AppEvent::Key(app::Key::Char('q')),
             &mut state,
@@ -385,7 +408,7 @@ mod tests {
         state.screen = Screen::Auth;
         state.auth_input.insert("key-123");
         let mut auth = AuthState::with_fake(FakeStore::default(), None);
-        let (mut worker, _receiver) = worker();
+        let (mut worker, _receiver) = worker_with("http://127.0.0.1:1/v1/chat/completions");
         execute(
             Effect::Connect {
                 key: Secret::new("key-123"),
@@ -406,7 +429,7 @@ mod tests {
         let mut state = AppState::new(true, 100, 30);
         state.screen = Screen::Auth;
         let mut auth = AuthState::with_fake(FakeStore::failing(), None);
-        let (mut worker, _receiver) = worker();
+        let (mut worker, _receiver) = worker_with("http://127.0.0.1:1/v1/chat/completions");
         execute(
             Effect::Connect {
                 key: Secret::new("key-123"),
@@ -433,7 +456,7 @@ mod tests {
         state.auth_return = Screen::Chat;
         state.auth_input.insert("key-123");
         let mut auth = AuthState::with_fake(FakeStore::default(), None);
-        let (mut worker, _receiver) = worker();
+        let (mut worker, _receiver) = worker_with("http://127.0.0.1:1/v1/chat/completions");
         execute(
             Effect::Connect {
                 key: Secret::new("key-123"),
@@ -450,7 +473,7 @@ mod tests {
     fn logout_forgets_the_local_credential() {
         let mut state = AppState::new(true, 100, 30);
         let mut auth = AuthState::with_fake(FakeStore::with("k"), None);
-        let (mut worker, _receiver) = worker();
+        let (mut worker, _receiver) = worker_with("http://127.0.0.1:1/v1/chat/completions");
         execute(Effect::Logout, &mut state, &mut auth, &mut worker);
         assert_eq!(auth.key(), None);
         assert!(!state.connection.has_credential);
@@ -476,29 +499,103 @@ mod tests {
         assert!(!parsed("0"));
     }
 
+    /// Minimal HTTP server: one connection whose behavior the test chooses.
+    fn spawn_server(
+        on_connection: impl Fn(std::net::TcpStream) + Send + Sync + 'static,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                std::thread::scope(|scope| {
+                    let behavior = &on_connection;
+                    scope.spawn(move || behavior(stream));
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let mut buffer = [0u8; 8192];
+        let _ = stream.read(&mut buffer);
+    }
+
     #[test]
-    fn worker_streams_deltas_and_a_terminal_event_through_the_queue() {
-        let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE);
-        let mut sink = ChannelSink {
-            sender,
-            request_id: 7,
-        };
-        sink.write_all(b"hello ").expect("write");
-        sink.write_all(b"world").expect("write");
-        assert_eq!(
-            receiver.try_recv().unwrap(),
-            AppEvent::ChatDelta {
-                request_id: 7,
-                text: String::from("hello ")
+    fn cancelled_request_does_not_block_the_next_one() {
+        // Connection 1 streams one frame and then stalls forever.
+        // Connection 2 answers quickly.
+        let (port, _server) = spawn_server(|mut stream| {
+            read_request(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+                  data: {\"choices\":[{\"delta\":{\"content\":\"first \"},\"finish_reason\":null}]}\n\n",
+            );
+            let _ = stream.flush();
+            // Stall: keep the socket open without sending anything else.
+            std::thread::sleep(Duration::from_secs(6));
+        });
+        let (mut worker, mut receiver) =
+            worker_with(&format!("http://127.0.0.1:{port}/v1/chat/completions"));
+        let messages = vec![Message {
+            role: crate::chat::Role::User,
+            content: String::from("hello"),
+        }];
+        worker.dispatch(1, messages.clone(), Some(String::from("test-key")));
+
+        // Wait briefly for the first delta to prove request A is streaming.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_a_delta = false;
+        while Instant::now() < deadline && !saw_a_delta {
+            while let Ok(event) = receiver.try_recv() {
+                if matches!(&event, AppEvent::ChatDelta { request_id: 1, .. }) {
+                    saw_a_delta = true;
+                }
             }
-        );
-        assert_eq!(
-            receiver.try_recv().unwrap(),
-            AppEvent::ChatDelta {
-                request_id: 7,
-                text: String::from("world")
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_a_delta, "request A started streaming");
+
+        // Cancel A and immediately submit B.
+        worker.cancel_active();
+        let started = Instant::now();
+        worker.dispatch(2, messages, Some(String::from("test-key")));
+
+        // B must proceed; with the old blocking join this waited for A's stall.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut b_finished = false;
+        while Instant::now() < deadline && !b_finished {
+            while let Ok(event) = receiver.try_recv() {
+                if matches!(&event, AppEvent::ChatFinished { request_id: 2, .. }) {
+                    b_finished = true;
+                }
             }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(b_finished, "request B finished without waiting for A");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "B latency was bounded"
         );
-        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn cancellation_is_per_generation() {
+        let (ui_sender, _receiver) = async_mpsc::channel(EVENT_QUEUE);
+        let transport = AsyncSubqTransport::with_endpoint(
+            "http://127.0.0.1:1/v1/chat/completions",
+            TimeoutPolicy::fast(),
+        );
+        let mut worker = Worker::new(transport, ui_sender);
+        let (first_tx, first_rx) = watch::channel(false);
+        worker.cancel = Some(first_tx);
+        worker.cancel_active();
+        assert!(*first_rx.borrow(), "the first generation is cancelled");
+        let (second_tx, second_rx) = watch::channel(false);
+        worker.cancel = Some(second_tx);
+        assert!(!*second_rx.borrow(), "a new generation starts uncancelled");
     }
 }
