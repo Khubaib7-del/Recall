@@ -153,6 +153,10 @@ $vy = ($ys | Measure-Object -Minimum).Minimum - 2
 $vw = (($xs | Measure-Object -Maximum).Maximum + 2) - $vx
 $vh = (($ys | Measure-Object -Maximum).Maximum + 2) - $vy
 
+# Supersampling factor: coverage and color are averaged over SxS subpixels
+# per terminal pixel, which removes point-sampling aliasing on ribbon edges.
+$S = 4
+
 function Render-Grid([int]$cols) {
     $rows = [int]([Math]::Round($cols * $vh / $vw / 2) * 2)   # even: half-block rows
     $canvas = New-Object 'object[,]' $rows, $cols
@@ -160,40 +164,51 @@ function Render-Grid([int]$cols) {
 
 
 
-    # Paint in SVG document order: later shapes win.
+    # Paint in SVG document order: later shapes win. Each terminal pixel is
+    # the average of SxS subpixels (area-based downsampling).
     foreach ($shape in $shapes) {
-        $coverage = Rasterize-Polygons $shape.polygons $rows $cols $vx $vy $vw $vh
+        $coverage = Rasterize-Polygons $shape.polygons ($rows * $S) ($cols * $S) $vx $vy $vw $vh
         $stops = switch ($shape.fill) { 'return' { $returnStops } 'silk' { $silkStops } 'edge' { $edgeStops } }
         for ($r = 0; $r -lt $rows; $r++) {
             for ($c = 0; $c -lt $cols; $c++) {
-                if (-not $coverage[$r, $c]) { continue }
-                $px = $vx + ($c + 0.5) * $vw / $cols
-                $py = $vy + ($r + 0.5) * $vh / $rows
-                if ($shape.fill -eq 'edge') {
-                    $ex = @(); $ey = @()
-                    foreach ($poly in $shape.polygons) { foreach ($point in $poly) { $ex += $point[0]; $ey += $point[1] } }
-                    $x0 = ($ex | Measure-Object -Minimum).Minimum
-                    $x1 = ($ex | Measure-Object -Maximum).Maximum
-                    $midY = (($ey | Measure-Object -Minimum).Minimum + ($ey | Measure-Object -Maximum).Maximum) / 2
-                    $color = Gradient-Sample $stops @($x0, $midY) @($x1, $midY) $px $py
-                } else {
-                    $color = switch ($shape.fill) {
-                        'return' { Gradient-Sample $stops @(37, 126) @(130, 77) $px $py }
-                        'silk' { Gradient-Sample $stops @(59, 145) @(108, 60) $px $py }
+                $hits = 0
+                $sumR = 0.0; $sumG = 0.0; $sumB = 0.0; $sumA = 0.0
+                for ($sy = 0; $sy -lt $S; $sy++) {
+                    for ($sx = 0; $sx -lt $S; $sx++) {
+                        if (-not $coverage[($r * $S + $sy), ($c * $S + $sx)]) { continue }
+                        $hits++
+                        $px = $vx + ($c + ($sx + 0.5) / $S) * $vw / $cols
+                        $py = $vy + ($r + ($sy + 0.5) / $S) * $vh / $rows
+                        if ($shape.fill -eq 'edge') {
+                            $ex = @(); $ey = @()
+                            foreach ($poly in $shape.polygons) { foreach ($point in $poly) { $ex += $point[0]; $ey += $point[1] } }
+                            $x0 = ($ex | Measure-Object -Minimum).Minimum
+                            $x1 = ($ex | Measure-Object -Maximum).Maximum
+                            $midY = (($ey | Measure-Object -Minimum).Minimum + ($ey | Measure-Object -Maximum).Maximum) / 2
+                            $color = Gradient-Sample $stops @($x0, $midY) @($x1, $midY) $px $py
+                        } else {
+                            $color = switch ($shape.fill) {
+                                'return' { Gradient-Sample $stops @(37, 126) @(130, 77) $px $py }
+                                'silk' { Gradient-Sample $stops @(59, 145) @(108, 60) $px $py }
+                            }
+                        }
+                        $sumR += $color[0]; $sumG += $color[1]; $sumB += $color[2]; $sumA += $color[3]
                     }
                 }
-                $alpha = $color[3]
+                if ($hits -eq 0) { continue }
+                # Area coverage drives alpha; averaged color avoids edge fringes.
+                $alpha = $sumA / ($S * $S)
+                $average = @(($sumR / $hits), ($sumG / $hits), ($sumB / $hits))
                 $background = $canvas[$r, $c]
                 $canvas[$r, $c] = @(
-                    [int]($color[0] * $alpha + $background[0] * (1 - $alpha)),
-                    [int]($color[1] * $alpha + $background[1] * (1 - $alpha)),
-                    [int]($color[2] * $alpha + $background[2] * (1 - $alpha))
+                    [int]($average[0] * $alpha + $background[0] * (1 - $alpha)),
+                    [int]($average[1] * $alpha + $background[1] * (1 - $alpha)),
+                    [int]($average[2] * $alpha + $background[2] * (1 - $alpha))
                 )
             }
         }
     }
-    return @{ pixels = $canvas; rows = $rows; cols = $cols }
-}
+    return @{ pixels = $canvas; rows = $rows; cols = $cols }}
 
 function Quantize($grid) {
     $rows = $grid.rows; $cols = $grid.cols; $pixels = $grid.pixels
