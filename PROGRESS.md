@@ -3,6 +3,22 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-12 · TUI launch and readability fixes
+
+- **Status:** PR open for owner review on `fix/tui-launch-and-contrast`.
+- **Observed:** the terminal screenshot showed the subtitle, hint and offline
+  demo report nearly invisible (Slate is a surface color, not text), the
+  launch reveal jumped in three stages over 600 ms, and the title crowded the
+  first option.
+- **Done:** added readable `text` and `muted` tokens; smoothed the reveal to
+  ten eased stages over 800 ms plus a 400 ms hold before advancing; added
+  one row of separation between title, options and the report panel; added
+  mouse hover feedback.
+- **Evidence:** fmt, Clippy `-D warnings` and the suite pass locally (176
+  tests: 172 unit, 4 CLI). Screens verified with TestBackend; no real
+  terminal recording available here.
+- **Next:** owner review; then PR B (auth screen).
+
 ## 2026-12-12 · TUI foundation (PR A)
 
 - **Status:** PR open for owner review on `feat/tui-foundation`.
