@@ -14,6 +14,10 @@ pub struct Theme {
     pub iris: Color,
     pub mint: Color,
     pub rose: Color,
+    /// Primary readable text on the Ink background.
+    pub text: Color,
+    /// Secondary text; still readable, unlike Slate which is a surface.
+    pub muted: Color,
     /// True when colors were reduced for a limited or monochrome terminal.
     pub limited: bool,
 }
@@ -28,6 +32,8 @@ impl Theme {
             iris: Color::Rgb(0xB6, 0x9A, 0xFF),
             mint: Color::Rgb(0x66, 0xDF, 0xBB),
             rose: Color::Rgb(0xFF, 0x74, 0x8C),
+            text: Color::Rgb(0xE9, 0xE4, 0xF2),
+            muted: Color::Rgb(0x9A, 0x92, 0xA8),
             limited: false,
         }
     }
@@ -41,6 +47,8 @@ impl Theme {
             iris: Color::LightMagenta,
             mint: Color::LightGreen,
             rose: Color::Red,
+            text: Color::White,
+            muted: Color::Gray,
             limited: true,
         }
     }
@@ -55,6 +63,8 @@ impl Theme {
             iris: Color::Reset,
             mint: Color::Reset,
             rose: Color::Reset,
+            text: Color::Reset,
+            muted: Color::Reset,
             limited: true,
         }
     }
@@ -105,6 +115,19 @@ mod tests {
         assert_eq!(theme.iris, Color::Rgb(0xB6, 0x9A, 0xFF));
         assert_eq!(theme.mint, Color::Rgb(0x66, 0xDF, 0xBB));
         assert_eq!(theme.rose, Color::Rgb(0xFF, 0x74, 0x8C));
+    }
+
+    #[test]
+    fn text_is_brighter_than_surface_for_readability() {
+        let theme = Theme::graphite();
+        let luminance = |color: Color| match color {
+            Color::Rgb(r, g, b) => {
+                0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)
+            }
+            _ => 0.0,
+        };
+        assert!(luminance(theme.text) > luminance(theme.ink) + 100.0);
+        assert!(luminance(theme.muted) > luminance(theme.slate) + 50.0);
     }
 
     #[test]

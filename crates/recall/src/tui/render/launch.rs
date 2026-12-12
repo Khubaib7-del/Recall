@@ -1,4 +1,4 @@
-//! Launch screen: the rope mark reveals in ~600 ms and is skippable.
+//! Launch screen: the rope mark reveals smoothly and is skippable.
 
 use crate::tui::app::AppState;
 use crate::tui::logo;
@@ -8,15 +8,6 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-
-/// Fraction of the rope visible at each reveal stage.
-pub fn reveal_fraction(stage: usize) -> f32 {
-    match stage {
-        0 => 0.3,
-        1 => 0.6,
-        _ => 1.0,
-    }
-}
 
 /// Truncate each art line to its first `fraction` of columns.
 fn revealed(lines: Vec<Line<'static>>, fraction: f32) -> Vec<Line<'static>> {
@@ -31,8 +22,7 @@ fn revealed(lines: Vec<Line<'static>>, fraction: f32) -> Vec<Line<'static>> {
 
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     let area = frame.area();
-    let stage = state.reveal_stage();
-    let art = revealed(logo::rope_lines(theme), reveal_fraction(stage));
+    let art = revealed(logo::rope_lines(theme), state.reveal_fraction());
     let art_height = art.len() as u16;
     let art_width = 22u16.min(area.width);
     let top = area.height.saturating_sub(art_height + 3) / 2;
@@ -44,7 +34,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     };
     frame.render_widget(Paragraph::new(art), art_area);
 
-    if stage >= 3 {
+    if state.reveal_fraction() >= 1.0 {
         let word_area = Rect {
             x: area.x,
             y: top + art_height,
@@ -64,7 +54,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             "coding agents with project memory",
-            Style::default().fg(theme.slate),
+            Style::default().fg(theme.muted),
         )))
         .alignment(Alignment::Center),
         caption_area,
@@ -93,12 +83,12 @@ mod tests {
 
     #[test]
     fn stages_reveal_more_of_the_mark() {
-        assert!(reveal_fraction(0) < reveal_fraction(1));
-        assert!(reveal_fraction(1) < reveal_fraction(2));
-        assert_eq!(reveal_fraction(2), reveal_fraction(3));
+        let mut state = AppState::new(false, 100, 30);
+        let early_fraction = state.reveal_fraction();
         let lines = rope_lines_for_test();
-        let early = revealed(lines.clone(), reveal_fraction(0));
-        let full = revealed(lines, reveal_fraction(3));
+        let early = revealed(lines.clone(), early_fraction);
+        state.elapsed_ms = crate::tui::app::REVEAL_TOTAL_MS;
+        let full = revealed(lines, state.reveal_fraction());
         assert!(early[1].spans.len() < full[1].spans.len());
     }
 
@@ -114,7 +104,7 @@ mod tests {
             !early.contains("Recall"),
             "no wordmark before the reveal completes"
         );
-        state.elapsed_ms = 600;
+        state.elapsed_ms = crate::tui::app::REVEAL_TOTAL_MS;
         let late = render(&state);
         assert!(late.contains("Recall"));
     }

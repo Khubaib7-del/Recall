@@ -13,8 +13,14 @@ pub enum Screen {
     Welcome,
 }
 
-/// The reveal stages of the launch animation, in milliseconds.
-pub const REVEAL_STAGE_MS: [u64; 3] = [180, 360, 600];
+/// Duration of one reveal step.
+pub const REVEAL_STEP_MS: u64 = 80;
+/// Number of reveal steps before the mark is complete.
+pub const REVEAL_STAGES: usize = 10;
+/// Hold on the completed mark before moving on.
+pub const REVEAL_HOLD_MS: u64 = 400;
+/// Total launch duration: steps plus hold.
+pub const REVEAL_TOTAL_MS: u64 = REVEAL_STEP_MS * REVEAL_STAGES as u64 + REVEAL_HOLD_MS;
 
 pub const WELCOME_OPTIONS: [&str; 3] = ["Connect SubQ", "Explore offline demo", "Quit"];
 
@@ -47,6 +53,10 @@ pub enum AppEvent {
         row: u16,
         pressed: bool,
     },
+    MouseMove {
+        column: u16,
+        row: u16,
+    },
     Paste(String),
     Resize {
         width: u16,
@@ -69,6 +79,7 @@ pub struct AppState {
     pub elapsed_ms: u64,
     pub reduced_motion: bool,
     pub selected: usize,
+    pub hover: Option<usize>,
     pub width: u16,
     pub height: u16,
     pub notice: Option<String>,
@@ -88,6 +99,7 @@ impl AppState {
             elapsed_ms: 0,
             reduced_motion,
             selected: 0,
+            hover: None,
             width,
             height,
             notice: None,
@@ -95,20 +107,24 @@ impl AppState {
         }
     }
 
-    /// 0..=3; 3 means the reveal is complete.
+    /// 0..=REVEAL_STAGES; the final value means the reveal is complete.
     pub fn reveal_stage(&self) -> usize {
         if self.reduced_motion {
-            return 3;
+            return REVEAL_STAGES;
         }
-        REVEAL_STAGE_MS
-            .iter()
-            .filter(|stage| self.elapsed_ms >= **stage)
-            .count()
+        ((self.elapsed_ms / REVEAL_STEP_MS) as usize).min(REVEAL_STAGES)
+    }
+
+    /// Fraction of the mark revealed, eased out so the rope settles instead
+    /// of stopping abruptly.
+    pub fn reveal_fraction(&self) -> f32 {
+        let linear = self.reveal_stage() as f32 / REVEAL_STAGES as f32;
+        1.0 - (1.0 - linear).powi(3)
     }
 
     /// Whether the loop must keep ticking (animation in flight).
     pub fn needs_animation(&self) -> bool {
-        self.screen == Screen::Launch && self.reveal_stage() < 3
+        self.screen == Screen::Launch && !self.reduced_motion && self.elapsed_ms < REVEAL_TOTAL_MS
     }
 }
 
@@ -126,12 +142,18 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
         }
         AppEvent::Tick { elapsed_ms } => {
             state.elapsed_ms = elapsed_ms;
-            if state.screen == Screen::Launch && state.reveal_stage() >= 3 {
+            if state.screen == Screen::Launch && state.elapsed_ms >= REVEAL_TOTAL_MS {
                 enter_welcome(state);
             }
             Vec::new()
         }
         AppEvent::Paste(_) => Vec::new(),
+        AppEvent::MouseMove { column, row } => {
+            if state.screen == Screen::Welcome {
+                state.hover = layout::welcome_option_at(state.width, state.height, column, row);
+            }
+            Vec::new()
+        }
         AppEvent::Mouse {
             column,
             row,
@@ -153,7 +175,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
         AppEvent::Key(key) => match state.screen {
             Screen::Launch => {
                 // Any key skips the reveal.
-                state.elapsed_ms = state.elapsed_ms.max(REVEAL_STAGE_MS[2]);
+                state.elapsed_ms = state.elapsed_ms.max(REVEAL_TOTAL_MS);
                 enter_welcome(state);
                 Vec::new()
             }
@@ -196,19 +218,41 @@ mod tests {
     }
 
     #[test]
-    fn launch_advances_through_stages_and_auto_enters_welcome() {
+    fn launch_advances_smoothly_and_auto_enters_welcome() {
         let mut app = state();
         assert_eq!(app.reveal_stage(), 0);
         assert!(app.needs_animation());
-        reduce(&mut app, AppEvent::Tick { elapsed_ms: 180 });
-        assert_eq!(app.reveal_stage(), 1);
+        reduce(
+            &mut app,
+            AppEvent::Tick {
+                elapsed_ms: REVEAL_STEP_MS * 5,
+            },
+        );
+        assert_eq!(app.reveal_stage(), 5);
+        assert!(app.reveal_fraction() > 0.5, "eased fraction runs ahead");
         assert_eq!(app.screen, Screen::Launch);
-        reduce(&mut app, AppEvent::Tick { elapsed_ms: 360 });
-        assert_eq!(app.reveal_stage(), 2);
-        reduce(&mut app, AppEvent::Tick { elapsed_ms: 600 });
-        assert_eq!(app.reveal_stage(), 3);
+        reduce(
+            &mut app,
+            AppEvent::Tick {
+                elapsed_ms: REVEAL_TOTAL_MS,
+            },
+        );
+        assert_eq!(app.reveal_stage(), REVEAL_STAGES);
         assert_eq!(app.screen, Screen::Welcome);
         assert!(!app.needs_animation());
+    }
+
+    #[test]
+    fn reveal_fraction_is_monotonic_and_capped() {
+        let mut app = state();
+        let mut previous = app.reveal_fraction();
+        for step in 1..=12u64 {
+            app.elapsed_ms = step * REVEAL_STEP_MS;
+            let current = app.reveal_fraction();
+            assert!(current >= previous);
+            previous = current;
+        }
+        assert_eq!(previous, 1.0);
     }
 
     #[test]
@@ -221,7 +265,7 @@ mod tests {
     #[test]
     fn reduced_motion_starts_revealed() {
         let app = AppState::new(true, 100, 30);
-        assert_eq!(app.reveal_stage(), 3);
+        assert_eq!(app.reveal_stage(), REVEAL_STAGES);
         assert_eq!(app.screen, Screen::Welcome);
         assert!(!app.needs_animation());
     }
@@ -312,6 +356,23 @@ mod tests {
         );
         assert!(effects.is_empty());
         assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn mouse_move_tracks_hover() {
+        let mut app = state();
+        app.screen = Screen::Welcome;
+        let rect = layout::welcome_option_rects(app.width, app.height)[1];
+        reduce(
+            &mut app,
+            AppEvent::MouseMove {
+                column: rect.x,
+                row: rect.y,
+            },
+        );
+        assert_eq!(app.hover, Some(1));
+        reduce(&mut app, AppEvent::MouseMove { column: 0, row: 0 });
+        assert_eq!(app.hover, None);
     }
 
     #[test]

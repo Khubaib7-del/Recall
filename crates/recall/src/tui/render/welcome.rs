@@ -1,6 +1,6 @@
 //! Welcome screen: connect, explore offline, or quit.
 
-use crate::tui::app::{AppState, WELCOME_OPTIONS};
+use crate::tui::app::AppState;
 use crate::tui::layout;
 use crate::tui::theme::{space, Theme};
 use ratatui::layout::{Alignment, Rect};
@@ -9,16 +9,18 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
-fn option_style(theme: &Theme, index: usize, selected: bool) -> Style {
+fn option_style(theme: &Theme, index: usize, selected: bool, hovered: bool) -> Style {
     if selected {
         Style::default()
             .fg(theme.ink)
             .bg(theme.peach)
             .add_modifier(Modifier::BOLD)
+    } else if hovered {
+        Style::default().fg(theme.ink).bg(theme.iris)
     } else if index == 1 {
-        Style::default().fg(theme.peach).bg(theme.slate)
+        Style::default().fg(theme.text).bg(theme.slate)
     } else {
-        Style::default().fg(theme.peach)
+        Style::default().fg(theme.text)
     }
 }
 
@@ -38,7 +40,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         x: area.x,
         y: title_row,
         width: area.width,
-        height: 2,
+        height: 3,
     };
     let title = vec![
         Line::from(Span::styled(
@@ -49,8 +51,9 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         )),
         Line::from(Span::styled(
             "a coding agent with project memory",
-            Style::default().fg(theme.slate),
+            Style::default().fg(theme.muted),
         )),
+        Line::from(""),
     ];
     frame.render_widget(
         Paragraph::new(title).alignment(Alignment::Center),
@@ -62,6 +65,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         .enumerate()
     {
         let selected = index == state.selected;
+        let hovered = state.hover == Some(index);
         let label = format!(
             "{:<width$}",
             option_label(index),
@@ -70,7 +74,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 label,
-                option_style(theme, index, selected),
+                option_style(theme, index, selected, hovered),
             ))),
             rect,
         );
@@ -84,7 +88,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         x: area.x + space::LG,
         y: options_bottom + space::SM,
         width: area.width.saturating_sub(2 * space::LG),
-        height: area.height.saturating_sub(options_bottom + space::SM),
+        height: area.height.saturating_sub(options_bottom + space::SM + 1),
     };
     let mut lines = Vec::new();
     if let Some(notice) = &state.notice {
@@ -101,7 +105,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         for row in report.lines() {
             lines.push(Line::from(Span::styled(
                 row.to_string(),
-                Style::default().fg(theme.slate),
+                Style::default().fg(theme.text),
             )));
         }
     }
@@ -123,12 +127,11 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             "↑/↓ move · Enter select · click an option · q quit",
-            Style::default().fg(theme.slate),
+            Style::default().fg(theme.muted),
         )))
         .alignment(Alignment::Center),
         hint,
     );
-    let _ = WELCOME_OPTIONS;
 }
 
 #[cfg(test)]
@@ -187,5 +190,24 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("Sign-in arrives in PR B."));
         assert!(screen.contains("accepted 3/5"));
+    }
+
+    #[test]
+    fn hovered_option_is_styled_differently_from_plain() {
+        let theme = Theme::graphite();
+        let plain = option_style(&theme, 0, false, false);
+        let hovered = option_style(&theme, 0, false, true);
+        let selected = option_style(&theme, 0, true, false);
+        assert_ne!(plain, hovered);
+        assert_ne!(hovered, selected);
+    }
+
+    #[test]
+    fn body_text_is_readable_not_surface_colored() {
+        let theme = Theme::graphite();
+        for index in 0..3 {
+            let style = option_style(&theme, index, false, false);
+            assert_ne!(style.fg, Some(theme.slate), "slate is a surface, not text");
+        }
     }
 }

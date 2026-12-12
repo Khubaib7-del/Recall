@@ -8,9 +8,10 @@ use ratatui::layout::Rect;
 pub const WELCOME_OPTION_WIDTH: u16 = 40;
 pub const WELCOME_OPTION_GAP: u16 = 1;
 
-/// Vertical space the welcome block needs (title lines plus options).
+/// Vertical space the welcome block needs: title, subtitle, one blank row,
+/// then the three options.
 pub fn welcome_block_height() -> u16 {
-    2 + 3 + (2 * WELCOME_OPTION_GAP)
+    3 + 3 + (2 * WELCOME_OPTION_GAP)
 }
 
 /// One row per option, stacked with a one-row gap, centered horizontally.
@@ -22,7 +23,7 @@ pub fn welcome_option_rects(width: u16, height: u16) -> Vec<Rect> {
     (0..3)
         .map(|index| Rect {
             x,
-            y: top + 2 + index * (1 + WELCOME_OPTION_GAP),
+            y: top + 3 + index * (1 + WELCOME_OPTION_GAP),
             width: option_width,
             height: 1,
         })
