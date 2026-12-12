@@ -8,7 +8,7 @@ use recall::workspace::orion_workspace;
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: recall <demo|decide|run|replay|--version>
+const USAGE: &str = "usage: recall <demo|decide|run|replay|compare|journal|--version>
 
   demo                        offline fixture report (no network)
   decide --case A|B|C [mode]  one decision request for a fixture case
@@ -18,7 +18,9 @@ const USAGE: &str = "usage: recall <demo|decide|run|replay|--version>
   run --case A|B|C [mode]     full edit loop, saved under runs/
         --offline           scripted transport (default; no network)
         --live              call the SubQ API (requires SUBQ_API_KEY)
-  replay <run-id>             print a saved run record (no network)";
+  replay <run-id>             print a saved run record (no network)
+  compare [--offline]         three-arm comparison, saved under runs/
+  journal                     recovery demo: crash, reopen, recover once";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -30,6 +32,8 @@ fn main() -> ExitCode {
         Some("decide") => decide(&args[1..]),
         Some("run") => run(&args[1..]),
         Some("replay") => replay(&args[1..]),
+        Some("compare") => compare(),
+        Some("journal") => journal_demo(),
         Some("--version") | Some("-V") => {
             println!("recall {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -191,6 +195,126 @@ fn replay(args: &[String]) -> ExitCode {
         }
         Err(error) => {
             eprintln!("could not replay {run_id:?}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn compare() -> ExitCode {
+    use recall::arms::Arm;
+    use recall::comparison::{ablate, run_comparison};
+    use recall::snapshot::synthetic_orion_snapshot;
+    use recall::transport::{FakeTransport, Step};
+
+    let snapshot = synthetic_orion_snapshot();
+    let case = CaseId::A;
+    let mut transports = |arm: Arm| -> Box<dyn recall::transport::Transport> {
+        let content = match arm {
+            // Scripted stand-ins: correct for the evidence-rich arms, wrong
+            // for recent history, which never sees the exception context.
+            Arm::RecentHistory => {
+                r#"{"action":"reuse","candidate":"c2","question":null,"evidence":["S05"],"competing_interpretation":null,"separating_input":null,"change":null}"#
+            }
+            _ => {
+                r#"{"action":"reuse","candidate":"c1","question":null,"evidence":["S01","S06","S07"],"competing_interpretation":null,"separating_input":null,"change":null}"#
+            }
+        };
+        Box::new(FakeTransport::new(vec![Step::success(content)]))
+    };
+    let mut record = run_comparison(case, &snapshot, "offline-scripted", 4, &mut transports);
+
+    let full_decision = record
+        .arms
+        .iter()
+        .find(|arm| arm.arm == Arm::FullContext)
+        .and_then(|arm| arm.decision.clone());
+    let mut attempts = 0;
+    let mut ablation_transport = || -> Box<dyn recall::transport::Transport> {
+        attempts += 1;
+        let content = if attempts == 1 {
+            r#"{"action":"reuse","candidate":"c2","question":null,"evidence":["S01","S14"],"competing_interpretation":null,"separating_input":null,"change":null}"#
+        } else {
+            r#"{"action":"reuse","candidate":"c1","question":null,"evidence":["S01","S06"],"competing_interpretation":null,"separating_input":null,"change":null}"#
+        };
+        Box::new(FakeTransport::new(vec![Step::success(content)]))
+    };
+    record.ablation = Some(ablate(
+        case,
+        &snapshot,
+        "S06",
+        full_decision,
+        &mut ablation_transport,
+    ));
+
+    let runs = Path::new("runs");
+    let json_id = format!(
+        "comparison-{}-{}",
+        record.mode,
+        &record.snapshot_digest[..8]
+    );
+    if let Err(error) = std::fs::create_dir_all(runs) {
+        eprintln!("could not create runs/: {error}");
+        return ExitCode::FAILURE;
+    }
+    let _ = std::fs::write(runs.join(format!("{json_id}.json")), record.to_json());
+    let _ = std::fs::write(
+        runs.join(format!("{json_id}.scorecard.md")),
+        record.to_markdown(),
+    );
+    println!("{}", record.to_markdown());
+    println!("saved: runs/{json_id}.json and runs/{json_id}.scorecard.md");
+    ExitCode::SUCCESS
+}
+
+fn journal_demo() -> ExitCode {
+    use recall::journal::{Journal, MockWorker, OperationState, Recovery, WorkerOutcome};
+
+    let path =
+        std::env::temp_dir().join(format!("recall-journal-demo-{}.json", std::process::id()));
+    std::fs::remove_file(&path).ok();
+    let worker = MockWorker::new(WorkerOutcome::CrashBeforeReceipt);
+    let mut journal = match Journal::open(&path) {
+        Ok(journal) => journal,
+        Err(error) => {
+            eprintln!("journal error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(error) = journal
+        .record_intent("op-demo", "args-demo")
+        .and_then(|_| worker.dispatch(&mut journal, "op-demo"))
+    {
+        eprintln!("dispatch error: {error}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "dispatched once, observer interrupted, journal state: {}",
+        journal.get("op-demo").unwrap().state.label()
+    );
+
+    let mut reopened = match Journal::open(&path) {
+        Ok(journal) => journal,
+        Err(error) => {
+            eprintln!("journal error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let recovery = reopened.recover("op-demo", &worker);
+    let state = reopened.get("op-demo").unwrap().state;
+    std::fs::remove_file(&path).ok();
+    match recovery {
+        Recovery::Completed(receipt) => {
+            println!("recovered receipt {receipt} without re-execution");
+            println!("worker executions: {}", worker.executions());
+            println!("final journal state: {}", state.label());
+            if state == OperationState::Succeeded && worker.executions() == 1 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        other => {
+            eprintln!("unexpected recovery: {other:?}");
             ExitCode::FAILURE
         }
     }

@@ -15,6 +15,9 @@
 # Generated run records and replays
 /runs/
 
+# Fetched snapshot content (pinned manifests are committed, content is not)
+/snapshots/cache/
+
 # OS noise
 .DS_Store
 Thumbs.db

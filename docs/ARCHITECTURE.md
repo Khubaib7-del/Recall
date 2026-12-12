@@ -19,7 +19,11 @@ crates/recall/
   src/harness.rs trusted test harness over the fixed interval table
   src/atlas.rs    evidence record with citation-to-span resolution
   src/run.rs      observe/decide/edit/verify/repair loop and saved run records
-  src/main.rs     `recall demo|decide|run|replay` CLI
+  src/snapshot.rs frozen source snapshots with manifest digests and provenance
+  src/arms.rs     recent-history, retrieval (BM25 + symbols + renames) and full arms
+  src/comparison.rs three-arm scoring, tie detection, ablation and scorecard
+  src/journal.rs  durable operation journal, recovery and evidence invalidation
+  src/main.rs     `recall demo|decide|run|replay|compare|journal` CLI
   tests/cli.rs    end-to-end binary checks
 ```
 

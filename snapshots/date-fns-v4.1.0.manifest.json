@@ -1,0 +1,18 @@
+{
+  "name": "date-fns v4.1.0 day-count sources",
+  "repository": "https://github.com/date-fns/date-fns",
+  "revision": "v4.1.0",
+  "license": "MIT",
+  "provenance": "Files fetched from raw.githubusercontent.com at tag v4.1.0; hashes are SHA-256 of the exact served bytes.",
+  "fetch": "scripts/fetch-snapshot.ps1",
+  "files": [
+    { "path": "LICENSE.md", "sha256": "8d3951c38967b964b1fe259bfd200c2647cc04c858b55a4414e3122a60f1ef4b", "bytes": 1117 },
+    { "path": "src/differenceInDays/index.ts", "sha256": "964543fa59ad2cbb36dd6e3658ac6cfbf3f7cbd8bc351d0527d4a54db29f2c15", "bytes": 3701 },
+    { "path": "src/differenceInDays/test.ts", "sha256": "783cdfe4ade5ab8160bd450984e5323d83d0d9b64f67e79910da50472753f761", "bytes": 9575 },
+    { "path": "src/differenceInCalendarDays/index.ts", "sha256": "dd348623e79a2d853d97a1e3a0e76d50f8132a9708a1fd92fbf01efdbbd6b8c1", "bytes": 2297 },
+    { "path": "src/differenceInCalendarDays/test.ts", "sha256": "082fc694d9b8c3a56ba3475d18b982ecf246930fd20cfd875c626f2b1842e5f9", "bytes": 10405 },
+    { "path": "src/startOfDay/index.ts", "sha256": "57a1a6efbd47ef63484909c9e685c11477d311d374edc2de264b8743b0449408", "bytes": 1373 },
+    { "path": "src/toDate/index.ts", "sha256": "1ce328da42e0c6c3258b0253ff434306e8980789a4879415f4a687f7e239d9b6", "bytes": 1943 },
+    { "path": "src/constants/index.ts", "sha256": "aea1c60f9bdb446d9acc2099e4eecba797238925873cb654dae7f37dd7e19f47", "bytes": 4278 }
+  ]
+}
