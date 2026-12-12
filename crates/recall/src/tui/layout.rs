@@ -234,6 +234,92 @@ pub fn offline_control_at(
     }
     None
 }
+/// Composer grows with content up to this many rows.
+pub const COMPOSER_MAX_ROWS: u16 = 5;
+
+/// Rows available to the composer for `lines` lines of text.
+pub fn composer_rows(lines: u16) -> u16 {
+    lines.clamp(1, COMPOSER_MAX_ROWS)
+}
+
+/// Transcript area: below the header, above the status, composer and footer.
+pub fn chat_transcript_rect(width: u16, height: u16, composer_lines: u16) -> Rect {
+    let composer = composer_rows(composer_lines);
+    let bottom = 1 + composer + 2; // footer + composer + status + gap
+    Rect {
+        x: 0,
+        y: 1,
+        width,
+        height: height.saturating_sub(1 + bottom.saturating_sub(1)),
+    }
+}
+
+pub fn chat_status_rect(width: u16, height: u16, composer_lines: u16) -> Rect {
+    let composer = composer_rows(composer_lines);
+    Rect {
+        x: 0,
+        y: height.saturating_sub(composer + 2),
+        width,
+        height: 1,
+    }
+}
+
+pub fn chat_composer_rect(width: u16, height: u16, composer_lines: u16) -> Rect {
+    let composer = composer_rows(composer_lines);
+    Rect {
+        x: 0,
+        y: height.saturating_sub(composer + 1),
+        width,
+        height: composer,
+    }
+}
+
+pub fn chat_footer_rect(width: u16, height: u16) -> Rect {
+    Rect {
+        x: 0,
+        y: height.saturating_sub(1),
+        width,
+        height: 1,
+    }
+}
+
+/// Palette overlay, centered, one row per command plus a query row.
+pub fn palette_rect(width: u16, height: u16, rows: u16) -> Rect {
+    let box_height = (rows + 3).min(height.saturating_sub(2));
+    let box_width = 46.min(width.saturating_sub(4));
+    Rect {
+        x: width.saturating_sub(box_width) / 2,
+        y: height.saturating_sub(box_height) / 2,
+        width: box_width,
+        height: box_height,
+    }
+}
+
+/// Which palette row is under the pointer, if any.
+pub fn palette_row_at(width: u16, height: u16, rows: u16, column: u16, row: u16) -> Option<usize> {
+    let rect = palette_rect(width, height, rows);
+    if column < rect.x || column >= rect.x + rect.width || row < rect.y + 2 {
+        return None;
+    }
+    let index = (row - rect.y - 2) as usize;
+    if index < rows as usize {
+        Some(index)
+    } else {
+        None
+    }
+}
+
+/// Autocomplete popup sits directly above the composer.
+pub fn autocomplete_rect(width: u16, height: u16, composer_lines: u16, rows: u16) -> Rect {
+    let composer = chat_composer_rect(width, height, composer_lines);
+    let box_height = rows.min(composer.y.saturating_sub(2));
+    Rect {
+        x: (width / 6).min(composer.x + 2),
+        y: composer.y.saturating_sub(box_height),
+        width: width.saturating_sub(width / 3),
+        height: box_height,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

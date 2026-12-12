@@ -1,0 +1,93 @@
+//! The command registry shared by slash autocomplete and the command palette.
+//!
+//! Only commands whose behavior actually exists are listed. Model or
+//! settings entries appear here once they do something real.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Command {
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+pub const COMMANDS: [Command; 7] = [
+    Command {
+        name: "/help",
+        description: "List commands and shortcuts",
+    },
+    Command {
+        name: "/status",
+        description: "Credential, model and request state",
+    },
+    Command {
+        name: "/login",
+        description: "Connect or replace a SubQ key",
+    },
+    Command {
+        name: "/logout",
+        description: "Forget the local credential",
+    },
+    Command {
+        name: "/clear",
+        description: "Clear the conversation",
+    },
+    Command {
+        name: "/demo",
+        description: "Open the offline evaluator",
+    },
+    Command {
+        name: "/quit",
+        description: "Exit Recall",
+    },
+];
+
+/// Commands whose name starts with `prefix`, in registry order.
+pub fn matching(prefix: &str) -> Vec<Command> {
+    COMMANDS
+        .iter()
+        .filter(|command| command.name.starts_with(prefix))
+        .copied()
+        .collect()
+}
+
+/// Exact lookup, including the `/exit` alias.
+pub fn find(name: &str) -> Option<Command> {
+    if name == "/exit" {
+        return Some(Command {
+            name: "/quit",
+            description: "Exit Recall",
+        });
+    }
+    COMMANDS
+        .iter()
+        .find(|command| command.name == name)
+        .copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_command_has_a_unique_name_and_description() {
+        let mut names: Vec<&str> = COMMANDS.iter().map(|c| c.name).collect();
+        let count = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), count);
+        assert!(COMMANDS.iter().all(|c| !c.description.is_empty()));
+    }
+
+    #[test]
+    fn matching_filters_by_prefix() {
+        assert_eq!(matching("/lo")[0].name, "/login");
+        assert_eq!(matching("/lo")[1].name, "/logout");
+        assert_eq!(matching("/zzz").len(), 0);
+        assert_eq!(matching("/").len(), COMMANDS.len());
+    }
+
+    #[test]
+    fn exit_is_an_alias_for_quit() {
+        assert_eq!(find("/exit").unwrap().name, "/quit");
+        assert!(find("/nope").is_none());
+    }
+}

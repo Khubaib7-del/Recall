@@ -6,8 +6,11 @@
 //! the same application layer reusable by the desktop client later.
 
 use crate::auth::Secret;
+use crate::provider::Usage;
+use crate::tui::commands::{self, Command};
 use crate::tui::layout;
 use crate::tui::masked::MaskedInput;
+use crate::tui::text::TextBuffer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -15,6 +18,7 @@ pub enum Screen {
     Welcome,
     Auth,
     Offline,
+    Chat,
 }
 
 /// Duration of one reveal step.
@@ -34,6 +38,8 @@ pub const WELCOME_OPTIONS: [&str; 3] = ["Connect SubQ", "Explore offline demo", 
 pub enum Key {
     Char(char),
     Enter,
+    /// Enter with Alt (or Shift where the terminal reports it): newline.
+    AltEnter,
     Esc,
     Up,
     Down,
@@ -41,6 +47,8 @@ pub enum Key {
     Right,
     Home,
     End,
+    PageUp,
+    PageDown,
     Tab,
     BackTab,
     Backspace,
@@ -74,6 +82,150 @@ pub enum AppEvent {
         width: u16,
         height: u16,
     },
+    MouseScroll {
+        up: bool,
+    },
+    /// Streamed text for one request. Dropped unless the request is current.
+    ChatDelta {
+        request_id: u64,
+        text: String,
+    },
+    /// Terminal event for one request. Dropped unless the request is current.
+    ChatFinished {
+        request_id: u64,
+        outcome: ChatOutcome,
+        usage: Option<Usage>,
+        elapsed_ms: u64,
+    },
+}
+
+/// Explicit outcome of one model request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatOutcome {
+    Completed,
+    Cancelled(CancelReason),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelReason {
+    Escape,
+    CtrlC,
+    Superseded,
+}
+
+impl CancelReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            CancelReason::Escape => "escape",
+            CancelReason::CtrlC => "ctrl-c",
+            CancelReason::Superseded => "superseded",
+        }
+    }
+}
+
+/// Lifecycle of the current request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatPhase {
+    Idle,
+    Connecting {
+        request_id: u64,
+    },
+    Waiting {
+        request_id: u64,
+        started_ms: u64,
+    },
+    Generating {
+        request_id: u64,
+        started_ms: u64,
+    },
+    Completed {
+        request_id: u64,
+        elapsed_ms: u64,
+    },
+    Cancelled {
+        request_id: u64,
+        reason: CancelReason,
+    },
+    Failed {
+        request_id: u64,
+        message: String,
+    },
+}
+
+impl ChatPhase {
+    pub fn request_id(&self) -> Option<u64> {
+        match self {
+            ChatPhase::Idle => None,
+            ChatPhase::Connecting { request_id }
+            | ChatPhase::Waiting { request_id, .. }
+            | ChatPhase::Generating { request_id, .. }
+            | ChatPhase::Completed { request_id, .. }
+            | ChatPhase::Cancelled { request_id, .. }
+            | ChatPhase::Failed { request_id, .. } => Some(*request_id),
+        }
+    }
+
+    /// A request is in flight and may still produce events.
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            ChatPhase::Connecting { .. } | ChatPhase::Waiting { .. } | ChatPhase::Generating { .. }
+        )
+    }
+
+    pub fn started_ms(&self) -> Option<u64> {
+        match self {
+            ChatPhase::Waiting { started_ms, .. } | ChatPhase::Generating { started_ms, .. } => {
+                Some(*started_ms)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ChatPhase::Idle => "idle",
+            ChatPhase::Connecting { .. } => "connecting",
+            ChatPhase::Waiting { .. } => "waiting for response",
+            ChatPhase::Generating { .. } => "generating",
+            ChatPhase::Completed { .. } => "completed",
+            ChatPhase::Cancelled { .. } => "cancelled",
+            ChatPhase::Failed { .. } => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatRole {
+    User,
+    Assistant,
+}
+
+impl ChatRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            ChatRole::User => "user",
+            ChatRole::Assistant => "assistant",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptEntry {
+    pub role: ChatRole,
+    pub text: String,
+    pub cancelled: bool,
+}
+
+impl TranscriptEntry {
+    pub fn new(role: ChatRole, text: &str) -> Self {
+        Self {
+            role,
+            text: text.to_string(),
+            cancelled: false,
+        }
+    }
 }
 
 /// I/O the event loop must perform outside the reducer.
@@ -86,6 +238,17 @@ pub enum Effect {
         key: Secret,
         save: bool,
     },
+    /// Hand a conversation to the worker. The worker owns the network call.
+    SendChat {
+        request_id: u64,
+        messages: Vec<crate::chat::Message>,
+    },
+    /// Ask the worker to stop consuming the current request.
+    CancelRequest {
+        request_id: u64,
+    },
+    /// Forget the locally stored credential.
+    Logout,
 }
 
 /// Focusable controls on the authentication screen, in tab order.
@@ -192,6 +355,33 @@ pub struct AppState {
     pub connection: ConnectionView,
     /// Human-readable credential store name for the auth screen.
     pub credential_store_label: String,
+
+    // ---- Chat workspace ----
+    /// Stable identifier for this process session (no content persisted).
+    pub session_id: String,
+    /// Monotonic request identity; stale events are dropped by this ID.
+    pub next_request_id: u64,
+    /// Monotonic turn identity within the session.
+    pub turn_id: u64,
+    pub chat_phase: ChatPhase,
+    pub transcript: Vec<TranscriptEntry>,
+    pub composer: TextBuffer,
+    /// Auto-scroll to the newest line unless the user scrolled away.
+    pub follow_tail: bool,
+    /// Scroll offset in wrapped lines from the top.
+    pub scroll: usize,
+    pub last_usage: Option<Usage>,
+    pub last_model: Option<String>,
+    pub palette_open: bool,
+    pub palette_query: TextBuffer,
+    pub palette_selected: usize,
+    pub slash_selected: usize,
+    pub project: String,
+    pub branch: Option<String>,
+    /// Where the offline screen returns to.
+    pub offline_return: Screen,
+    /// Where the auth screen returns to.
+    pub auth_return: Screen,
 }
 
 impl AppState {
@@ -225,6 +415,30 @@ impl AppState {
             auth_existing: false,
             connection: ConnectionView::offline(),
             credential_store_label: String::from("OS credential store"),
+            session_id: new_session_id(),
+            next_request_id: 1,
+            turn_id: 1,
+            chat_phase: ChatPhase::Idle,
+            transcript: Vec::new(),
+            composer: TextBuffer::new(),
+            follow_tail: true,
+            scroll: 0,
+            last_usage: None,
+            last_model: None,
+            palette_open: false,
+            palette_query: TextBuffer::new(),
+            palette_selected: 0,
+            slash_selected: 0,
+            project: std::env::current_dir()
+                .ok()
+                .and_then(|path| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| String::from(".")),
+            branch: None,
+            offline_return: Screen::Welcome,
+            auth_return: Screen::Welcome,
         }
     }
 
@@ -256,6 +470,9 @@ impl AppState {
         } else if self.screen == Screen::Auth && !self.reduced_motion {
             // Only the cursor blinks; a slow tick is enough.
             Some(std::time::Duration::from_millis(250))
+        } else if self.screen == Screen::Chat && self.chat_phase.is_active() {
+            // Elapsed time and batching while a request is in flight.
+            Some(std::time::Duration::from_millis(100))
         } else {
             None
         }
@@ -285,7 +502,7 @@ fn enter_auth(state: &mut AppState) {
 }
 
 fn leave_auth(state: &mut AppState) {
-    state.screen = Screen::Welcome;
+    state.screen = state.auth_return;
     state.auth_input.clear();
     state.auth_error = None;
     state.auth_focus = AuthFocus::Field;
@@ -348,12 +565,17 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             Vec::new()
         }
         AppEvent::Paste(text) => {
-            if state.screen == Screen::Auth
-                && state.auth_focus == AuthFocus::Field
-                && state.auth_stage == AuthStage::Editing
-            {
-                state.auth_input.insert(&text);
-                state.auth_error = None;
+            match state.screen {
+                Screen::Auth
+                    if state.auth_focus == AuthFocus::Field
+                        && state.auth_stage == AuthStage::Editing =>
+                {
+                    state.auth_input.insert(&text);
+                    state.auth_error = None;
+                }
+                Screen::Chat if state.palette_open => state.palette_query.insert(&text),
+                Screen::Chat => state.composer.insert(&text),
+                _ => {}
             }
             Vec::new()
         }
@@ -415,13 +637,55 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     }
                     Vec::new()
                 }
+                Screen::Chat => {
+                    if state.palette_open {
+                        let matches = palette_matches(state);
+                        if let Some(index) = layout::palette_row_at(
+                            state.width,
+                            state.height,
+                            matches.len() as u16,
+                            column,
+                            row,
+                        ) {
+                            state.palette_selected = index;
+                            if let Some(command) = matches.get(index) {
+                                let name = command.name.to_string();
+                                state.palette_open = false;
+                                return execute_command(state, &name);
+                            }
+                        }
+                    }
+                    Vec::new()
+                }
             }
         }
+        AppEvent::MouseScroll { up } => {
+            if state.screen == Screen::Chat {
+                scroll_by(state, if up { -3 } else { 3 });
+            }
+            Vec::new()
+        }
+        AppEvent::ChatDelta { request_id, text } => chat_delta(state, request_id, &text),
+        AppEvent::ChatFinished {
+            request_id,
+            outcome,
+            usage,
+            elapsed_ms,
+        } => chat_finished(state, request_id, outcome, usage, elapsed_ms),
         AppEvent::Key(key) => match state.screen {
+            Screen::Chat => chat_key(state, key),
             Screen::Launch => {
                 // Any key skips the reveal.
                 state.elapsed_ms = state.elapsed_ms.max(REVEAL_TOTAL_MS);
                 enter_welcome(state);
+                // Workspace-first: a printable keystroke that dismisses the
+                // splash is preserved for the composer, never swallowed.
+                if state.connection.has_credential {
+                    enter_chat(state);
+                    if let Key::Char(character) = key {
+                        state.composer.insert(&character.to_string());
+                    }
+                }
                 Vec::new()
             }
             Screen::Welcome => activate_welcome_key(state, key),
@@ -462,7 +726,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             },
             Screen::Offline => match key {
                 Key::Esc | Key::Backspace | Key::Char('b') => {
-                    enter_welcome(state);
+                    state.screen = state.offline_return;
                     Vec::new()
                 }
                 Key::Enter | Key::Char(' ') => {
@@ -499,6 +763,7 @@ fn activate_welcome(state: &mut AppState, index: usize) -> Vec<Effect> {
     state.selected = index;
     match index {
         0 => {
+            state.auth_return = Screen::Welcome;
             enter_auth(state);
             Vec::new()
         }
@@ -515,7 +780,7 @@ fn activate_offline(state: &mut AppState, control: layout::OfflineControl) -> Ve
         layout::OfflineControl::Details => {
             state.offline_details = !state.offline_details;
         }
-        layout::OfflineControl::Back => enter_welcome(state),
+        layout::OfflineControl::Back => state.screen = state.offline_return,
     }
     Vec::new()
 }
@@ -536,6 +801,429 @@ fn edit_auth_field(state: &mut AppState, key: Key) {
     }
 }
 
+/// Stable session identifier: process id plus a timestamp. No content is
+/// included and nothing is persisted by default.
+fn new_session_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{:x}", std::process::id(), nanos)
+}
+
+/// Enter the chat workspace. Requires a usable credential.
+pub fn enter_chat(state: &mut AppState) {
+    state.screen = Screen::Chat;
+    state.palette_open = false;
+    state.follow_tail = true;
+}
+
+fn history_messages(state: &AppState) -> Vec<crate::chat::Message> {
+    state
+        .transcript
+        .iter()
+        .map(|entry| crate::chat::Message {
+            role: match entry.role {
+                ChatRole::User => crate::chat::Role::User,
+                ChatRole::Assistant => crate::chat::Role::Assistant,
+            },
+            content: entry.text.clone(),
+        })
+        .collect()
+}
+
+/// Suggestions shown above the composer for a partial slash command.
+pub fn slash_suggestions(state: &AppState) -> Vec<Command> {
+    let text = state.composer.text();
+    if !text.starts_with('/') || text.contains(char::is_whitespace) || text.contains('\n') {
+        return Vec::new();
+    }
+    commands::matching(&text)
+}
+
+fn complete_slash(state: &mut AppState) {
+    let suggestions = slash_suggestions(state);
+    if suggestions.is_empty() {
+        return;
+    }
+    let index = state.slash_selected.min(suggestions.len() - 1);
+    let name = suggestions[index].name;
+    if state.composer.text() != name {
+        state.composer.clear();
+        state.composer.insert(name);
+        state.slash_selected = 0;
+    }
+}
+
+fn chat_send(state: &mut AppState) -> Vec<Effect> {
+    if state.chat_phase.is_active() {
+        return Vec::new();
+    }
+    let text = state.composer.trimmed();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if text.starts_with('/') {
+        state.composer.clear();
+        return execute_command(state, &text);
+    }
+    let request_id = state.next_request_id;
+    state.next_request_id += 1;
+    state.turn_id += 1;
+    let mut messages = history_messages(state);
+    messages.push(crate::chat::Message {
+        role: crate::chat::Role::User,
+        content: text.clone(),
+    });
+    state
+        .transcript
+        .push(TranscriptEntry::new(ChatRole::User, &text));
+    state
+        .transcript
+        .push(TranscriptEntry::new(ChatRole::Assistant, ""));
+    state.composer.clear();
+    state.slash_selected = 0;
+    state.chat_phase = ChatPhase::Connecting { request_id };
+    state.follow_tail = true;
+    vec![Effect::SendChat {
+        request_id,
+        messages,
+    }]
+}
+
+fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
+    let name = text.split_whitespace().next().unwrap_or(text);
+    match commands::find(name).map(|command| command.name) {
+        Some("/quit") => vec![Effect::Quit],
+        Some("/clear") => {
+            state.transcript.clear();
+            state.notice = Some(String::from("Conversation cleared."));
+            Vec::new()
+        }
+        Some("/status") => {
+            let usage = state
+                .last_usage
+                .as_ref()
+                .map(|usage| {
+                    format!(
+                        "prompt {}, completion {}",
+                        usage
+                            .prompt_tokens
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| String::from("unmeasured")),
+                        usage
+                            .completion_tokens
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| String::from("unmeasured"))
+                    )
+                })
+                .unwrap_or_else(|| String::from("no usage recorded"));
+            state.notice = Some(format!(
+                "connection: {} | request: {} | model: {} | usage: {usage}",
+                state.connection.label,
+                state.chat_phase.label(),
+                state.last_model.as_deref().unwrap_or("subq-savant-1.4")
+            ));
+            Vec::new()
+        }
+        Some("/login") => {
+            state.auth_return = Screen::Chat;
+            enter_auth(state);
+            Vec::new()
+        }
+        Some("/logout") => vec![Effect::Logout],
+        Some("/demo") => {
+            state.offline_return = Screen::Chat;
+            enter_offline(state);
+            Vec::new()
+        }
+        Some("/help") => {
+            let mut help = String::from("Commands: ");
+            for command in commands::COMMANDS {
+                help.push_str(command.name);
+                help.push(' ');
+            }
+            help.push_str("| Enter send | Shift-free multiline: Alt+Enter | Esc cancel | Ctrl+K palette | PgUp/PgDn scroll | End jump to latest");
+            state.notice = Some(help);
+            Vec::new()
+        }
+        _ => {
+            state.notice = Some(format!("Unknown command {name}. /help lists commands."));
+            Vec::new()
+        }
+    }
+}
+
+fn cancel_active(state: &mut AppState, reason: CancelReason) -> Vec<Effect> {
+    if !state.chat_phase.is_active() {
+        return Vec::new();
+    }
+    let Some(request_id) = state.chat_phase.request_id() else {
+        return Vec::new();
+    };
+    state.chat_phase = ChatPhase::Cancelled { request_id, reason };
+    if let Some(entry) = state
+        .transcript
+        .iter_mut()
+        .rev()
+        .find(|entry| entry.role == ChatRole::Assistant)
+    {
+        entry.cancelled = true;
+    }
+    vec![Effect::CancelRequest { request_id }]
+}
+
+fn chat_delta(state: &mut AppState, request_id: u64, text: &str) -> Vec<Effect> {
+    // Stale, cancelled or superseded events never reach the transcript.
+    if state.chat_phase.request_id() != Some(request_id) || !state.chat_phase.is_active() {
+        return Vec::new();
+    }
+    if matches!(
+        state.chat_phase,
+        ChatPhase::Connecting { .. } | ChatPhase::Waiting { .. }
+    ) {
+        state.chat_phase = ChatPhase::Generating {
+            request_id,
+            started_ms: state.elapsed_ms,
+        };
+    }
+    if let Some(entry) = state
+        .transcript
+        .iter_mut()
+        .rev()
+        .find(|entry| entry.role == ChatRole::Assistant)
+    {
+        entry.text.push_str(text);
+    }
+    Vec::new()
+}
+
+fn chat_finished(
+    state: &mut AppState,
+    request_id: u64,
+    outcome: ChatOutcome,
+    usage: Option<Usage>,
+    elapsed_ms: u64,
+) -> Vec<Effect> {
+    if state.chat_phase.request_id() != Some(request_id) || !state.chat_phase.is_active() {
+        return Vec::new();
+    }
+    match outcome {
+        ChatOutcome::Completed => {
+            state.chat_phase = ChatPhase::Completed {
+                request_id,
+                elapsed_ms,
+            };
+            if usage.is_some() {
+                state.last_usage = usage;
+            }
+        }
+        ChatOutcome::Cancelled(reason) => {
+            state.chat_phase = ChatPhase::Cancelled { request_id, reason };
+            if let Some(entry) = state
+                .transcript
+                .iter_mut()
+                .rev()
+                .find(|entry| entry.role == ChatRole::Assistant)
+            {
+                entry.cancelled = true;
+            }
+        }
+        ChatOutcome::Failed(message) => {
+            state.chat_phase = ChatPhase::Failed {
+                request_id,
+                message: message.clone(),
+            };
+            let empty_tail = state
+                .transcript
+                .last()
+                .is_some_and(|entry| entry.role == ChatRole::Assistant && entry.text.is_empty());
+            if empty_tail {
+                state.transcript.pop();
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn scroll_by(state: &mut AppState, delta: i64) {
+    let next = (state.scroll as i64 + delta).max(0) as usize;
+    state.scroll = next;
+    if delta < 0 {
+        state.follow_tail = false;
+    }
+}
+
+fn palette_matches(state: &AppState) -> Vec<Command> {
+    let query = state.palette_query.trimmed();
+    if query.is_empty() {
+        return commands::COMMANDS.to_vec();
+    }
+    let prefix = if query.starts_with('/') {
+        query
+    } else {
+        format!("/{query}")
+    };
+    commands::matching(&prefix)
+}
+
+fn palette_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    let matches = palette_matches(state);
+    match key {
+        Key::Esc | Key::CtrlK => {
+            state.palette_open = false;
+            Vec::new()
+        }
+        Key::Up => {
+            state.palette_selected = state
+                .palette_selected
+                .checked_sub(1)
+                .unwrap_or(matches.len().saturating_sub(1));
+            Vec::new()
+        }
+        Key::Down | Key::Tab => {
+            if !matches.is_empty() {
+                state.palette_selected = (state.palette_selected + 1) % matches.len();
+            }
+            Vec::new()
+        }
+        Key::Enter => {
+            if let Some(command) = matches.get(state.palette_selected) {
+                let name = command.name.to_string();
+                state.palette_open = false;
+                return execute_command(state, &name);
+            }
+            Vec::new()
+        }
+        Key::Backspace => {
+            state.palette_query.backspace();
+            state.palette_selected = 0;
+            Vec::new()
+        }
+        Key::Char(character) => {
+            state.palette_query.insert(&character.to_string());
+            state.palette_selected = 0;
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    if state.palette_open {
+        return palette_key(state, key);
+    }
+    let suggestions = slash_suggestions(state);
+    match key {
+        Key::CtrlK => {
+            state.palette_open = true;
+            state.palette_query.clear();
+            state.palette_selected = 0;
+            Vec::new()
+        }
+        Key::CtrlC => {
+            if state.chat_phase.is_active() {
+                cancel_active(state, CancelReason::CtrlC)
+            } else {
+                vec![Effect::Quit]
+            }
+        }
+        Key::Esc => {
+            if state.chat_phase.is_active() {
+                cancel_active(state, CancelReason::Escape)
+            } else if !suggestions.is_empty() {
+                state.composer.clear();
+                Vec::new()
+            } else {
+                Vec::new()
+            }
+        }
+        Key::Enter => {
+            if !suggestions.is_empty() {
+                let text = state.composer.text();
+                let selected = suggestions
+                    .get(state.slash_selected.min(suggestions.len() - 1))
+                    .map(|command| command.name)
+                    .unwrap_or("");
+                if text == selected {
+                    state.composer.clear();
+                    return execute_command(state, &text);
+                }
+                complete_slash(state);
+                return Vec::new();
+            }
+            chat_send(state)
+        }
+        Key::Tab if !suggestions.is_empty() => {
+            state.slash_selected = (state.slash_selected + 1) % suggestions.len();
+            complete_slash(state);
+            Vec::new()
+        }
+        Key::Up if !suggestions.is_empty() => {
+            state.slash_selected = state
+                .slash_selected
+                .checked_sub(1)
+                .unwrap_or(suggestions.len() - 1);
+            Vec::new()
+        }
+        Key::Down if !suggestions.is_empty() => {
+            state.slash_selected = (state.slash_selected + 1) % suggestions.len();
+            Vec::new()
+        }
+        Key::Up => {
+            scroll_by(state, -3);
+            Vec::new()
+        }
+        Key::Down => {
+            scroll_by(state, 3);
+            Vec::new()
+        }
+        Key::PageUp => {
+            scroll_by(state, -10);
+            Vec::new()
+        }
+        Key::PageDown => {
+            scroll_by(state, 10);
+            Vec::new()
+        }
+        Key::Home => {
+            state.follow_tail = false;
+            state.scroll = 0;
+            Vec::new()
+        }
+        Key::End => {
+            state.follow_tail = true;
+            Vec::new()
+        }
+        Key::Backspace => {
+            state.composer.backspace();
+            state.slash_selected = 0;
+            Vec::new()
+        }
+        Key::Delete => {
+            state.composer.delete();
+            Vec::new()
+        }
+        Key::Left => {
+            state.composer.move_left();
+            Vec::new()
+        }
+        Key::Right => {
+            state.composer.move_right();
+            Vec::new()
+        }
+        Key::AltEnter => {
+            state.composer.newline();
+            Vec::new()
+        }
+        Key::Char(character) => {
+            state.composer.insert(&character.to_string());
+            state.slash_selected = 0;
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -948,5 +1636,308 @@ mod tests {
         let mut app = welcome();
         assert!(reduce(&mut app, AppEvent::Paste(String::from("text"))).is_empty());
         assert!(app.auth_input.is_empty());
+    }
+
+    // ---- Chat workspace ----
+
+    fn chat_state() -> AppState {
+        let mut app = AppState::new(true, 100, 30);
+        app.connection = ConnectionView::stored();
+        enter_chat(&mut app);
+        app
+    }
+
+    fn type_text(app: &mut AppState, text: &str) {
+        for character in text.chars() {
+            reduce(app, AppEvent::Key(Key::Char(character)));
+        }
+    }
+
+    fn send_message(app: &mut AppState, text: &str) -> Vec<Effect> {
+        type_text(app, text);
+        reduce(app, AppEvent::Key(Key::Enter))
+    }
+
+    fn delta(app: &mut AppState, request_id: u64, text: &str) {
+        reduce(
+            app,
+            AppEvent::ChatDelta {
+                request_id,
+                text: text.to_string(),
+            },
+        );
+    }
+
+    fn finish(app: &mut AppState, request_id: u64, outcome: ChatOutcome) {
+        reduce(
+            app,
+            AppEvent::ChatFinished {
+                request_id,
+                outcome,
+                usage: None,
+                elapsed_ms: 1200,
+            },
+        );
+    }
+
+    #[test]
+    fn sending_a_message_records_a_turn_and_returns_a_worker_effect() {
+        let mut app = chat_state();
+        let effects = send_message(&mut app, "hello");
+        assert!(
+            matches!(&effects[0], Effect::SendChat { request_id: 1, messages } if messages.len() == 1)
+        );
+        assert_eq!(app.transcript.len(), 2);
+        assert_eq!(app.transcript[0].role, ChatRole::User);
+        assert_eq!(app.transcript[1].role, ChatRole::Assistant);
+        assert_eq!(app.chat_phase, ChatPhase::Connecting { request_id: 1 });
+        assert!(app.composer.is_empty());
+    }
+
+    #[test]
+    fn empty_input_is_ignored() {
+        let mut app = chat_state();
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(effects.is_empty());
+        assert!(app.transcript.is_empty());
+        assert_eq!(app.chat_phase, ChatPhase::Idle);
+    }
+
+    #[test]
+    fn multiline_paste_reaches_the_composer() {
+        let mut app = chat_state();
+        reduce(
+            &mut app,
+            AppEvent::Paste(String::from("first line\r\nsecond line")),
+        );
+        assert_eq!(app.composer.text(), "first line\nsecond line");
+        assert_eq!(app.composer.lines().len(), 2);
+        reduce(&mut app, AppEvent::Key(Key::AltEnter));
+        assert_eq!(app.composer.lines().len(), 3);
+    }
+
+    #[test]
+    fn delayed_first_token_moves_from_connecting_to_generating() {
+        let mut app = chat_state();
+        send_message(&mut app, "hello");
+        assert_eq!(app.chat_phase.label(), "connecting");
+        delta(&mut app, 1, "wor");
+        assert!(matches!(
+            app.chat_phase,
+            ChatPhase::Generating { request_id: 1, .. }
+        ));
+        assert_eq!(app.transcript[1].text, "wor");
+    }
+
+    #[test]
+    fn large_streamed_response_accumulates_completely() {
+        let mut app = chat_state();
+        send_message(&mut app, "hello");
+        for index in 0..1000 {
+            delta(&mut app, 1, &format!("{index},"));
+        }
+        finish(&mut app, 1, ChatOutcome::Completed);
+        assert!(app.transcript[1].text.ends_with("999,"));
+        assert_eq!(app.transcript[1].text.matches(',').count(), 1000);
+        assert!(matches!(app.chat_phase, ChatPhase::Completed { .. }));
+    }
+
+    #[test]
+    fn stale_delta_from_another_request_is_dropped() {
+        let mut app = chat_state();
+        send_message(&mut app, "hello");
+        delta(&mut app, 99, "wrong");
+        assert_eq!(app.transcript[1].text, "");
+    }
+
+    #[test]
+    fn cancel_before_first_token_stops_the_request() {
+        let mut app = chat_state();
+        send_message(&mut app, "hello");
+        let effects = reduce(&mut app, AppEvent::Key(Key::Esc));
+        assert!(matches!(
+            effects[0],
+            Effect::CancelRequest { request_id: 1 }
+        ));
+        assert!(matches!(app.chat_phase, ChatPhase::Cancelled { .. }));
+        assert!(app.transcript[1].cancelled);
+    }
+
+    #[test]
+    fn cancel_during_generation_stops_the_request() {
+        let mut app = chat_state();
+        send_message(&mut app, "hello");
+        delta(&mut app, 1, "partial");
+        let effects = reduce(&mut app, AppEvent::Key(Key::Esc));
+        assert!(matches!(effects[0], Effect::CancelRequest { .. }));
+        assert_eq!(app.transcript[1].text, "partial");
+        assert!(app.transcript[1].cancelled);
+    }
+
+    #[test]
+    fn late_events_after_cancellation_are_dropped() {
+        let mut app = chat_state();
+        send_message(&mut app, "hello");
+        reduce(&mut app, AppEvent::Key(Key::Esc));
+        delta(&mut app, 1, "late text");
+        finish(&mut app, 1, ChatOutcome::Completed);
+        assert_eq!(app.transcript[1].text, "");
+        assert!(matches!(app.chat_phase, ChatPhase::Cancelled { .. }));
+    }
+
+    #[test]
+    fn a_new_request_after_cancellation_works() {
+        let mut app = chat_state();
+        send_message(&mut app, "first");
+        reduce(&mut app, AppEvent::Key(Key::Esc));
+        let effects = send_message(&mut app, "second");
+        assert!(
+            matches!(&effects[0], Effect::SendChat { request_id: 2, messages } if messages.len() == 3)
+        );
+        delta(&mut app, 2, "fresh");
+        assert_eq!(app.transcript.last().unwrap().text, "fresh");
+    }
+
+    #[test]
+    fn duplicate_terminal_event_is_ignored() {
+        let mut app = chat_state();
+        send_message(&mut app, "hello");
+        delta(&mut app, 1, "done");
+        finish(&mut app, 1, ChatOutcome::Completed);
+        let phase = app.chat_phase.clone();
+        finish(&mut app, 1, ChatOutcome::Failed(String::from("late")));
+        assert_eq!(app.chat_phase, phase);
+    }
+
+    #[test]
+    fn failed_request_removes_an_empty_placeholder_and_keeps_errors_visible() {
+        let mut app = chat_state();
+        send_message(&mut app, "hello");
+        finish(&mut app, 1, ChatOutcome::Failed(String::from("throttled")));
+        assert_eq!(
+            app.transcript.len(),
+            1,
+            "empty assistant placeholder popped"
+        );
+        assert_eq!(app.chat_phase.label(), "failed");
+    }
+
+    #[test]
+    fn no_second_send_while_a_request_is_active() {
+        let mut app = chat_state();
+        send_message(&mut app, "hello");
+        let effects = send_message(&mut app, "too early");
+        assert!(effects.is_empty());
+        assert_eq!(app.transcript.len(), 2);
+    }
+
+    #[test]
+    fn usage_is_recorded_only_when_reported() {
+        let mut app = chat_state();
+        send_message(&mut app, "hello");
+        reduce(
+            &mut app,
+            AppEvent::ChatFinished {
+                request_id: 1,
+                outcome: ChatOutcome::Completed,
+                usage: Some(crate::provider::Usage {
+                    prompt_tokens: Some(11),
+                    cached_tokens: None,
+                    completion_tokens: Some(3),
+                    total_tokens: Some(14),
+                }),
+                elapsed_ms: 900,
+            },
+        );
+        assert_eq!(app.last_usage.as_ref().unwrap().prompt_tokens, Some(11));
+    }
+
+    #[test]
+    fn scrolling_marks_tail_following_off_and_end_restores_it() {
+        let mut app = chat_state();
+        assert!(app.follow_tail);
+        reduce(&mut app, AppEvent::Key(Key::PageUp));
+        assert!(!app.follow_tail);
+        assert_eq!(app.scroll, 0, "clamped at the top");
+        reduce(&mut app, AppEvent::Key(Key::Down));
+        assert_eq!(app.scroll, 3);
+        reduce(&mut app, AppEvent::Key(Key::End));
+        assert!(app.follow_tail);
+    }
+
+    #[test]
+    fn slash_autocomplete_completes_then_executes() {
+        let mut app = chat_state();
+        type_text(&mut app, "/qu");
+        let suggestions = slash_suggestions(&app);
+        assert_eq!(suggestions.len(), 1);
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(effects.is_empty(), "first Enter completes");
+        assert_eq!(app.composer.text(), "/quit");
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert_eq!(effects, vec![Effect::Quit]);
+    }
+
+    #[test]
+    fn palette_opens_filters_and_executes() {
+        let mut app = chat_state();
+        reduce(&mut app, AppEvent::Key(Key::CtrlK));
+        assert!(app.palette_open);
+        for character in "cle".chars() {
+            reduce(&mut app, AppEvent::Key(Key::Char(character)));
+        }
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(!app.palette_open);
+        assert!(effects.is_empty());
+        assert!(app.notice.as_deref().unwrap_or("").contains("cleared"));
+    }
+
+    #[test]
+    fn escape_dismisses_the_palette_without_side_effects() {
+        let mut app = chat_state();
+        reduce(&mut app, AppEvent::Key(Key::CtrlK));
+        reduce(&mut app, AppEvent::Key(Key::Esc));
+        assert!(!app.palette_open);
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn status_sets_a_notice_and_never_enters_the_transcript() {
+        let mut app = chat_state();
+        send_message(&mut app, "/status");
+        assert!(
+            app.transcript.is_empty(),
+            "commands never enter model context"
+        );
+        assert!(app.notice.as_deref().unwrap_or("").contains("connection"));
+    }
+
+    #[test]
+    fn demo_from_chat_returns_to_chat() {
+        let mut app = chat_state();
+        send_message(&mut app, "/demo");
+        assert_eq!(app.screen, Screen::Offline);
+        reduce(&mut app, AppEvent::Key(Key::Esc));
+        assert_eq!(app.screen, Screen::Chat);
+    }
+
+    #[test]
+    fn login_from_chat_returns_to_chat_after_auth() {
+        let mut app = chat_state();
+        send_message(&mut app, "/login");
+        assert_eq!(app.screen, Screen::Auth);
+        assert_eq!(app.auth_return, Screen::Chat);
+        reduce(&mut app, AppEvent::Key(Key::Esc));
+        assert_eq!(app.screen, Screen::Chat);
+    }
+
+    #[test]
+    fn help_lists_only_real_commands() {
+        let mut app = chat_state();
+        send_message(&mut app, "/help");
+        let notice = app.notice.clone().unwrap_or_default();
+        for command in commands::COMMANDS {
+            assert!(notice.contains(command.name));
+        }
     }
 }
