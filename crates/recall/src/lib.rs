@@ -6,6 +6,7 @@
 //! and cross-platform surfaces build on these modules.
 
 pub mod arms;
+pub mod async_transport;
 pub mod atlas;
 pub mod auth;
 pub mod chat;
