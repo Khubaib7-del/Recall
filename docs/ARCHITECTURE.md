@@ -136,6 +136,35 @@ is stored in the OS credential store or held for the session only. The flow is
 designed so it can be tested with injected streams, and decisions about it are
 recorded in the ADRs under `docs/adr`.
 
+## Terminal interface
+
+`recall tui` opens the experimental full-screen interface (Ratatui over
+Crossterm). Its layers are strictly separated:
+
+```mermaid
+flowchart LR
+  Input[crossterm input] --> Events[AppEvent]
+  Events --> Reduce[pure reducer]
+  Reduce --> Effects[Effect list]
+  Effects --> Execute[event loop executes I/O]
+  Reduce --> State[AppState]
+  State --> Render[renderers]
+  Render --> Terminal
+```
+
+- `tui/app.rs` - application state and the pure `reduce` function.
+- `tui/input.rs` - the only module that knows crossterm event types.
+- `tui/layout.rs` - geometry shared by rendering and mouse hit-testing.
+- `tui/render/` - launch and welcome screens; reads state, never mutates it.
+- `tui/terminal.rs` - alternate-screen lifecycle with restore-on-drop and a
+  panic hook.
+- `tui/theme.rs` - the design tokens, including limited-color and monochrome
+  variants.
+
+The loop polls at the frame interval only while an animation is running and
+blocks on input otherwise. The plain REPL remains the default and
+`recall chat --plain` stays available permanently.
+
 ## SubQ roles
 
 - **Savant 1.4** performs long-context interpretation: reconstruct applicable

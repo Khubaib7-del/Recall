@@ -3,6 +3,23 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-12 · TUI foundation (PR A)
+
+- **Status:** PR open for owner review on `feat/tui-foundation`.
+- **Done:** layered Ratatui interface: design tokens (with limited-color and
+  monochrome themes), shared layout geometry, rope logo art with gradient,
+  pure app reducer returning effects, terminal lifecycle guard with
+  restore-on-drop and panic hook, launch splash with skippable 600 ms reveal
+  and reduced motion, welcome screen with keyboard and mouse selection,
+  experimental `recall tui` command. The plain REPL remains the default and
+  `recall chat --plain` is accepted explicitly.
+- **Evidence:** fmt, Clippy `-D warnings` and the workspace suite pass
+  locally (171 tests: 167 unit, 4 CLI). Screens are tested against Ratatui's
+  TestBackend; the terminal guard is tested on drop and during unwind. A real
+  terminal session has not been recorded yet.
+- **Next:** owner review; then PR B (auth screen), PR C (TUI chat), and the
+  remaining TUI PRs.
+
 ## 2026-12-12 · Session UX and streaming replies (PR #7, stacked on #6)
 
 - **Status:** PR open for owner review on `feat/session-ux`.

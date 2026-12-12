@@ -1,0 +1,36 @@
+//! Frame rendering. Pure: reads [`AppState`], writes to the frame buffer.
+
+mod launch;
+mod welcome;
+
+use crate::tui::app::{AppState, Screen};
+use crate::tui::theme::{Theme, MIN_HEIGHT, MIN_WIDTH};
+use ratatui::layout::Alignment;
+use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::widgets::Paragraph;
+use ratatui::Frame;
+
+pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
+    let area = frame.area();
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        let message = vec![
+            Line::from("Terminal too small"),
+            Line::from(format!(
+                "{}x{} (minimum {}x{})",
+                area.width, area.height, MIN_WIDTH, MIN_HEIGHT
+            )),
+        ];
+        frame.render_widget(
+            Paragraph::new(message)
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(theme.rose)),
+            area,
+        );
+        return;
+    }
+    match state.screen {
+        Screen::Launch => launch::draw(frame, state, theme),
+        Screen::Welcome => welcome::draw(frame, state, theme),
+    }
+}

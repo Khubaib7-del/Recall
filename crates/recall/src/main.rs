@@ -13,7 +13,8 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const USAGE: &str = "usage: recall [chat|demo|decide|run|replay|compare|journal|support|--version]
+const USAGE: &str =
+    "usage: recall [tui|chat|demo|decide|run|replay|compare|journal|support|--version]
 
   (no arguments)              interactive session on a terminal; demo when piped
   chat                        interactive SubQ conversation (same as bare invocation)
@@ -35,12 +36,13 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         None => {
             if std::io::stdin().is_terminal() {
-                chat()
+                chat(&[])
             } else {
                 demo()
             }
         }
-        Some("chat") => chat(),
+        Some("chat") => chat(&args[1..]),
+        Some("tui") => tui_command(),
         Some("demo") => demo(),
         Some("decide") => decide(&args[1..]),
         Some("run") => run(&args[1..]),
@@ -85,7 +87,14 @@ fn support() -> ExitCode {
 
 /// Interactive session. Installs a Ctrl+C handler that requests cancellation
 /// instead of killing the process mid-conversation.
-fn chat() -> ExitCode {
+fn chat(args: &[String]) -> ExitCode {
+    if let Some(flag) = args.first() {
+        if flag != "--plain" {
+            eprintln!("recall chat: unknown option {flag:?}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    }
     let interactive = std::io::stdin().is_terminal();
     let mut auth = AuthState::resolve();
     let mut transport = SubqChatTransport::default_timeout();
@@ -242,7 +251,7 @@ fn run(args: &[String]) -> ExitCode {
         }
     };
     println!(
-        "run {} · mode {} · status {}",
+        "run {} Â· mode {} Â· status {}",
         record.run_id,
         record.mode,
         record.status.label()
@@ -257,7 +266,7 @@ fn run(args: &[String]) -> ExitCode {
         println!("{diff}");
     }
     println!(
-        "requests: {} · repairs: {}",
+        "requests: {} Â· repairs: {}",
         record.request_count, record.repair_attempts
     );
     println!("record: {}", saved.display());
@@ -399,6 +408,22 @@ fn journal_demo() -> ExitCode {
         }
         other => {
             eprintln!("unexpected recovery: {other:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Experimental full-screen terminal interface (PR A: launch and welcome).
+fn tui_command() -> ExitCode {
+    use recall::tui::theme::Theme;
+    if !std::io::stdin().is_terminal() {
+        eprintln!("recall tui requires an interactive terminal");
+        return ExitCode::from(2);
+    }
+    match recall::tui::run(Theme::from_env()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("tui error: {error}");
             ExitCode::FAILURE
         }
     }

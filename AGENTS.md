@@ -12,5 +12,5 @@ The designated repository is https://github.com/Khubaib7-del/Recall. Verify orig
 
 Read the current user request and [the PR guide](OpenCode-PRs.md). Choose a workflow and PR boundaries that fit the actual repository. The owner alone merges. Never enable auto-merge, push directly to the default branch, publish a release or create a tag without explicit authority for that action. Preserve unrelated edits. Keep internal research, personal paths, keys, raw prompts and generated logs out of public commits.
 
-The first assignment is repository preparation. Savant-Build.md governs subsequent engineering phases. Defer TUI improvements. Report the proposed branch, intended changes, checks, resulting commit IDs if any, PR status and the next owner action. Never invent test outcomes, user identities, remotes or deployment status.
+The first assignment is repository preparation. Savant-Build.md governs subsequent engineering phases. The terminal interface is authorized (owner decision, Phase 11 pulled forward): build it in Rust with Ratatui and Crossterm on the shared engine, and keep the plain REPL available as `recall chat --plain`. Report the proposed branch, intended changes, checks, resulting commit IDs if any, PR status and the next owner action. Never invent test outcomes, user identities, remotes or deployment status.
 

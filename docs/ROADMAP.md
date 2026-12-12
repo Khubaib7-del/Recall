@@ -27,7 +27,7 @@ provider evidence is not yet published. Interactive work is in progress.
 | 11 | Adaptive context | Planned | Exact evidence restored after compaction; cost per verified completion |
 | 12 | Skills and MCP extensions | Planned | Activation, inactivity, revocation and failure demonstrated |
 | 13 | Model routing and portable sessions | Planned | Resume on another permitted provider without redoing a verified effect |
-| 14 | Mouse-first terminal | Planned | Keyboard equivalents, resize, selection, three-OS native checks |
+| 14 | Mouse-first terminal | In progress | Keyboard equivalents, resize, selection, three-OS native checks |
 | 15 | Cross-platform desktop application | Planned | Packaged app resumes a CLI task with identical operation IDs |
 | 16 | Parallel agents and distributed execution | Planned | Worker recovery, overlapping patch detection, no duplicated effects |
 | 17 | Continuous evaluation | Planned | One regression reproduced, fixed on held-out tasks, rollback shown |
