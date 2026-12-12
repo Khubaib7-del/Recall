@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/brand/recall-banner.svg" alt="Recall: coding agents with project memory" width="100%">
+  <img src="docs/brand/recall-banner.svg" alt="Recall: a coding agent with project memory" width="100%">
 </p>
 
 # Recall
