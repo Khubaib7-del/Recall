@@ -3,6 +3,27 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-12 · Input, scrolling and credential-status fixes
+
+- **Status:** PR open for owner review on `fix/tui-input-scrolling`.
+- **Root causes found in the code:** `input.rs` never forwarded wheel,
+  PageUp/PageDown, Home/End/Delete and collapsed BackTab into Tab; the reducer
+  kept a relative `scroll` that started at 0, so the first wheel-up jumped to
+  the top, nothing clamped to the real content, and follow-tail never
+  resumed; Up/Down always scrolled instead of editing the multiline composer;
+  the stream worker never reported provider outcomes back to `AuthState`, so
+  the header kept saying "stored (unverified)" after a successful reply.
+- **Done:** complete key and mouse mapping; absolute `scroll_top` plus
+  `max_scroll` fed back from the renderer (`ViewportInfo`), clamping,
+  bottom-restore, anchoring during streaming and resize; composer-first
+  arrows; subtle scrollbar; clickable jump-to-latest; structured failure
+  kinds that update credential status (401 rejects, 429/timeout keeps).
+- **Evidence:** fmt and Clippy `-D warnings` clean; 285 tests pass locally
+  (270 unit, 4 CLI, 11 full-pipeline). The pipeline suite drives crossterm
+  events through translation, reducer, layout and the rendered buffer at
+  61x19, 80x24, 100x30 and 140x40. TestBackend only; no real-terminal run.
+- **Next:** PR #15 silk logo and workspace home, then Markdown.
+
 ## 2026-12-12 · Interactive chat workspace (PR #13)
 
 - **Status:** PR open for owner review on `feat/tui-chat`.

@@ -309,6 +309,22 @@ pub fn palette_row_at(width: u16, height: u16, rows: u16, column: u16, row: u16)
     }
 }
 
+/// Clickable "jump to latest" control at the bottom-right of the transcript.
+pub fn jump_button_rect(width: u16, height: u16, composer_lines: u16) -> Rect {
+    let transcript = chat_transcript_rect(width, height, composer_lines);
+    Rect {
+        x: width.saturating_sub(13),
+        y: transcript.y + transcript.height.saturating_sub(1),
+        width: 12,
+        height: 1,
+    }
+}
+
+pub fn jump_button_at(width: u16, height: u16, composer_lines: u16, column: u16, row: u16) -> bool {
+    let rect = jump_button_rect(width, height, composer_lines);
+    column >= rect.x && column < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
+}
+
 /// Autocomplete popup sits directly above the composer.
 pub fn autocomplete_rect(width: u16, height: u16, composer_lines: u16, rows: u16) -> Rect {
     let composer = chat_composer_rect(width, height, composer_lines);
@@ -384,6 +400,14 @@ mod tests {
             let rect = controls.rect(focus);
             assert!(rect.x + rect.width <= 30, "{focus:?} overflows");
         }
+    }
+
+    #[test]
+    fn jump_button_is_inside_the_transcript_and_hit_testable() {
+        let rect = jump_button_rect(100, 30, 1);
+        assert!(rect.x + rect.width <= 100);
+        assert!(jump_button_at(100, 30, 1, rect.x, rect.y));
+        assert!(!jump_button_at(100, 30, 1, 0, 0));
     }
 
     #[test]

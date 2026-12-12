@@ -20,7 +20,7 @@ pub mod theme;
 use crate::auth::{AuthState, CredentialStatus, SaveChoice};
 use crate::chat::{ChatTransport, Message, SubqChatTransport};
 use crate::provider::ProviderError;
-use app::{AppEvent, AppState, ChatOutcome, Effect, Screen};
+use app::{AppEvent, AppState, ChatOutcome, Effect, FailureKind, Screen};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -142,12 +142,25 @@ impl Worker {
                         elapsed_ms,
                     }
                 }
-                Err(error) => AppEvent::ChatFinished {
-                    request_id,
-                    outcome: ChatOutcome::Failed(error.to_string()),
-                    usage: None,
-                    elapsed_ms,
-                },
+                Err(error) => {
+                    let kind = match &error {
+                        ProviderError::Unauthorized => FailureKind::Unauthorized,
+                        ProviderError::Throttled => FailureKind::Throttled,
+                        ProviderError::Timeout => FailureKind::Timeout,
+                        ProviderError::Network(_) => FailureKind::Network,
+                        ProviderError::ServerError(_) => FailureKind::Server,
+                        _ => FailureKind::Other,
+                    };
+                    AppEvent::ChatFinished {
+                        request_id,
+                        outcome: ChatOutcome::Failed {
+                            message: error.to_string(),
+                            kind,
+                        },
+                        usage: None,
+                        elapsed_ms,
+                    }
+                }
             };
             let _ = sender.send(event);
         }));
@@ -223,6 +236,28 @@ fn execute(effect: Effect, state: &mut AppState, auth: &mut AuthState, worker: &
 }
 
 fn apply(event: AppEvent, state: &mut AppState, auth: &mut AuthState, worker: &mut Worker) {
+    // A real provider outcome is what verifies or rejects a credential; the
+    // header must never keep saying "unverified" after a successful reply.
+    if let AppEvent::ChatFinished { outcome, .. } = &event {
+        match outcome {
+            ChatOutcome::Completed => auth.record_provider_result(&Ok(())),
+            ChatOutcome::Cancelled(_) => {}
+            ChatOutcome::Failed { kind, .. } => {
+                let error = match kind {
+                    FailureKind::Unauthorized => Some(ProviderError::Unauthorized),
+                    FailureKind::Throttled => Some(ProviderError::Throttled),
+                    FailureKind::Timeout => Some(ProviderError::Timeout),
+                    FailureKind::Network => Some(ProviderError::Network(String::new())),
+                    FailureKind::Server => Some(ProviderError::ServerError(0)),
+                    FailureKind::Other => None,
+                };
+                if let Some(error) = error {
+                    auth.record_provider_result(&Err(error));
+                }
+            }
+        }
+        state.connection = connection_from(auth);
+    }
     for effect in app::reduce(state, event) {
         execute(effect, state, auth, worker);
     }
@@ -272,6 +307,19 @@ fn event_loop(
     let mut cache = render::chat::TranscriptCache::default();
     loop {
         terminal.draw(|frame| render::draw(frame, state, theme, &mut cache))?;
+        // Measurement feedback: the renderer knows the real transcript size,
+        // the reducer needs it to clamp scrolling and anchor the view.
+        if let Some((total_lines, view_height)) = cache.viewport.take() {
+            apply(
+                AppEvent::ViewportInfo {
+                    total_lines,
+                    view_height,
+                },
+                state,
+                auth,
+                worker,
+            );
+        }
         if state.should_quit {
             return Ok(());
         }
