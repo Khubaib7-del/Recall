@@ -3,23 +3,37 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
-## 2026-12-12 · Working edit loop (PR #4)
+## 2026-12-12 · Long-context comparison and durable recovery (PR #5)
 
-- **Status:** PR open for owner review on `feat/phase2a-edit-loop`.
-- **Done:** bounded typed edits (helper + caller parameters + base digest)
-  validated against a disposable workspace snapshot; unified diff rendering;
-  Atlas record with citation-to-span resolution; trusted harness (ordinary,
-  spring-forward, fall-back and unaffected caller, negative control);
-  observe/decide/edit/verify/repair-once loop; saved sanitized run records;
-  `recall run --case A|B|C [--offline|--live]` and `recall replay <run-id>`.
-- **Evidence:** Clippy `-D warnings` clean; 80 tests pass locally (76 unit, 4
-  CLI). A and B produce different tested diffs from identical starting code; C
-  asks and writes nothing; a forced wrong first attempt exercises the repair
-  path; two wrong attempts stop with preserved evidence; a stale digest is
-  rejected; the runner accepts a different caller purely through fixture data.
-  Offline only: no model was called.
-- **Blocked:** live A/B/C run pending - `SUBQ_API_KEY` is not available here.
-- **Next:** long-context evidence (PR #5), then replay/scorecard and the demo.
+- **Status:** PR open for owner review on `feat/phase3-evidence-replay`.
+- **Done:** frozen-snapshot model with manifest digests and provenance (the
+  synthetic Orion history is labeled; date-fns v4.1.0 is pinned by a committed
+  hash-verified manifest with a fetch script, content not vendored); three arms
+  (recent-history, BM25 + symbol neighbors following rename links, full
+  context) each recording selected files, bytes and approximate tokens; a
+  comparison runner scoring first-pass decisions with tie detection and a
+  governing-event ablation; a scorecard in Markdown and JSON; a durable
+  operation journal with write-ahead intent, recovery without re-execution, an
+  uncertain outcome that is never retried, and patch-bound test evidence;
+  `recall compare` and `recall journal` commands.
+- **Evidence:** Clippy `-D warnings` clean; 100 tests pass locally (96 unit, 4
+  CLI). Offline only: comparison outcomes are scripted and labeled as such in
+  every scorecard; no model was called. Latency and cost are recorded as
+  unmeasured.
+- **Blocked:** the live three-arm comparison and the real date-fns evidence
+  run await `SUBQ_API_KEY`.
+- **Next:** owner review; then, with a key, one live A/B/C run and the
+  comparison, followed by the competition demo recording.
+
+## 2026-12-12 · Working edit loop (PR #4, merged)
+
+- **Status:** merged as `c633652`.
+- **Done:** bounded typed edits validated against a disposable workspace
+  snapshot; unified diff; Atlas record with span resolution; trusted harness;
+  observe/decide/edit/verify/repair-once loop; saved sanitized records;
+  `recall run` and `recall replay`. 80 tests passed; remote CI green.
+- **Blocked:** live A/B/C run pending (no `SUBQ_API_KEY`).
+- **Next:** long-context comparison and recovery (done above).
 
 ## 2026-12-12 · Phase 2 Savant adapter (PR #3, merged)
 

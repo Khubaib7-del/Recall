@@ -125,6 +125,8 @@ disposable copy and saves its record locally:
 ```powershell
 cargo run --bin recall -- run --case A --offline   # edit loop, saved under runs/
 cargo run --bin recall -- replay offline-A-ef0e98eb # inspect without a key
+cargo run --bin recall -- compare                  # three-arm scorecard, saved under runs/
+cargo run --bin recall -- journal                  # crash, reopen, recover once
 ```
 
 ## Roadmap
