@@ -1,12 +1,17 @@
 //! Welcome screen: connect, explore offline, or quit.
+//!
+//! The rope mark stays visible above the heading, the connection status is
+//! always shown, and the composition is centered as one block.
 
-use crate::tui::app::AppState;
+use crate::tui::app::{AppState, WELCOME_OPTIONS};
 use crate::tui::layout;
-use crate::tui::theme::{space, Theme};
+use crate::tui::logo;
+use crate::tui::render::components;
+use crate::tui::theme::Theme;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::text::Line;
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 fn option_style(theme: &Theme, index: usize, selected: bool, hovered: bool) -> Style {
@@ -24,8 +29,9 @@ fn option_style(theme: &Theme, index: usize, selected: bool, hovered: bool) -> S
     }
 }
 
-fn option_label(index: usize) -> &'static str {
+fn option_label(index: usize, connected: bool) -> &'static str {
     match index {
+        0 if connected => "  Reconnect SubQ  →  ",
         0 => "  Connect SubQ  →  ",
         1 => "  Explore offline demo  ",
         _ => "  Quit  ",
@@ -35,25 +41,24 @@ fn option_label(index: usize) -> &'static str {
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     let area = frame.area();
 
+    let logo_area = Rect {
+        x: area.width.saturating_sub(24) / 2,
+        y: layout::welcome_logo_row(area.height),
+        width: 24.min(area.width),
+        height: layout::LOGO_ROWS,
+    };
+    frame.render_widget(Paragraph::new(logo::rope_lines(theme)), logo_area);
+
     let title_row = layout::welcome_title_row(area.height);
     let title_area = Rect {
         x: area.x,
         y: title_row,
         width: area.width,
-        height: 3,
+        height: 2,
     };
     let title = vec![
-        Line::from(Span::styled(
-            "Welcome to Recall",
-            Style::default()
-                .fg(theme.peach)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            "a coding agent with project memory",
-            Style::default().fg(theme.muted),
-        )),
-        Line::from(""),
+        components::heading("Welcome to Recall", theme),
+        components::subtitle("a coding agent with project memory", theme),
     ];
     frame.render_widget(
         Paragraph::new(title).alignment(Alignment::Center),
@@ -68,11 +73,11 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         let hovered = state.hover == Some(index);
         let label = format!(
             "{:<width$}",
-            option_label(index),
+            option_label(index, state.connection.has_credential),
             width = rect.width as usize
         );
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
+            Paragraph::new(Line::from(ratatui::text::Span::styled(
                 label,
                 option_style(theme, index, selected, hovered),
             ))),
@@ -85,38 +90,37 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         .map(|rect| rect.y + rect.height)
         .unwrap_or(area.height);
     let panel = Rect {
-        x: area.x + space::LG,
-        y: options_bottom + space::SM,
-        width: area.width.saturating_sub(2 * space::LG),
-        height: area.height.saturating_sub(options_bottom + space::SM + 1),
+        x: area.x + area.width / 6,
+        y: options_bottom + 1,
+        width: area.width.saturating_sub(area.width / 3),
+        height: area.height.saturating_sub(options_bottom + 2),
     };
-    let mut lines = Vec::new();
+    let mut lines = vec![Line::from(vec![
+        ratatui::text::Span::styled("connection: ", Style::default().fg(theme.muted)),
+        ratatui::text::Span::styled(
+            state.connection.label.clone(),
+            Style::default().fg(if state.connection.has_credential {
+                theme.mint
+            } else {
+                theme.muted
+            }),
+        ),
+    ])];
     if let Some(notice) = &state.notice {
-        lines.push(Line::from(Span::styled(
-            format!("· {notice}"),
-            Style::default().fg(theme.iris),
-        )));
+        lines.push(components::feedback(
+            components::FeedbackKind::Info,
+            notice,
+            theme,
+        ));
     }
-    if let Some(report) = &state.offline_report {
-        lines.push(Line::from(Span::styled(
-            "Offline fixture demo:",
-            Style::default().fg(theme.mint).add_modifier(Modifier::BOLD),
-        )));
-        for row in report.lines() {
-            lines.push(Line::from(Span::styled(
-                row.to_string(),
-                Style::default().fg(theme.text),
-            )));
-        }
+    if let Some(notice) = &state.auth_notice {
+        lines.push(components::feedback(
+            components::FeedbackKind::Success,
+            notice,
+            theme,
+        ));
     }
-    if !lines.is_empty() {
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .style(Style::default()),
-            panel,
-        );
-    }
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), panel);
 
     let hint = Rect {
         x: area.x,
@@ -125,13 +129,19 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         height: 1,
     };
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            "↑/↓ move · Enter select · click an option · q quit",
-            Style::default().fg(theme.muted),
-        )))
+        Paragraph::new(components::navigation_hint(
+            &[
+                ("↑/↓", "move"),
+                ("Enter", "select"),
+                ("click", "option"),
+                ("q", "quit"),
+            ],
+            theme,
+        ))
         .alignment(Alignment::Center),
         hint,
     );
+    let _ = WELCOME_OPTIONS;
 }
 
 #[cfg(test)]
@@ -155,7 +165,7 @@ mod tests {
     }
 
     #[test]
-    fn options_and_hint_are_visible() {
+    fn options_hint_and_logo_are_visible() {
         let state = AppState::new(true, 100, 30);
         let screen = render(&state);
         assert!(screen.contains("Welcome to Recall"));
@@ -163,6 +173,17 @@ mod tests {
         assert!(screen.contains("Explore offline demo"));
         assert!(screen.contains("Quit"));
         assert!(screen.contains("Enter select"));
+        assert!(screen.contains('╳'), "rope mark stays visible");
+        assert!(screen.contains("connection: offline"));
+    }
+
+    #[test]
+    fn stored_credential_changes_the_label_and_status() {
+        let mut state = AppState::new(true, 100, 30);
+        state.connection = crate::tui::app::ConnectionView::stored();
+        let screen = render(&state);
+        assert!(screen.contains("Reconnect SubQ"));
+        assert!(screen.contains("SubQ: stored"));
     }
 
     #[test]
@@ -183,13 +204,11 @@ mod tests {
     }
 
     #[test]
-    fn notice_and_offline_report_are_shown() {
+    fn notices_are_shown() {
         let mut state = AppState::new(true, 100, 30);
-        state.notice = Some(String::from("Sign-in arrives in PR B."));
-        state.offline_report = Some(String::from("accepted 3/5"));
+        state.auth_notice = Some(String::from("Credential saved."));
         let screen = render(&state);
-        assert!(screen.contains("Sign-in arrives in PR B."));
-        assert!(screen.contains("accepted 3/5"));
+        assert!(screen.contains("Credential saved."));
     }
 
     #[test]
