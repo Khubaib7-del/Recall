@@ -900,16 +900,18 @@ fn complete_slash(state: &mut AppState) {
 }
 
 fn chat_send(state: &mut AppState) -> Vec<Effect> {
-    if state.chat_phase.is_active() {
-        return Vec::new();
-    }
     let text = state.composer.trimmed();
     if text.is_empty() {
         return Vec::new();
     }
+    // Commands stay available while a request runs (quit, status, cancel by
+    // /new's refusal); only ordinary messages wait for the active request.
     if text.starts_with('/') {
         state.composer.clear();
         return execute_command(state, &text);
+    }
+    if state.chat_phase.is_active() {
+        return Vec::new();
     }
     let request_id = state.next_request_id;
     state.next_request_id += 1;
@@ -942,6 +944,24 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
         Some("/clear") => {
             state.transcript.clear();
             state.notice = Some(String::from("Conversation cleared."));
+            Vec::new()
+        }
+        Some("/new") => {
+            // Never submits a pending draft and never mixes request histories:
+            // the request ID keeps increasing and the transcript restarts.
+            if state.chat_phase.is_active() {
+                state.notice = Some(String::from(
+                    "Cancel the active request before starting a new conversation.",
+                ));
+            } else {
+                state.transcript.clear();
+                state.chat_phase = ChatPhase::Idle;
+                state.follow_tail = true;
+                state.scroll_top = 0;
+                state.notice = Some(String::from(
+                    "New conversation. Any trailing text was not sent.",
+                ));
+            }
             Vec::new()
         }
         Some("/status") => {
@@ -2108,5 +2128,30 @@ mod tests {
         for command in commands::COMMANDS {
             assert!(notice.contains(command.name));
         }
+    }
+
+    #[test]
+    fn new_starts_a_fresh_conversation_without_sending_drafts() {
+        let mut app = chat_state();
+        send_message(&mut app, "first question");
+        finish(&mut app, 1, ChatOutcome::Completed);
+        let effects = send_message(&mut app, "/new keep this draft?");
+        assert!(effects.is_empty(), "no model request is made");
+        assert!(app.transcript.is_empty(), "transcript restarts");
+        assert_eq!(app.chat_phase, ChatPhase::Idle);
+        let effects = send_message(&mut app, "second question");
+        assert!(
+            matches!(&effects[0], Effect::SendChat { request_id: 2, messages } if messages.len() == 1),
+            "no history from the previous conversation is mixed in"
+        );
+    }
+
+    #[test]
+    fn new_is_refused_while_a_request_is_active() {
+        let mut app = chat_state();
+        send_message(&mut app, "hello");
+        send_message(&mut app, "/new");
+        assert_eq!(app.transcript.len(), 2, "nothing cleared mid-request");
+        assert!(app.notice.as_deref().unwrap_or("").contains("Cancel"));
     }
 }
