@@ -56,6 +56,8 @@ pub enum Key {
     CtrlC,
     CtrlK,
     CtrlL,
+    CtrlB,
+    CtrlF,
     CtrlA,
     CtrlV,
     CtrlX,
@@ -78,6 +80,7 @@ pub enum Key {
     CtrlShiftRight,
     ShiftEnter,
     F1,
+    F2,
     Unknown,
 }
 
@@ -110,6 +113,8 @@ pub enum AppEvent {
         height: u16,
     },
     MouseScroll {
+        column: u16,
+        row: u16,
         up: bool,
     },
     /// After a frame: how many wrapped lines exist and how many fit. The
@@ -143,6 +148,15 @@ pub enum AppEvent {
         code: String,
         language: String,
     },
+    /// Session list after a refresh.
+    SessionsLoaded(Vec<crate::session_store::StoredSession>),
+    /// A stored conversation was loaded.
+    SessionRestored {
+        session: crate::session_store::StoredSession,
+        messages: Vec<crate::session_store::StoredMessage>,
+    },
+    /// The store assigned an ID to the active session.
+    SessionAssigned(crate::session_store::StoredSession),
 }
 
 /// Explicit outcome of one model request.
@@ -315,6 +329,31 @@ pub enum Effect {
         text: String,
         label: String,
     },
+    /// Reload the session list for this project (optionally filtered).
+    RefreshSessions {
+        query: String,
+    },
+    /// Restore a stored conversation into the workspace.
+    OpenSession {
+        id: String,
+    },
+    /// Persist a finished turn. `session_id` is created first when absent.
+    AppendHistory {
+        session_id: Option<String>,
+        title: Option<String>,
+        turn: u32,
+        role: &'static str,
+        content: String,
+        state: crate::session_store::MessageState,
+        usage_json: Option<String>,
+    },
+    RenameSession {
+        id: String,
+        title: String,
+    },
+    DeleteSession {
+        id: String,
+    },
 }
 
 /// Focusable controls on the authentication screen, in tab order.
@@ -454,6 +493,28 @@ pub struct AppState {
     pub offline_return: Screen,
     /// Where the auth screen returns to.
     pub auth_return: Screen,
+
+    // ---- Session history ----
+    pub history_mode: crate::session_store::HistoryMode,
+    pub sessions: Vec<crate::session_store::StoredSession>,
+    pub sidebar_open: bool,
+    pub sidebar_selected: usize,
+    pub sidebar_scroll: usize,
+    pub sidebar_search: TextBuffer,
+    pub sidebar_hover: Option<usize>,
+    pub sidebar_mode: SidebarMode,
+    pub active_session: Option<crate::session_store::StoredSession>,
+    /// Draft text set aside when switching conversations.
+    pub parked_draft: Option<String>,
+}
+
+/// What the sidebar is doing with keyboard input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarMode {
+    Browse,
+    Search,
+    Rename,
+    ConfirmDelete,
 }
 
 impl AppState {
@@ -514,7 +575,31 @@ impl AppState {
             branch: None,
             offline_return: Screen::Welcome,
             auth_return: Screen::Welcome,
+            history_mode: crate::session_store::HistoryMode::from_env(),
+            sessions: Vec::new(),
+            sidebar_open: false,
+            sidebar_selected: 0,
+            sidebar_scroll: 0,
+            sidebar_search: TextBuffer::new(),
+            sidebar_hover: None,
+            sidebar_mode: SidebarMode::Browse,
+            active_session: None,
+            parked_draft: None,
         }
+    }
+
+    /// The sidebar is docked on wide terminals and an overlay on narrow ones.
+    pub fn sidebar_docked(&self) -> bool {
+        self.width >= 100
+    }
+
+    /// Sessions after applying the sidebar search filter.
+    pub fn filtered_sessions(&self) -> Vec<&crate::session_store::StoredSession> {
+        let query = self.sidebar_search.trimmed().to_lowercase();
+        self.sessions
+            .iter()
+            .filter(|session| query.is_empty() || session.title.to_lowercase().contains(&query))
+            .collect()
     }
 
     /// 0..=REVEAL_STAGES; the final value means the reveal is complete.
@@ -754,9 +839,9 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                 }
             }
         }
-        AppEvent::MouseScroll { up } => {
+        AppEvent::MouseScroll { column, row, up } => {
             if state.screen == Screen::Chat {
-                scroll_by(state, if up { -3 } else { 3 });
+                route_wheel(state, column, row, up);
             }
             Vec::new()
         }
@@ -781,6 +866,47 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
         }
         AppEvent::Notice(text) => {
             state.notice = Some(text);
+            Vec::new()
+        }
+        AppEvent::SessionsLoaded(sessions) => {
+            state.sessions = sessions;
+            state.sidebar_selected = state
+                .sidebar_selected
+                .min(state.sessions.len().saturating_sub(1));
+            Vec::new()
+        }
+        AppEvent::SessionRestored { session, messages } => {
+            // Park the current draft so switching conversations never loses it.
+            if !state.composer.is_empty() {
+                state.parked_draft = Some(state.composer.text());
+            }
+            state.transcript = messages
+                .into_iter()
+                .map(|message| {
+                    let role = if message.role == "user" {
+                        ChatRole::User
+                    } else {
+                        ChatRole::Assistant
+                    };
+                    let mut entry = TranscriptEntry::new(role, &message.content);
+                    entry.cancelled =
+                        message.state == crate::session_store::MessageState::Cancelled;
+                    entry
+                })
+                .collect();
+            state.turn_id = (state.transcript.len() as u64) + 1;
+            state.active_session = Some(session);
+            state.chat_phase = ChatPhase::Idle;
+            state.follow_tail = true;
+            state.composer = state
+                .parked_draft
+                .take()
+                .map(|draft| TextBuffer::with_text(&draft))
+                .unwrap_or_default();
+            Vec::new()
+        }
+        AppEvent::SessionAssigned(session) => {
+            state.active_session = Some(session);
             Vec::new()
         }
         AppEvent::CopyCode {
@@ -903,6 +1029,53 @@ fn activate_welcome(state: &mut AppState, index: usize) -> Vec<Effect> {
 /// Map a pointer position to a composer index, applying click, extend or
 /// double-click semantics. Returns true when the pointer was over the
 /// composer (so the click is consumed).
+/// Route a wheel event by pointer position. Overlays win over underlying
+/// controls; the composer scrolls the draft; the sidebar scrolls its list;
+/// everything else scrolls the transcript.
+fn route_wheel(state: &mut AppState, column: u16, row: u16, up: bool) {
+    let inside = |rect: ratatui::layout::Rect| {
+        column >= rect.x
+            && column < rect.x + rect.width
+            && row >= rect.y
+            && row < rect.y + rect.height
+    };
+    if state.palette_open {
+        let matches = palette_matches(state).len();
+        if matches > 0 {
+            state.palette_selected = if up {
+                state.palette_selected.checked_sub(1).unwrap_or(matches - 1)
+            } else {
+                (state.palette_selected + 1) % matches
+            };
+        }
+        return;
+    }
+    if state.sidebar_open {
+        let sidebar = layout::sidebar_rect_for(state.width, state.height, state.sidebar_docked());
+        if inside(sidebar) {
+            if up {
+                state.sidebar_scroll = state.sidebar_scroll.saturating_sub(3);
+            } else {
+                state.sidebar_scroll += 3;
+            }
+            return;
+        }
+    }
+    let composer = layout::chat_composer_rect(
+        state.width,
+        state.height,
+        state.composer.lines().len() as u16,
+    );
+    if inside(composer) {
+        if up {
+            state.composer.move_up();
+        } else {
+            state.composer.move_down();
+        }
+        return;
+    }
+    scroll_by(state, if up { -3 } else { 3 });
+}
 fn composer_pointer(state: &mut AppState, column: u16, row: u16, extend: bool) -> bool {
     let lines = state.composer.lines().len() as u16;
     let rect = layout::chat_composer_rect(state.width, state.height, lines);
@@ -940,6 +1113,162 @@ fn composer_pointer(state: &mut AppState, column: u16, row: u16, extend: bool) -
         state.composer.set_cursor(index, false);
     }
     true
+}
+fn toggle_sidebar(state: &mut AppState) -> Vec<Effect> {
+    state.sidebar_open = !state.sidebar_open;
+    state.sidebar_mode = SidebarMode::Browse;
+    if state.sidebar_open {
+        vec![Effect::RefreshSessions {
+            query: state.sidebar_search.trimmed(),
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
+fn open_selected_session(state: &mut AppState) -> Vec<Effect> {
+    let filtered = state.filtered_sessions();
+    let Some(session) = filtered.get(state.sidebar_selected) else {
+        return Vec::new();
+    };
+    let id = session.id.clone();
+    // A switch during streaming is refused: a late response must never land
+    // in another conversation.
+    if state.chat_phase.is_active() {
+        state.notice = Some(String::from(
+            "Cancel the active request before switching conversations.",
+        ));
+        return Vec::new();
+    }
+    vec![Effect::OpenSession { id }]
+}
+
+fn sidebar_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    match state.sidebar_mode {
+        SidebarMode::Search => match key {
+            Key::Esc => {
+                state.sidebar_mode = SidebarMode::Browse;
+                state.sidebar_search.clear();
+                vec![Effect::RefreshSessions {
+                    query: String::new(),
+                }]
+            }
+            Key::Enter => {
+                state.sidebar_mode = SidebarMode::Browse;
+                vec![Effect::RefreshSessions {
+                    query: state.sidebar_search.trimmed(),
+                }]
+            }
+            Key::Backspace => {
+                state.sidebar_search.backspace();
+                Vec::new()
+            }
+            Key::Char(character) => {
+                state.sidebar_search.insert(&character.to_string());
+                Vec::new()
+            }
+            _ => Vec::new(),
+        },
+        SidebarMode::Rename => match key {
+            Key::Esc => {
+                state.sidebar_mode = SidebarMode::Browse;
+                state.sidebar_search.clear();
+                Vec::new()
+            }
+            Key::Enter => {
+                let title = state.sidebar_search.trimmed();
+                state.sidebar_mode = SidebarMode::Browse;
+                match (&state.active_session, title.is_empty()) {
+                    (Some(session), false) => {
+                        let id = session.id.clone();
+                        state.sidebar_search.clear();
+                        vec![Effect::RenameSession { id, title }]
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            Key::Backspace => {
+                state.sidebar_search.backspace();
+                Vec::new()
+            }
+            Key::Char(character) => {
+                state.sidebar_search.insert(&character.to_string());
+                Vec::new()
+            }
+            _ => Vec::new(),
+        },
+        SidebarMode::ConfirmDelete => match key {
+            Key::Enter | Key::Char('y') => {
+                state.sidebar_mode = SidebarMode::Browse;
+                let filtered = state.filtered_sessions();
+                let Some(session) = filtered.get(state.sidebar_selected) else {
+                    return Vec::new();
+                };
+                let id = session.id.clone();
+                if state.active_session.as_ref().map(|active| active.id == id) == Some(true)
+                    && state.chat_phase.is_active()
+                {
+                    state.notice =
+                        Some(String::from("Cannot delete the active streaming session."));
+                    return Vec::new();
+                }
+                vec![Effect::DeleteSession { id }]
+            }
+            _ => {
+                state.sidebar_mode = SidebarMode::Browse;
+                Vec::new()
+            }
+        },
+        SidebarMode::Browse => match key {
+            Key::Esc | Key::CtrlB | Key::Char('q') => {
+                state.sidebar_open = false;
+                Vec::new()
+            }
+            Key::Up | Key::Char('k') => {
+                state.sidebar_selected = state.sidebar_selected.saturating_sub(1);
+                Vec::new()
+            }
+            Key::Down | Key::Char('j') => {
+                let count = state.filtered_sessions().len();
+                if state.sidebar_selected + 1 < count {
+                    state.sidebar_selected += 1;
+                }
+                Vec::new()
+            }
+            Key::Enter => open_selected_session(state),
+            Key::Char('r') | Key::F2 => {
+                if let Some(session) = state
+                    .filtered_sessions()
+                    .get(state.sidebar_selected)
+                    .map(|session| (*session).clone())
+                {
+                    state.sidebar_mode = SidebarMode::Rename;
+                    state.sidebar_search = TextBuffer::with_text(&session.title);
+                }
+                Vec::new()
+            }
+            Key::Char('d') | Key::Delete => {
+                if !state.filtered_sessions().is_empty() {
+                    state.sidebar_mode = SidebarMode::ConfirmDelete;
+                }
+                Vec::new()
+            }
+            Key::Char('/') | Key::CtrlF => {
+                state.sidebar_mode = SidebarMode::Search;
+                state.sidebar_search.clear();
+                Vec::new()
+            }
+            Key::PageUp => {
+                state.sidebar_scroll = state.sidebar_scroll.saturating_sub(5);
+                Vec::new()
+            }
+            Key::PageDown => {
+                state.sidebar_scroll += 5;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        },
+    }
 }
 fn activate_offline(state: &mut AppState, control: layout::OfflineControl) -> Vec<Effect> {
     match control {
@@ -984,10 +1313,14 @@ pub fn enter_chat(state: &mut AppState) {
     state.follow_tail = true;
 }
 
+/// Conversation context for the next provider request. Cancelled partial
+/// responses are excluded by default so a truncated answer is not treated as
+/// established context.
 fn history_messages(state: &AppState) -> Vec<crate::chat::Message> {
     state
         .transcript
         .iter()
+        .filter(|entry| !entry.cancelled)
         .map(|entry| crate::chat::Message {
             role: match entry.role {
                 ChatRole::User => crate::chat::Role::User,
@@ -1053,10 +1386,26 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
     state.slash_selected = 0;
     state.chat_phase = ChatPhase::Connecting { request_id };
     state.follow_tail = true;
-    vec![Effect::SendChat {
+    let mut effects = vec![Effect::SendChat {
         request_id,
         messages,
-    }]
+    }];
+    // Local history only; a session is created on first use by the loop.
+    if state.history_mode == crate::session_store::HistoryMode::Local {
+        effects.push(Effect::AppendHistory {
+            session_id: state
+                .active_session
+                .as_ref()
+                .map(|session| session.id.clone()),
+            title: Some(crate::session_store::title_from_message(&text)),
+            turn: state.turn_id as u32,
+            role: "user",
+            content: text,
+            state: crate::session_store::MessageState::Completed,
+            usage_json: None,
+        });
+    }
+    effects
 }
 
 fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
@@ -1167,6 +1516,60 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
                 label: format!("code block {} ({})", index + 1, block.language),
             }]
         }
+        Some("/chats") => toggle_sidebar(state),
+        Some("/resume") => {
+            if !state.sidebar_open {
+                state.sidebar_open = true;
+                return vec![Effect::RefreshSessions {
+                    query: String::new(),
+                }];
+            }
+            open_selected_session(state)
+        }
+        Some("/rename") => {
+            let title = text.split_once(' ').map(|pair| pair.1).unwrap_or("").trim();
+            match (&state.active_session, title.is_empty()) {
+                (Some(session), false) => {
+                    let id = session.id.clone();
+                    vec![Effect::RenameSession {
+                        id,
+                        title: title.to_string(),
+                    }]
+                }
+                (None, _) => {
+                    state.notice = Some(String::from("No active conversation to rename."));
+                    Vec::new()
+                }
+                (_, true) => {
+                    state.sidebar_open = true;
+                    state.sidebar_mode = SidebarMode::Rename;
+                    Vec::new()
+                }
+            }
+        }
+        Some("/search") => {
+            let query = text.split_once(' ').map(|pair| pair.1).unwrap_or("").trim();
+            state.sidebar_open = true;
+            state.sidebar_mode = SidebarMode::Search;
+            state.sidebar_search = TextBuffer::with_text(query);
+            vec![Effect::RefreshSessions {
+                query: query.to_string(),
+            }]
+        }
+        Some("/history") => {
+            let argument = text.split_once(' ').map(|pair| pair.1).unwrap_or("").trim();
+            use crate::session_store::HistoryMode;
+            state.history_mode = match argument {
+                "on" => HistoryMode::Local,
+                "off" => HistoryMode::SessionOnly,
+                _ => state.history_mode,
+            };
+            state.notice = Some(format!(
+                "Conversation history: {}. Local only - never used for training or sent anywhere.",
+                state.history_mode.label()
+            ));
+            Vec::new()
+        }
         Some("/help") => {
             let mut help = String::from("Commands: ");
             for command in commands::COMMANDS {
@@ -1245,7 +1648,7 @@ fn chat_finished(
                 elapsed_ms,
             };
             if usage.is_some() {
-                state.last_usage = usage;
+                state.last_usage = usage.clone();
             }
         }
         ChatOutcome::Cancelled(reason) => {
@@ -1273,7 +1676,41 @@ fn chat_finished(
             }
         }
     }
-    Vec::new()
+    // Persist the finished assistant message (local history only). A
+    // cancelled partial response is stored as cancelled, marked in the
+    // transcript, and is not included in later provider context by default.
+    let mut effects = Vec::new();
+    if state.history_mode == crate::session_store::HistoryMode::Local {
+        let stored_state = match &state.chat_phase {
+            ChatPhase::Completed { .. } => crate::session_store::MessageState::Completed,
+            ChatPhase::Cancelled { .. } => crate::session_store::MessageState::Cancelled,
+            _ => crate::session_store::MessageState::Failed,
+        };
+        if let Some(entry) = state
+            .transcript
+            .iter()
+            .rev()
+            .find(|entry| entry.role == ChatRole::Assistant)
+        {
+            if !entry.text.is_empty() {
+                effects.push(Effect::AppendHistory {
+                    session_id: state
+                        .active_session
+                        .as_ref()
+                        .map(|session| session.id.clone()),
+                    title: None,
+                    turn: state.turn_id as u32,
+                    role: "assistant",
+                    content: entry.text.clone(),
+                    state: stored_state,
+                    usage_json: usage
+                        .as_ref()
+                        .and_then(|usage| serde_json::to_string(usage).ok()),
+                });
+            }
+        }
+    }
+    effects
 }
 
 /// Scroll by `delta` lines. The first upward scroll starts from the true
@@ -1347,6 +1784,12 @@ fn palette_key(state: &mut AppState, key: Key) -> Vec<Effect> {
 fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     if state.palette_open {
         return palette_key(state, key);
+    }
+    if key == Key::CtrlB {
+        return toggle_sidebar(state);
+    }
+    if state.sidebar_open {
+        return sidebar_key(state, key);
     }
     let suggestions = slash_suggestions(state);
     match key {
@@ -2139,8 +2582,13 @@ mod tests {
         send_message(&mut app, "first");
         reduce(&mut app, AppEvent::Key(Key::Esc));
         let effects = send_message(&mut app, "second");
+        // The cancelled partial assistant answer is excluded from provider
+        // history: only the two user messages are sent.
         assert!(
-            matches!(&effects[0], Effect::SendChat { request_id: 2, messages } if messages.len() == 3)
+            matches!(&effects[0], Effect::SendChat { request_id: 2, messages }
+                if messages.len() == 2
+                    && messages.iter().all(|message| message.role == crate::chat::Role::User)),
+            "{effects:?}"
         );
         delta(&mut app, 2, "fresh");
         assert_eq!(app.transcript.last().unwrap().text, "fresh");

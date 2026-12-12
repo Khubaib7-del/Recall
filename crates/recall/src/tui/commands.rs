@@ -9,7 +9,27 @@ pub struct Command {
     pub description: &'static str,
 }
 
-pub const COMMANDS: [Command; 9] = [
+pub const COMMANDS: [Command; 14] = [
+    Command {
+        name: "/chats",
+        description: "Conversation history sidebar",
+    },
+    Command {
+        name: "/resume",
+        description: "Open the selected conversation",
+    },
+    Command {
+        name: "/rename",
+        description: "Rename the current conversation",
+    },
+    Command {
+        name: "/search",
+        description: "Search conversations",
+    },
+    Command {
+        name: "/history",
+        description: "Show or change history mode",
+    },
     Command {
         name: "/copy",
         description: "Copy the last code block",

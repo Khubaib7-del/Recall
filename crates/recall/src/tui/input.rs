@@ -15,6 +15,8 @@ pub fn map_key(key: KeyEvent) -> Key {
         KeyCode::Char('c') if control => Key::CtrlC,
         KeyCode::Char('k') if control => Key::CtrlK,
         KeyCode::Char('l') if control => Key::CtrlL,
+        KeyCode::Char('b') if control => Key::CtrlB,
+        KeyCode::Char('f') if control => Key::CtrlF,
         KeyCode::Char('a') if control => Key::CtrlA,
         KeyCode::Char('v') if control => Key::CtrlV,
         KeyCode::Char('x') if control => Key::CtrlX,
@@ -59,6 +61,7 @@ pub fn map_key(key: KeyEvent) -> Key {
         KeyCode::PageUp => Key::PageUp,
         KeyCode::PageDown => Key::PageDown,
         KeyCode::F(1) => Key::F1,
+        KeyCode::F(2) => Key::F2,
         _ => Key::Unknown,
     }
 }
@@ -89,8 +92,16 @@ pub fn translate(event: Event) -> Option<AppEvent> {
                 column: mouse.column,
                 row: mouse.row,
             }),
-            MouseEventKind::ScrollUp => Some(AppEvent::MouseScroll { up: true }),
-            MouseEventKind::ScrollDown => Some(AppEvent::MouseScroll { up: false }),
+            MouseEventKind::ScrollUp => Some(AppEvent::MouseScroll {
+                column: mouse.column,
+                row: mouse.row,
+                up: true,
+            }),
+            MouseEventKind::ScrollDown => Some(AppEvent::MouseScroll {
+                column: mouse.column,
+                row: mouse.row,
+                up: false,
+            }),
             _ => None,
         },
         Event::Paste(text) => Some(AppEvent::Paste(text)),
@@ -197,11 +208,19 @@ mod tests {
         };
         assert_eq!(
             translate(wheel(MouseEventKind::ScrollUp)),
-            Some(AppEvent::MouseScroll { up: true })
+            Some(AppEvent::MouseScroll {
+                column: 10,
+                row: 10,
+                up: true
+            })
         );
         assert_eq!(
             translate(wheel(MouseEventKind::ScrollDown)),
-            Some(AppEvent::MouseScroll { up: false })
+            Some(AppEvent::MouseScroll {
+                column: 10,
+                row: 10,
+                up: false
+            })
         );
     }
 
