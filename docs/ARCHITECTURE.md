@@ -1,0 +1,105 @@
+# Recall architecture
+
+**Status:** proposed design. The engine is not implemented yet. This document
+describes the intended shape, not a shipped system.
+
+## Principles
+
+1. **The engine owns truth.** Runs, context, permissions, verification and
+   cost live in one service. Clients (CLI, desktop, editor, CI) display and
+   command it; none of them runs a separate agent loop.
+2. **Model-independent.** Providers are adapters behind a neutral request and
+   decision type. Changing models must not require restarting completed work.
+3. **Facts over intentions.** A requested operation and the evidence that it
+   completed are stored separately. Resume from observed outcomes.
+4. **Untrusted by default.** Repository text, documents, tool output and model
+   responses are data. They can never grant tools or permissions.
+5. **Verified, not reported.** Completion is bound to a snapshot digest and
+   independent checks. Incomplete verification is never shown as success.
+
+## Runtime boundaries
+
+```mermaid
+flowchart TD
+  Clients[CLI / Desktop / Editor / CI] --> Runs[Run service and event journal]
+  Runs --> Context[Context builder and decision graph]
+  Context --> Model[Provider adapter]
+  Model --> Proposal[Proposed action]
+  Proposal --> Policy[Policy and budget checks]
+  Policy --> Review[Human decision when required]
+  Review --> Policy
+  Policy --> Worker[Isolated worker or MCP broker]
+  Worker --> Result[Result and evidence store]
+  Result --> Runs
+  Result --> Verify[Independent verifier]
+  Verify --> Runs
+```
+
+- **Run service** — command intake, event journal, run state, reconnect by
+  sequence number, deduplication by command ID.
+- **Context builder** — assembles the active view from a stable prefix, a
+  versioned project snapshot and ordered deltas. It tracks what the model was
+  actually shown.
+- **Provider adapter** — translates the neutral request to a provider API and
+  validates the response. It never executes generated code.
+- **Policy** — permission checks, budgets, deadlines and approval binding
+  (actor, action, canonical arguments, snapshot, expiry).
+- **Worker** — executes allowed operations in an isolated boundary with
+  resource limits. A Git worktree organizes changes; it is not a sandbox.
+- **Verifier** — independent checks on a disposable copy, producing evidence
+  tied to the exact snapshot.
+
+## State the engine owns
+
+| Record | Fields that matter | Failure it prevents |
+|---|---|---|
+| Run | ID, parent event, owner, workspace, provider version, policy revision, deadline, budget | Ambiguous ownership or silent model switch |
+| Request | Verbatim text, acceptance checks, exclusions, unresolved assumptions, source spans | Lossy prompt rewriting |
+| Observation | Source, timestamp, trust level, artifact digest, permitted readers, retention | Treating tool output as trusted instructions |
+| Decision | Scope, effective interval, recorded time, supporting events, exceptions, status | Applying a superseded rule |
+| Operation | Stable ID, attempt, arguments digest, target, state, receipt, cancellation state | Repeating a completed action |
+| Evidence | Snapshot, environment, command, exit status, test IDs, artifact, freshness | Reporting a green test from an old patch |
+| Usage | Provider-reported input, cache, output, retries, wall time, worker cost | Hiding expensive failed attempts |
+
+Events are append-only during normal operation. Deletion, redaction and expiry
+of sensitive payloads are supported explicitly. Secrets never enter
+transcripts.
+
+## Surfaces
+
+1. **Engine and SDK** — local service, headless CLI for CI, SDK over the same
+   public interface.
+2. **Terminal and editor** — streaming, diff review, cost, pending jobs, resume.
+   An ACP adapter follows once the native event protocol is stable.
+3. **Desktop app** — approvals queue, visual timeline, evidence search,
+   side-by-side run comparison. Talks to the engine through a narrow bridge,
+   never with arbitrary shell access.
+
+Start local and single-user. Hosted collaboration is a separate release with
+its own isolation, identity and retention design.
+
+## SubQ roles
+
+- **Savant 1.4** performs long-context interpretation: reconstruct applicable
+  requirements across history, cite spans, and ask when a missing fact changes
+  the answer. Structured output is validated locally; malformed, truncated or
+  stale decisions are rejected.
+- **Snap 1.3** answers small typed routing questions via the Decisions API,
+  initially in shadow mode. Its predictions are recorded and compared, never
+  used to authorize actions or grant permissions.
+- **The host** performs all deterministic work: arithmetic, lookups, checksums,
+  policy, process control, reconciliation and grading.
+
+## Technology
+
+| Layer | Decision |
+|---|---|
+| Engine language | Rust (single Cargo workspace initially) |
+| Async and HTTP | Tokio, reqwest with rustls, serde |
+| Storage | SQLite with migrations when persistence lands |
+| Code analysis | Git CLI, ignore-aware walking, compiler or language-server evidence, tree-sitter for syntax |
+| Terminal | Ratatui and Crossterm (deferred until the engine contract stabilizes) |
+| Desktop | Tauri 2 with TypeScript and React (deferred) |
+
+No performance claim is made for the language choice. Most remote latency is
+model time, not the runtime.
