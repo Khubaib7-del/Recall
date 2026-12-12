@@ -7,9 +7,10 @@ kept outside this repository.
 |---|---|
 | [../README.md](../README.md) | Project overview, vision, architecture summary, competition participation |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Engine boundaries, owned state, surfaces, SubQ roles, technology |
-| [ROADMAP.md](ROADMAP.md) | Milestones and exit conditions |
+| [ROADMAP.md](ROADMAP.md) | Milestones, exit conditions and the platform support matrix |
 | [RELEASING.md](RELEASING.md) | Versioning, release readiness and the maintainer procedure |
+| [adr/](adr/) | Architecture decision records |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | Branch, commit, PR and check expectations |
-| [../SECURITY.md](../SECURITY.md) | Supported versions, private reporting, threat-model scope |
+| [../SECURITY.md](../SECURITY.md) | Supported versions, private reporting, credential handling |
 | [../PROGRESS.md](../PROGRESS.md) | Current status and continuity between sessions |
 | [brand/](brand/) | Banner and logo assets (SVG) |

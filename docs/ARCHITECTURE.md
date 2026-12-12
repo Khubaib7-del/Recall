@@ -23,7 +23,10 @@ crates/recall/
   src/arms.rs     recent-history, retrieval (BM25 + symbols + renames) and full arms
   src/comparison.rs three-arm scoring, tie detection, ablation and scorecard
   src/journal.rs  durable operation journal, recovery and evidence invalidation
-  src/main.rs     `recall demo|decide|run|replay|compare|journal` CLI
+  src/platform.rs per-OS directories, support matrix and support levels
+  src/auth.rs     credential store interface, OS keyring, session fallback
+  src/chat.rs     free-form multi-turn conversation and the interactive session
+  src/main.rs     `recall chat|demo|decide|run|replay|compare|journal|support` CLI
   tests/cli.rs    end-to-end binary checks
 ```
 
@@ -112,16 +115,26 @@ transcripts.
 
 ## Surfaces
 
-1. **Engine and SDK** — local service, headless CLI for CI, SDK over the same
+1. **Engine and SDK** - local service, headless CLI for CI, SDK over the same
    public interface.
-2. **Terminal and editor** — streaming, diff review, cost, pending jobs, resume.
+2. **Terminal and editor** - streaming, diff review, cost, pending jobs, resume.
    An ACP adapter follows once the native event protocol is stable.
-3. **Desktop app** — approvals queue, visual timeline, evidence search,
+3. **Desktop app** - approvals queue, visual timeline, evidence search,
    side-by-side run comparison. Talks to the engine through a narrow bridge,
    never with arbitrary shell access.
 
 Start local and single-user. Hosted collaboration is a separate release with
 its own isolation, identity and retention design.
+
+## Interactive session
+
+A bare `recall` on a terminal and `recall chat` enter the same session; piped
+input keeps the scriptable demo. The session has its own `Session` history of
+plain messages, separate from the structured decision parser, and talks to the
+model through a separate `ChatTransport`. Sign-in is a hidden prompt; the key
+is stored in the OS credential store or held for the session only. The flow is
+designed so it can be tested with injected streams, and decisions about it are
+recorded in the ADRs under `docs/adr`.
 
 ## SubQ roles
 

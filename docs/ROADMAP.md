@@ -1,61 +1,75 @@
 # Roadmap
 
-Planning estimate, not a commitment. Re-estimated after the first integrated
-run. The engine comes first; terminal and desktop polish come after the
-protocol is stable.
+Planning estimate, not a commitment. The engine comes first; every surface
+shares one Rust engine and one session/event format. Phase numbers identify
+capabilities, not PR numbers - work is selected from the actual repository
+state, and a later capability may be pulled forward when it is small,
+testable and useful.
 
-## Competition target
+## Where we are
+
+`v0.1.0-alpha.1` is the first preview: offline foundations are merged, live
+provider evidence is not yet published. Interactive work is in progress.
+
+| # | Milestone | Status | Exit condition |
+|---|---|---|---|
+| 0 | Repository foundation | Done | Public docs, governance and licensing merged |
+| 1 | Deterministic offline experiment | Done | Reproducible offline run with tests |
+| 2 | Savant provider boundary | Done (live pending) | Mocked edge cases plus one live receipt |
+| 3 | Bounded edit loop | Done (live pending) | A/B different tested diffs; C asks; repair path tested |
+| 4 | Long-context comparison | Done (live pending) | Three matched arms, tie detection, ablation |
+| 5 | Interactive session and sign-in | In progress | Chat with saved or session-only credentials; no prompt when redirected |
+| 6 | Project tools | Planned | List, search and read tools in a trusted project |
+| 7 | Edit and verify on real code | Planned | Compiler and real tests on a disposable copy; owner applies the diff |
+| 8 | Memory and recovery | Planned | Rename and exception survive restart; stale rules revalidate |
+| 9 | Production execution and sandboxing | Planned | Disconnected client, killed worker, forbidden access, unknown outcome |
+| 10 | Atlas graph memory and decision export | Planned | Exported decision resolves to original evidence |
+| 11 | Adaptive context | Planned | Exact evidence restored after compaction; cost per verified completion |
+| 12 | Skills and MCP extensions | Planned | Activation, inactivity, revocation and failure demonstrated |
+| 13 | Model routing and portable sessions | Planned | Resume on another permitted provider without redoing a verified effect |
+| 14 | Mouse-first terminal | Planned | Keyboard equivalents, resize, selection, three-OS native checks |
+| 15 | Cross-platform desktop application | Planned | Packaged app resumes a CLI task with identical operation IDs |
+| 16 | Parallel agents and distributed execution | Planned | Worker recovery, overlapping patch detection, no duplicated effects |
+| 17 | Continuous evaluation | Planned | One regression reproduced, fixed on held-out tasks, rollback shown |
+
+## Platform support
+
+The CLI and engine target Windows, macOS and Linux. `recall support` prints
+this matrix from the binary; the table is updated in the same PR as the
+evidence.
+
+| Target | CLI | Desktop | Credential store | Notes |
+|---|---|---|---|---|
+| Windows x64 | CI-tested | Pending | Windows Credential Manager | Primary development platform; clean-machine run not yet recorded |
+| macOS (Apple Silicon / Intel) | CI-tested | Pending | Keychain | CI build and test only so far |
+| Linux x64 | CI-tested | Pending | Secret Service or session-only | Headless sessions fall back to session-only credentials |
+| Windows ARM64 | Pending | Pending | Windows Credential Manager | Untested architecture |
+| Linux ARM64 | Pending | Pending | Secret Service or session-only | Untested architecture |
+
+Support levels are explicit: **released**, **manually verified**,
+**CI-tested**, **build-only** and **pending**. A green job on one OS is never
+evidence for another.
+
+## Near-term order
+
+1. Interactive session and sign-in (this milestone).
+2. Project tools: scoped list, search and read on a trusted project.
+3. Edit and verify on real code: real compiler and test runner, owner-applied diff.
+4. Competition evidence: the same loop with matched context arms and a replay.
+5. Memory, recovery and sandboxing slices pulled forward as capacity allows.
+
+## Competition slice
 
 The demo starts with a developer request and ends with a reviewable diff, a
 distinguishing test and the historical evidence for the change. Repeat with
 one changed decision: the correct behavior must change. Remove a necessary
-fact: the agent must leave the code untouched and ask a precise question.
-
-Critical path: CI baseline -> offline grader -> Savant adapter -> working edit
-loop -> long-context comparison -> replay and demo. Snap routing is optional
-and is deferred before it compromises the edit loop or the evidence.
-
-## Now
-
-- **Repository foundation**: merged (PR #1).
-- **CI baseline**: Windows and Linux Rust checks plus a Markdown link check.
-- **Deterministic experiment** (this milestone): Cargo workspace, `recall`
-  binary, offline Orion fixture, independent grader and demo.
-
-## Competition slice
-
-1. **Deterministic experiment** (headless). One caller, two existing helpers,
-   paired histories A/B that differ only in one rule's text, and C which lacks
-   a necessary fact. An independent grader scores proposals; no API calls.
-2. **Direct Savant integration.** Provider-neutral request type, fake
-   transport, strict structured output, dry-run manifest, sanitized receipts.
-   Offline edge cases first; one tiny live call only with explicit
-   authorization.
-3. **Working edit loop.** Observe the caller and history, decide with Savant,
-   apply a bounded edit to a disposable copy, verify with a trusted harness,
-   repair once on a behavioral failure, or stop and preserve the evidence.
-   A and B must produce different tested diffs; C must ask and write nothing.
-4. **Long-context evidence.** Frozen public source snapshot with history,
-   renames and tests. Compare matched recent-history, retrieval and
-   full-context arms under identical conditions. Report failures and costs.
-5. **Recoverable execution and demo.** Durable operation with receipt,
-   interruption and recovery, stale-patch rejection, redacted replay and
-   scorecard. Competition recording uses real numbers only.
-
-## Optional
-
-- **Snap routing (shadow).** Measure history routing against local rules;
-  include an uncertain case; always fail back to the normal path. Execute only
-  after the critical path is green.
+fact: the agent must ask a precise question instead of writing.
 
 ## After the competition
 
-- Isolated worker and project boundaries; model handoff and reversible working
-  memory; decision-graph invalidation.
-- Skill evaluation and read-only MCP with baselines.
-- Terminal interface, then desktop app on the same engine.
-- Broader language support, remote workers, signed extensions and team
-  controls only with independent security review.
+Broader platforms and architectures, remote workers, signed extensions, team
+controls and desktop parity follow only after the safety and verification
+checks for each capability pass.
 
 ## Explicitly deferred
 
