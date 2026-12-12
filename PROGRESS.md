@@ -3,6 +3,28 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-12 · Interactive chat workspace (PR #13)
+
+- **Status:** PR open for owner review on `feat/tui-chat`.
+- **Done:** workspace-first launch (bare `recall` opens the TUI when a terminal
+  is attached; an existing credential goes straight to chat; scripts keep the
+  demo; `recall chat --plain` remains), chat workspace with header, empty
+  state, persistent composer, multiline editing and paste, scrolling with
+  tail-following, streamed replies on a worker thread with request IDs,
+  explicit lifecycle phases, cancellation (Escape/Ctrl+C), stale-event
+  dropping, usage only when the provider returns it, slash autocomplete,
+  Ctrl+K palette, and `/help /status /login /logout /clear /demo /quit`.
+  Conversations stay in memory; nothing is persisted by default.
+- **Evidence:** fmt, Clippy `-D warnings` and the workspace suite pass locally
+  (266 tests: 262 unit, 4 CLI). Streaming states, cancellation, late events,
+  new-request-after-cancel, empty input, multiline paste, scrolling, palette
+  and autocomplete are covered by injected-event tests; screens at 80x24,
+  100x30, 140x40 and 61x19 by TestBackend.
+- **Not verified:** real terminal session and any live Savant request; no key
+  is used by the development agent.
+- **Next:** owner review; then silk logo rendering (PR #14) and Markdown
+  (PR #15) per the revised sequence.
+
 ## 2026-12-12 · Auth UX fixes and silk identity (PR #12)
 
 - **Status:** PR open for owner review on `fix/tui-auth-ux-and-brand`.

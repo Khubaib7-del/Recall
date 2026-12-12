@@ -152,18 +152,26 @@ flowchart LR
   Render --> Terminal
 ```
 
-- `tui/app.rs` - application state and the pure `reduce` function.
+- `tui/app.rs` - application state and the pure `reduce` function; chat
+  lifecycle phases keyed by request ID.
 - `tui/input.rs` - the only module that knows crossterm event types.
 - `tui/layout.rs` - geometry shared by rendering and mouse hit-testing.
-- `tui/render/` - launch and welcome screens; reads state, never mutates it.
+- `tui/masked.rs` - credential buffer whose only rendering path is a mask.
+- `tui/text.rs` - pure multiline composer buffer.
+- `tui/commands.rs` - the command registry used by slash autocomplete and
+  the palette.
+- `tui/render/` - launch, welcome, auth, offline and chat screens plus
+  reusable components; reads state, never mutates it.
 - `tui/terminal.rs` - alternate-screen lifecycle with restore-on-drop and a
   panic hook.
 - `tui/theme.rs` - the design tokens, including limited-color and monochrome
   variants.
 
-The loop polls at the frame interval only while an animation is running and
-blocks on input otherwise. The plain REPL remains the default and
-`recall chat --plain` stays available permanently.
+The loop polls at the frame interval only while something animates or a request
+is in flight, and blocks on input otherwise. Model requests run on a worker
+thread feeding a bounded queue, so the UI never blocks and no streamed text is
+lost. Bare `recall` opens this workspace on a terminal; scripts keep the demo,
+and `recall chat --plain` stays available permanently.
 
 ## SubQ roles
 
