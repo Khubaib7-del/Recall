@@ -27,14 +27,18 @@ discussions, documentation fixes and small, well-tested code changes.
 
 ## Checks
 
-The Rust workspace does not exist yet; these become mandatory once it lands.
-The expected commands are:
+The workspace exists now, so these checks are mandatory for any code change:
 
 ```powershell
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo run --locked --offline --bin recall -- demo
 ```
+
+CI runs the same commands on Windows and Linux, plus a Markdown link check.
+The first build may need network access to resolve dependencies; runtime and
+the demo stay fully offline.
 
 For documentation-only changes, verify that every relative link resolves,
 images render, and Markdown still displays correctly.

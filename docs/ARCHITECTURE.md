@@ -1,7 +1,25 @@
 # Recall architecture
 
-**Status:** proposed design. The engine is not implemented yet. This document
-describes the intended shape, not a shipped system.
+**Status:** proposed design with a first implemented slice. The Phase 1
+offline experiment exists in `crates/recall`; the full engine is not
+implemented yet.
+
+## Implemented today (Phase 1)
+
+```text
+crates/recall/
+  src/civil.rs    local wall clock vs UTC instant, Gregorian dates, day counts
+  src/sha256.rs   source and patch digests
+  src/fixture.rs  Orion cases A/B/C, sources, answer key, fixed intervals
+  src/grader.rs   independent proposal grading
+  src/demo.rs     offline demo report
+  src/main.rs     `recall demo` CLI
+  tests/cli.rs    end-to-end binary checks
+```
+
+The grader compares proposals against a separate answer key and the current
+source digest. It never derives the expected result by running the candidate
+under test, and the answer key never appears in a model packet.
 
 ## Principles
 
