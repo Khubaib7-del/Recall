@@ -3,6 +3,20 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-12 · Auth UX fixes and silk identity (PR #12)
+
+- **Status:** PR open for owner review on `fix/tui-auth-ux-and-brand`.
+- **Done:** new silk infinity ribbon brand assets (banner, white and black
+  marks) committed as supplied; singular tagline "a coding agent with project
+  memory" in the README alt text, launch caption and tests; auth simplified to
+  masked field + save checkbox + Connect + Back; explicit confirmation before
+  replacing a stored credential; temporary keys never overwrite the saved one;
+  feedback wraps with dynamic height; offline controls follow content.
+- **Evidence:** fmt, Clippy `-D warnings` and the suite pass locally (224
+  tests: 220 unit, 4 CLI). Renders checked at 80x24, 100x30, 140x40 and
+  61x19 with TestBackend. No real-terminal recording; no model request.
+- **Next:** owner review; then PR #13 - interactive chat workspace.
+
 ## 2026-12-12 · TUI authentication and offline screens (PR B)
 
 - **Status:** PR open for owner review on `feat/tui-auth`.
