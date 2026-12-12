@@ -102,12 +102,30 @@ fn done_frame() -> String {
 
 /// The client detects a closed connection by a write failure on a later
 /// chunk; the server reports it so the test can observe cleanup.
+/// Observe the client closing the connection: a read returns 0 (EOF) or an
+/// error once the peer is gone. Never writes into the stream, which would
+/// corrupt the chunked body.
 fn detect_disconnect(stream: &mut std::net::TcpStream, events: &Sender<String>) {
-    for _ in 0..200 {
-        std::thread::sleep(Duration::from_millis(25));
-        if stream.write_all(b"x").is_err() {
-            let _ = events.send(String::from("disconnected"));
-            return;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .expect("timeout");
+    for _ in 0..100 {
+        let mut buffer = [0u8; 64];
+        match stream.read(&mut buffer) {
+            Ok(0) => {
+                let _ = events.send(String::from("disconnected"));
+                return;
+            }
+            Ok(_) => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => {
+                let _ = events.send(String::from("disconnected"));
+                return;
+            }
         }
     }
     let _ = events.send(String::from("still-open"));
