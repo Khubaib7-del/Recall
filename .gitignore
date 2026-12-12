@@ -1,0 +1,17 @@
+# Local tooling and private configuration
+/.opencode/
+
+# Private research foundation (kept local, not published)
+/Recall-Engine-Research.md
+/Recall-Stack.md
+/Recall-SubQ.md
+/Recall-Evaluation.md
+/Recall-Start.md
+/Savant-Build.md
+
+# Rust build output
+/target/
+
+# OS noise
+.DS_Store
+Thumbs.db
