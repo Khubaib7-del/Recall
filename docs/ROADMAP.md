@@ -50,6 +50,23 @@ Support levels are explicit: **released**, **manually verified**,
 **CI-tested**, **build-only** and **pending**. A green job on one OS is never
 evidence for another.
 
+## Learning direction (long-term)
+
+Recall is designed to eventually improve from its own experience, but the
+distinctions matter and are kept explicit:
+
+| Concept | What it means | Status today |
+|---|---|---|
+| Project memory | Scoped decisions and evidence kept for a project | Designed; not implemented |
+| Continuous evaluation | Measuring a frozen system on fixed tasks | Experiment backlog only |
+| Continual learning | Updating stored experience or preferences (not weights) from outcomes | Long-term direction |
+| Reinforcement learning | Updating a policy from rewards in an approved sandbox | Long-term direction |
+| Optional model training | Changing model weights on licensed, consented data | Out of scope |
+
+None of these capabilities exist yet. Conversations are not persisted, no
+training data is collected, and no analytics are sent. Any future learning
+system must pass privacy and consent gates first and can never override
+permissions, sandboxing, credential boundaries or user approval.
 ## Near-term order
 
 1. Interactive session and sign-in (this milestone).

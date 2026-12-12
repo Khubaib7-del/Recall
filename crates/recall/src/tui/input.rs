@@ -14,6 +14,13 @@ pub fn map_key(key: KeyEvent) -> Key {
         KeyCode::Char('c') if control => Key::CtrlC,
         KeyCode::Char('k') if control => Key::CtrlK,
         KeyCode::Char(character) => Key::Char(character),
+        KeyCode::Enter
+            if key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+        {
+            Key::AltEnter
+        }
         KeyCode::Enter => Key::Enter,
         KeyCode::Esc => Key::Esc,
         KeyCode::Up => Key::Up,

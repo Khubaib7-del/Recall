@@ -1,6 +1,7 @@
 //! Frame rendering. Pure: reads [`AppState`], writes to the frame buffer.
 
 pub mod auth;
+pub mod chat;
 pub mod components;
 mod launch;
 mod offline;
@@ -14,7 +15,7 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
+pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut chat::TranscriptCache) {
     let area = frame.area();
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         let message = vec![
@@ -37,5 +38,6 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         Screen::Welcome => welcome::draw(frame, state, theme),
         Screen::Auth => auth::draw(frame, state, theme),
         Screen::Offline => offline::draw(frame, state, theme),
+        Screen::Chat => chat::draw(frame, state, theme, cache),
     }
 }

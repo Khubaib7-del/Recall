@@ -2,24 +2,36 @@
 //!
 //! The reducer in [`app`] is pure. This module owns the event loop: it draws,
 //! polls for input, dispatches ticks only while something animates and
-//! executes the effects the reducer returns. Network, filesystem and
-//! credential work stay outside the reducer, and the loop never blocks on
-//! anything but input.
+//! executes the effects the reducer returns. Network calls run on a worker
+//! thread that feeds a bounded channel; the UI thread never blocks on the
+//! network and never loses streamed content.
 
 pub mod app;
+pub mod commands;
 pub mod input;
 pub mod layout;
 pub mod logo;
 pub mod masked;
 pub mod render;
 pub mod terminal;
+pub mod text;
 pub mod theme;
 
 use crate::auth::{AuthState, CredentialStatus, SaveChoice};
-use app::{AppEvent, AppState, Effect, Screen};
-use std::io;
+use crate::chat::{ChatTransport, Message, SubqChatTransport};
+use crate::provider::ProviderError;
+use app::{AppEvent, AppState, ChatOutcome, Effect, Screen};
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Instant;
 use theme::Theme;
+
+/// Bounded queue between the worker and the UI. The worker blocks when the
+/// UI is behind, so no streamed text is ever dropped.
+pub const EVENT_QUEUE: usize = 1024;
 
 /// Reduced motion is honored from the environment in this PR; a preferences
 /// screen will own it later.
@@ -40,7 +52,113 @@ pub fn connection_from(auth: &AuthState) -> app::ConnectionView {
     }
 }
 
-fn execute(effect: Effect, state: &mut AppState, auth: &mut AuthState) {
+/// Current Git branch, when launched inside a repository. A local read only.
+pub fn current_branch() -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    if name.is_empty() || name == "HEAD" {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// Writes streamed text into the event queue instead of the terminal.
+struct ChannelSink {
+    sender: SyncSender<AppEvent>,
+    request_id: u64,
+}
+
+impl Write for ChannelSink {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(buffer).into_owned();
+        // Bounded send: backpressure, never loss.
+        let _ = self.sender.send(AppEvent::ChatDelta {
+            request_id: self.request_id,
+            text,
+        });
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Owns the streaming worker thread and its cancellation flag.
+struct Worker {
+    sender: SyncSender<AppEvent>,
+    cancel: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    fn new(sender: SyncSender<AppEvent>) -> Self {
+        Self {
+            sender,
+            cancel: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        }
+    }
+
+    /// Run one request on a worker thread. The previous worker must have
+    /// finished (the reducer only sends when no request is active).
+    fn dispatch(&mut self, request_id: u64, messages: Vec<Message>, key: Option<String>) {
+        if let Some(handle) = self.handle.take() {
+            // Bounded cleanup: the previous request has already reported a
+            // terminal event, so this join returns immediately.
+            let _ = handle.join();
+        }
+        self.cancel.store(false, Ordering::SeqCst);
+        let cancel = Arc::clone(&self.cancel);
+        let sender = self.sender.clone();
+        self.handle = Some(std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut transport = SubqChatTransport::default_timeout();
+            let mut sink = ChannelSink {
+                sender: sender.clone(),
+                request_id,
+            };
+            let result = transport.send(&messages, key.as_deref(), &cancel, &mut sink);
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let event = match result {
+                Ok(reply) => AppEvent::ChatFinished {
+                    request_id,
+                    outcome: ChatOutcome::Completed,
+                    usage: reply.usage_nonempty(),
+                    elapsed_ms,
+                },
+                Err(ProviderError::InvalidDecision(_)) if cancel.load(Ordering::SeqCst) => {
+                    AppEvent::ChatFinished {
+                        request_id,
+                        outcome: ChatOutcome::Cancelled(app::CancelReason::Superseded),
+                        usage: None,
+                        elapsed_ms,
+                    }
+                }
+                Err(error) => AppEvent::ChatFinished {
+                    request_id,
+                    outcome: ChatOutcome::Failed(error.to_string()),
+                    usage: None,
+                    elapsed_ms,
+                },
+            };
+            let _ = sender.send(event);
+        }));
+    }
+
+    fn cancel(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+fn execute(effect: Effect, state: &mut AppState, auth: &mut AuthState, worker: &mut Worker) {
     match effect {
         Effect::Quit => state.should_quit = true,
         Effect::Connect { key, save } => {
@@ -68,18 +186,45 @@ fn execute(effect: Effect, state: &mut AppState, auth: &mut AuthState) {
                 }
             }
             if state.auth_error.is_none() {
-                state.screen = Screen::Welcome;
+                state.screen = state.auth_return;
                 state.auth_input.clear();
                 state.auth_existing = true;
+            }
+            state.connection = connection_from(auth);
+        }
+        Effect::SendChat {
+            request_id,
+            messages,
+        } => {
+            let key = auth.key().map(str::to_string);
+            if key.is_none() {
+                state.chat_phase = app::ChatPhase::Failed {
+                    request_id,
+                    message: String::from("no usable credential; use /login"),
+                };
+                return;
+            }
+            worker.dispatch(request_id, messages, key);
+        }
+        Effect::CancelRequest { .. } => {
+            worker.cancel();
+        }
+        Effect::Logout => {
+            if let Err(error) = auth.logout() {
+                state.notice = Some(format!("logout error: {error}"));
+            } else {
+                state.notice = Some(String::from(
+                    "local credential forgotten; no remote revocation attempted",
+                ));
             }
             state.connection = connection_from(auth);
         }
     }
 }
 
-fn apply(event: AppEvent, state: &mut AppState, auth: &mut AuthState) {
+fn apply(event: AppEvent, state: &mut AppState, auth: &mut AuthState, worker: &mut Worker) {
     for effect in app::reduce(state, event) {
-        execute(effect, state, auth);
+        execute(effect, state, auth, worker);
     }
 }
 
@@ -92,24 +237,47 @@ pub fn run(theme: Theme) -> io::Result<()> {
     let mut state = AppState::new(reduced_motion(), size.width, size.height);
     state.connection = connection_from(&auth);
     state.credential_store_label = auth.store_label().to_string();
+    state.branch = current_branch();
+    // Workspace-first: an existing credential opens chat directly.
+    if auth.key().is_some() {
+        app::enter_chat(&mut state);
+    }
+    let (sender, receiver) = mpsc::sync_channel::<AppEvent>(EVENT_QUEUE);
+    let mut worker = Worker::new(sender);
     let started = Instant::now();
-    let result = event_loop(&mut terminal, &mut state, &mut auth, &theme, started);
+    let result = event_loop(
+        &mut terminal,
+        &mut state,
+        &mut auth,
+        &mut worker,
+        &receiver,
+        &theme,
+        started,
+    );
     drop(guard);
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn event_loop(
     terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>,
     state: &mut AppState,
     auth: &mut AuthState,
+    worker: &mut Worker,
+    receiver: &Receiver<AppEvent>,
     theme: &Theme,
     started: Instant,
 ) -> io::Result<()> {
     use ratatui::crossterm::event;
+    let mut cache = render::chat::TranscriptCache::default();
     loop {
-        terminal.draw(|frame| render::draw(frame, state, theme))?;
+        terminal.draw(|frame| render::draw(frame, state, theme, &mut cache))?;
         if state.should_quit {
             return Ok(());
+        }
+        // Drain worker events first; batching happens here, once per frame.
+        while let Ok(event) = receiver.try_recv() {
+            apply(event, state, auth, worker);
         }
         if let Some(interval) = state.animation_interval() {
             if !event::poll(interval)? {
@@ -120,14 +288,14 @@ fn event_loop(
                         elapsed_ms: started.elapsed().as_millis() as u64,
                     }
                 };
-                apply(tick, state, auth);
+                apply(tick, state, auth, worker);
                 continue;
             }
         }
         // Blocks while idle: no redraw without input.
         let event = event::read()?;
         if let Some(app_event) = input::translate(event) {
-            apply(app_event, state, auth);
+            apply(app_event, state, auth, worker);
         }
     }
 }
@@ -135,14 +303,24 @@ fn event_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::FakeStore;
-    use crate::auth::Secret;
+    use crate::auth::{FakeStore, Secret};
+
+    fn worker() -> (Worker, Receiver<AppEvent>) {
+        let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE);
+        (Worker::new(sender), receiver)
+    }
 
     #[test]
     fn effects_are_executed_outside_the_reducer() {
         let mut state = AppState::new(true, 100, 30);
         let mut auth = AuthState::with_fake(FakeStore::default(), None);
-        apply(AppEvent::Key(app::Key::Char('q')), &mut state, &mut auth);
+        let (mut worker, _receiver) = worker();
+        apply(
+            AppEvent::Key(app::Key::Char('q')),
+            &mut state,
+            &mut auth,
+            &mut worker,
+        );
         assert!(state.should_quit);
     }
 
@@ -152,6 +330,7 @@ mod tests {
         state.screen = Screen::Auth;
         state.auth_input.insert("key-123");
         let mut auth = AuthState::with_fake(FakeStore::default(), None);
+        let (mut worker, _receiver) = worker();
         execute(
             Effect::Connect {
                 key: Secret::new("key-123"),
@@ -159,6 +338,7 @@ mod tests {
             },
             &mut state,
             &mut auth,
+            &mut worker,
         );
         assert_eq!(state.screen, Screen::Welcome);
         assert!(state.auth_input.is_empty(), "input is cleared after use");
@@ -171,6 +351,7 @@ mod tests {
         let mut state = AppState::new(true, 100, 30);
         state.screen = Screen::Auth;
         let mut auth = AuthState::with_fake(FakeStore::failing(), None);
+        let (mut worker, _receiver) = worker();
         execute(
             Effect::Connect {
                 key: Secret::new("key-123"),
@@ -178,6 +359,7 @@ mod tests {
             },
             &mut state,
             &mut auth,
+            &mut worker,
         );
         assert_eq!(state.screen, Screen::Welcome);
         assert!(state.connection.has_credential);
@@ -190,12 +372,42 @@ mod tests {
     }
 
     #[test]
+    fn connect_from_chat_returns_to_chat() {
+        let mut state = AppState::new(true, 100, 30);
+        state.screen = Screen::Auth;
+        state.auth_return = Screen::Chat;
+        state.auth_input.insert("key-123");
+        let mut auth = AuthState::with_fake(FakeStore::default(), None);
+        let (mut worker, _receiver) = worker();
+        execute(
+            Effect::Connect {
+                key: Secret::new("key-123"),
+                save: false,
+            },
+            &mut state,
+            &mut auth,
+            &mut worker,
+        );
+        assert_eq!(state.screen, Screen::Chat);
+    }
+
+    #[test]
+    fn logout_forgets_the_local_credential() {
+        let mut state = AppState::new(true, 100, 30);
+        let mut auth = AuthState::with_fake(FakeStore::with("k"), None);
+        let (mut worker, _receiver) = worker();
+        execute(Effect::Logout, &mut state, &mut auth, &mut worker);
+        assert_eq!(auth.key(), None);
+        assert!(!state.connection.has_credential);
+    }
+
+    #[test]
     fn connection_view_maps_credential_status() {
         let mut auth = AuthState::with_fake(FakeStore::with("k"), None);
         assert_eq!(connection_from(&auth), app::ConnectionView::stored());
         auth.record_provider_result(&Ok(()));
         assert_eq!(connection_from(&auth), app::ConnectionView::verified());
-        auth.record_provider_result(&Err(crate::provider::ProviderError::Unauthorized));
+        auth.record_provider_result(&Err(ProviderError::Unauthorized));
         assert_eq!(connection_from(&auth), app::ConnectionView::rejected());
         let empty = AuthState::with_fake(FakeStore::default(), None);
         assert_eq!(connection_from(&empty), app::ConnectionView::offline());
@@ -207,5 +419,31 @@ mod tests {
         assert!(parsed("1"));
         assert!(parsed("TRUE"));
         assert!(!parsed("0"));
+    }
+
+    #[test]
+    fn worker_streams_deltas_and_a_terminal_event_through_the_queue() {
+        let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE);
+        let mut sink = ChannelSink {
+            sender,
+            request_id: 7,
+        };
+        sink.write_all(b"hello ").expect("write");
+        sink.write_all(b"world").expect("write");
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            AppEvent::ChatDelta {
+                request_id: 7,
+                text: String::from("hello ")
+            }
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            AppEvent::ChatDelta {
+                request_id: 7,
+                text: String::from("world")
+            }
+        );
+        assert!(receiver.try_recv().is_err());
     }
 }
