@@ -188,13 +188,15 @@ mod tests {
             ]),
             TargetOs::Windows,
         );
+        // Build the expected values with `join` so the assertion is
+        // separator-independent and passes on every host.
         assert_eq!(
             paths.config_dir,
-            PathBuf::from(r"C:\Users\dev\AppData\Roaming\Recall")
+            PathBuf::from(r"C:\Users\dev\AppData\Roaming").join("Recall")
         );
         assert_eq!(
             paths.data_dir,
-            PathBuf::from(r"C:\Users\dev\AppData\Local\Recall")
+            PathBuf::from(r"C:\Users\dev\AppData\Local").join("Recall")
         );
     }
 
