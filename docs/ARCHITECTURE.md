@@ -157,6 +157,8 @@ flowchart LR
 - `tui/input.rs` - the only module that knows crossterm event types.
 - `tui/layout.rs` - geometry shared by rendering and mouse hit-testing.
 - `tui/masked.rs` - credential buffer whose only rendering path is a mask.
+- `tui/preferences.rs` - local preferences (history storage, reduced motion)
+  with documented precedence: environment, then saved file, then default.
 - `tui/text.rs` - pure multiline composer buffer.
 - `tui/commands.rs` - the command registry used by slash autocomplete and
   the palette.
