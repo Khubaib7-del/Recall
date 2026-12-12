@@ -9,3 +9,4 @@ not rewritten later: a superseding decision gets a new number.
 | [0001](0001-credential-storage-and-platform-paths.md) | Credential storage and platform paths | Accepted |
 | [0002](0002-interactive-session-boundary.md) | Interactive session boundary | Accepted |
 | [0003](0003-terminal-interface-foundation.md) | Terminal interface foundation | Accepted |
+| [0004](0004-tui-auth-and-offline-screens.md) | TUI authentication screen and offline screen | Accepted |

@@ -49,6 +49,40 @@ pub fn demo_proposals(cases: &[Case]) -> Vec<Proposal> {
     ]
 }
 
+/// Counts behind the demo report, for screens that summarize it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DemoSummary {
+    pub proposals: usize,
+    pub accepted: usize,
+    pub intervals: usize,
+    pub separating_intervals: usize,
+}
+
+pub fn summary() -> DemoSummary {
+    let cases = all_cases();
+    let proposals = demo_proposals(&cases);
+    let accepted = proposals
+        .iter()
+        .filter(|proposal| {
+            cases
+                .iter()
+                .find(|case| case.id == proposal.case)
+                .map(|case| grade(case, proposal).accepted)
+                .unwrap_or(false)
+        })
+        .count();
+    let intervals = intervals();
+    DemoSummary {
+        proposals: proposals.len(),
+        accepted,
+        intervals: intervals.len(),
+        separating_intervals: intervals
+            .iter()
+            .filter(|interval| interval.is_separating())
+            .count(),
+    }
+}
+
 pub fn render_report() -> String {
     let cases = all_cases();
     let proposals = demo_proposals(&cases);
@@ -126,5 +160,18 @@ mod tests {
         assert!(report.contains("accepted 3/5"));
         assert!(report.contains("offline fixtures"));
         assert!(!report.contains("online"));
+    }
+
+    #[test]
+    fn summary_matches_the_report() {
+        let summary = summary();
+        assert_eq!(summary.proposals, 5);
+        assert_eq!(summary.accepted, 3);
+        assert_eq!(summary.intervals, 3);
+        assert_eq!(summary.separating_intervals, 2);
+        assert!(render_report().contains(&format!(
+            "accepted {}/{}",
+            summary.accepted, summary.proposals
+        )));
     }
 }

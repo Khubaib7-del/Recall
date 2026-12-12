@@ -1,6 +1,9 @@
 //! Frame rendering. Pure: reads [`AppState`], writes to the frame buffer.
 
+pub mod auth;
+pub mod components;
 mod launch;
+mod offline;
 mod welcome;
 
 use crate::tui::app::{AppState, Screen};
@@ -32,5 +35,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     match state.screen {
         Screen::Launch => launch::draw(frame, state, theme),
         Screen::Welcome => welcome::draw(frame, state, theme),
+        Screen::Auth => auth::draw(frame, state, theme),
+        Screen::Offline => offline::draw(frame, state, theme),
     }
 }

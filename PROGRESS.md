@@ -3,6 +3,24 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-12 · TUI authentication and offline screens (PR B)
+
+- **Status:** PR open for owner review on `feat/tui-auth`.
+- **Done:** dedicated auth screen (masked key field with blinking cursor,
+  paste, editing, save-in-store or use-once, Connect/Use once/Back, Tab and
+  Shift+Tab focus order, mouse hover and click, inline errors); existing
+  credentials detected at startup and never re-asked; dedicated offline demo
+  screen with summary, expandable details and Back; welcome screen keeps the
+  rope mark above the heading and shows the connection status. Credentials are
+  held in a `MaskedInput` whose only render path is bullets and passed to the
+  auth service through a redacted `Secret` effect.
+- **Evidence:** fmt, Clippy `-D warnings` and the workspace suite pass locally
+  (216 tests: 212 unit, 4 CLI). The auth render test proves the sentinel key
+  never reaches the terminal buffer. No model request happened.
+- **Not verified:** a real terminal session on each OS (CI covers build and
+  tests on Windows, macOS and Linux).
+- **Next:** owner review; then PR C - the interactive TUI chat.
+
 ## 2026-12-12 · TUI launch and readability fixes
 
 - **Status:** PR open for owner review on `fix/tui-launch-and-contrast`.

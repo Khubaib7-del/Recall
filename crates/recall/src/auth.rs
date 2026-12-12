@@ -145,6 +145,7 @@ impl CredentialStore for KeyringStore {
 pub struct FakeStore {
     pub secret: Option<Secret>,
     pub fail_get: bool,
+    pub fail_set: bool,
 }
 
 impl FakeStore {
@@ -152,6 +153,7 @@ impl FakeStore {
         Self {
             secret: Some(Secret::new(secret)),
             fail_get: false,
+            fail_set: false,
         }
     }
 
@@ -159,6 +161,7 @@ impl FakeStore {
         Self {
             secret: None,
             fail_get: true,
+            fail_set: true,
         }
     }
 }
@@ -173,6 +176,9 @@ impl CredentialStore for FakeStore {
     }
 
     fn set(&mut self, secret: &Secret) -> Result<(), String> {
+        if self.fail_set {
+            return Err(String::from("keyring is locked"));
+        }
         self.secret = Some(secret.clone());
         Ok(())
     }
