@@ -3,6 +3,36 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-12 · Cancellable async transport (PR #16)
+
+- **Status:** PR open for owner review on `feat/async-cancellable-transport`.
+- **Root causes:** the blocking transport cannot interrupt a blocked read;
+  `Worker::dispatch` joined the previous thread on the UI thread; one shared
+  cancel flag was reused across request generations; a full event queue could
+  block a send without observing cancellation.
+- **Done:** async `SubqTransport` on one shared Tokio runtime owned by the
+  worker; per-generation `watch` cancellation; cancellation races the request
+  future and every chunk read (connect, headers, first token, streaming,
+  stalled, fallback, backpressure); explicit timeout policy; bounded queues;
+  incremental UTF-8 decoding. A cancelled request no longer delays the next.
+- **Evidence:** 318 tests pass locally (287 unit, 16 transport integration,
+  4 CLI, 11 pipeline); Clippy `-D warnings` clean. Integration tests run
+  against a controlled local HTTP server: delayed headers, no headers,
+  delayed first frame, stalled stream, split SSE and UTF-8 frames, keep-alives,
+  cancel mid-stream (measured latency 1.18 ms, server observed the closed
+  connection), cancel before first token, cancel while connecting, cancel with
+  a full queue, repeated cancellation, 401/429/503, abrupt disconnect,
+  non-streaming fallback and bounded shutdown. No live API credits were used.
+- **Known limitations:** the plain REPL keeps the blocking transport; the
+  worker task may finish slightly after cancellation while the dropped future
+  unwinds.
+- **Next:** PR #17 - Markdown and code presentation, plus the accepted
+  slash-command popup requirements (opaque background, uniform rows,
+  scrolling, clickable rows, hover/focus/selected states, Escape keeps the
+  draft, responsive positioning, reusable popup component, visual regression
+  tests with content behind). PR #18 session history and sidebar, #19 polish,
+  #20 README/demo, then the coding engine.
+
 ## 2026-12-12 · Silk identity, workspace home and premium conversation layout
 
 - **Status:** PR open for owner review on `feat/tui-silk-workspace`.

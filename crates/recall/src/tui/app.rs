@@ -96,6 +96,11 @@ pub enum AppEvent {
         request_id: u64,
         text: String,
     },
+    /// Usage reported mid-stream. Dropped unless the request is current.
+    ChatUsage {
+        request_id: u64,
+        usage: Usage,
+    },
     /// Terminal event for one request. Dropped unless the request is current.
     ChatFinished {
         request_id: u64,
@@ -710,6 +715,12 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             Vec::new()
         }
         AppEvent::ChatDelta { request_id, text } => chat_delta(state, request_id, &text),
+        AppEvent::ChatUsage { request_id, usage } => {
+            if state.chat_phase.request_id() == Some(request_id) && state.chat_phase.is_active() {
+                state.last_usage = Some(usage);
+            }
+            Vec::new()
+        }
         AppEvent::ChatFinished {
             request_id,
             outcome,

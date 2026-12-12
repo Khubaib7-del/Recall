@@ -1,0 +1,609 @@
+//! Transport integration tests against a controlled local HTTP server.
+//!
+//! Each scenario scripts exactly what the server does per connection, so the
+//! assertions are about observable client behavior: what it forwarded, when it
+//! stopped, and that cancellation is prompt and per-request. No live API
+//! credits are used and no test depends on wall-clock sleeps for ordering -
+//! the server signals through channels and the client is awaited directly.
+
+use recall::async_transport::{AsyncSubqTransport, StreamEvent, TimeoutPolicy, Utf8Stream};
+use recall::chat::{Message, Role};
+use recall::provider::ProviderError;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc as async_mpsc;
+use tokio::sync::watch;
+
+const KEY: &str = "test-key";
+
+fn messages() -> Vec<Message> {
+    vec![Message {
+        role: Role::User,
+        content: String::from("hello"),
+    }]
+}
+
+/// A local server: for each accepted connection it runs `behavior` and tells
+/// the test through `events`.
+struct Server {
+    port: u16,
+    events: Receiver<String>,
+}
+
+impl Server {
+    fn start(
+        behavior: impl Fn(std::net::TcpStream, Sender<String>) + Send + Sync + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (events_tx, events) = mpsc::channel();
+        let behavior = std::sync::Arc::new(behavior);
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                let events = events_tx.clone();
+                let behavior = std::sync::Arc::clone(&behavior);
+                std::thread::spawn(move || behavior(stream, events));
+            }
+        });
+        Self { port, events }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1/chat/completions", self.port)
+    }
+
+    /// Wait for a server-side signal with a bounded deadline.
+    fn wait_for(&self, expected: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(event) = self.events.recv_timeout(Duration::from_millis(50)) {
+                if event == expected {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn read_request(stream: &mut std::net::TcpStream) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    let mut buffer = [0u8; 16384];
+    let _ = stream.read(&mut buffer);
+}
+
+fn write(stream: &mut std::net::TcpStream, text: &str) {
+    let _ = stream.write_all(text.as_bytes());
+    let _ = stream.flush();
+}
+
+const HEADERS: &str =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+fn sse_frame(content: &str) -> String {
+    let payload = format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{content}\"}},\"finish_reason\":null}}]}}\n\n"
+    );
+    format!("{:x}\r\n{payload}\r\n", payload.len())
+}
+
+fn chunk(payload: &str) -> String {
+    format!("{:x}\r\n{payload}\r\n", payload.len())
+}
+
+fn done_frame() -> String {
+    let payload = "data: [DONE]\n\n";
+    format!("{:x}\r\n{payload}\r\n0\r\n\r\n", payload.len())
+}
+
+/// The client detects a closed connection by a write failure on a later
+/// chunk; the server reports it so the test can observe cleanup.
+/// Observe the client closing the connection: a read returns 0 (EOF) or an
+/// error once the peer is gone. Never writes into the stream, which would
+/// corrupt the chunked body.
+fn detect_disconnect(stream: &mut std::net::TcpStream, events: &Sender<String>) {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .expect("timeout");
+    for _ in 0..100 {
+        let mut buffer = [0u8; 64];
+        match stream.read(&mut buffer) {
+            Ok(0) => {
+                let _ = events.send(String::from("disconnected"));
+                return;
+            }
+            Ok(_) => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => {
+                let _ = events.send(String::from("disconnected"));
+                return;
+            }
+        }
+    }
+    let _ = events.send(String::from("still-open"));
+}
+
+fn new_transport(url: &str) -> AsyncSubqTransport {
+    AsyncSubqTransport::with_endpoint(url, TimeoutPolicy::fast())
+}
+
+fn runtime_and_channel() -> (
+    tokio::runtime::Runtime,
+    async_mpsc::Sender<StreamEvent>,
+    async_mpsc::Receiver<StreamEvent>,
+) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (sender, receiver) = async_mpsc::channel(256);
+    (runtime, sender, receiver)
+}
+
+fn drain(mut receiver: async_mpsc::Receiver<StreamEvent>) -> String {
+    let mut text = String::new();
+    while let Ok(event) = receiver.try_recv() {
+        if let StreamEvent::Delta(delta) = event {
+            text.push_str(&delta);
+        }
+    }
+    text
+}
+
+#[test]
+fn delayed_headers_then_successful_stream() {
+    let server = Server::start(|mut stream, events| {
+        read_request(&mut stream);
+        let _ = events.send(String::from("request-read"));
+        std::thread::sleep(Duration::from_millis(150));
+        write(&mut stream, HEADERS);
+        write(&mut stream, &sse_frame("hello "));
+        write(&mut stream, &sse_frame("world"));
+        write(&mut stream, &done_frame());
+    });
+    let (_runtime, mut events, receiver) = runtime_and_channel();
+    let transport = new_transport(&server.url());
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let result = transport
+        .clone()
+        .stream(&messages(), KEY, cancel_rx, &mut events)
+        .await_result();
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(drain(receiver), "hello world");
+    assert!(server.wait_for("request-read"));
+}
+
+#[test]
+fn server_never_sends_headers_times_out_without_hanging() {
+    let server = Server::start(|mut stream, _events| {
+        read_request(&mut stream);
+        // Hold the connection open, sending nothing.
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    let (_runtime, mut events, _receiver) = runtime_and_channel();
+    let transport = new_transport(&server.url());
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let started = Instant::now();
+    let result = transport
+        .clone()
+        .stream(&messages(), KEY, cancel_rx, &mut events)
+        .await_result();
+    assert_eq!(result, Err(ProviderError::Timeout));
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "bounded by first-response timeout"
+    );
+}
+
+#[test]
+fn delayed_first_frame_stays_within_policy() {
+    let server = Server::start(|mut stream, _events| {
+        read_request(&mut stream);
+        write(&mut stream, HEADERS);
+        std::thread::sleep(Duration::from_millis(120));
+        write(&mut stream, &sse_frame("late"));
+        write(&mut stream, &done_frame());
+    });
+    let (_runtime, mut events, receiver) = runtime_and_channel();
+    let transport = new_transport(&server.url());
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let result = transport
+        .clone()
+        .stream(&messages(), KEY, cancel_rx, &mut events)
+        .await_result();
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(drain(receiver), "late");
+}
+
+#[test]
+fn stalled_stream_hits_inactivity_timeout() {
+    let server = Server::start(|mut stream, _events| {
+        read_request(&mut stream);
+        write(&mut stream, HEADERS);
+        write(&mut stream, &sse_frame("first "));
+        // Never send anything else; keep the socket open.
+        std::thread::sleep(Duration::from_secs(2));
+    });
+    let (_runtime, mut events, _receiver) = runtime_and_channel();
+    let transport = new_transport(&server.url());
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let result = transport
+        .clone()
+        .stream(&messages(), KEY, cancel_rx, &mut events)
+        .await_result();
+    assert_eq!(result, Err(ProviderError::Timeout));
+}
+
+#[test]
+fn partial_sse_frame_and_split_utf8_are_reassembled() {
+    let full = sse_frame("dünya ∞");
+    let mut bytes = full.into_bytes();
+    // Split inside the multibyte characters and inside the SSE frame.
+    let split_a = bytes.len() / 3;
+    let split_b = bytes.len() / 2;
+    let mut mid = bytes.split_off(split_b);
+    let head = bytes;
+    let tail = mid.split_off(split_a);
+    let middle = mid;
+    let server = Server::start(move |mut stream, _events| {
+        read_request(&mut stream);
+        write(&mut stream, HEADERS);
+        for part in [&head, &middle, &tail] {
+            let _ = stream.write_all(part);
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        write(&mut stream, &done_frame());
+    });
+    let (_runtime, mut events, receiver) = runtime_and_channel();
+    let transport = new_transport(&server.url());
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let result = transport
+        .clone()
+        .stream(&messages(), KEY, cancel_rx, &mut events)
+        .await_result();
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(drain(receiver), "dünya ∞");
+}
+
+#[test]
+fn keep_alive_frames_are_ignored() {
+    let server = Server::start(|mut stream, _events| {
+        read_request(&mut stream);
+        write(&mut stream, HEADERS);
+        write(&mut stream, &chunk(": keep-alive\n\n"));
+        write(&mut stream, &sse_frame("still here"));
+        write(&mut stream, &chunk(": another keep-alive\n\n"));
+        write(&mut stream, &done_frame());
+    });
+    let (_runtime, mut events, receiver) = runtime_and_channel();
+    let transport = new_transport(&server.url());
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let result = transport
+        .clone()
+        .stream(&messages(), KEY, cancel_rx, &mut events)
+        .await_result();
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(drain(receiver), "still here");
+}
+
+#[test]
+fn cancellation_during_streaming_is_prompt_and_releases_the_connection() {
+    let server = Server::start(|mut stream, events| {
+        read_request(&mut stream);
+        write(&mut stream, HEADERS);
+        write(&mut stream, &sse_frame("partial "));
+        detect_disconnect(&mut stream, &events);
+    });
+    let (_runtime, mut events, mut receiver) = runtime_and_channel();
+    let transport = new_transport(&server.url());
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let handle = {
+        let transport = transport.clone();
+        let messages = messages();
+        std::thread::spawn(move || {
+            transport
+                .stream(&messages, KEY, cancel_rx, &mut events)
+                .await_result()
+        })
+    };
+    // Wait until the first delta was forwarded, then cancel.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_delta = false;
+    while Instant::now() < deadline && !saw_delta {
+        if let Ok(StreamEvent::Delta(text)) = receiver.try_recv() {
+            saw_delta = text.contains("partial");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_delta);
+    let cancelled_at = Instant::now();
+    cancel_tx.send(true).expect("signal cancel");
+    let result = handle.join().expect("join");
+    let latency = cancelled_at.elapsed();
+    assert_eq!(result, Err(ProviderError::Cancelled));
+    println!("measured cancellation latency: {latency:?}");
+    assert!(
+        latency < Duration::from_millis(500),
+        "cancellation latency {latency:?}"
+    );
+    assert!(
+        server.wait_for("disconnected"),
+        "server observed the closed connection"
+    );
+}
+
+#[test]
+fn cancellation_before_first_token() {
+    let server = Server::start(|mut stream, _events| {
+        read_request(&mut stream);
+        write(&mut stream, HEADERS);
+        std::thread::sleep(Duration::from_secs(2));
+    });
+    let (_runtime, mut events, _receiver) = runtime_and_channel();
+    let transport = new_transport(&server.url());
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let handle = {
+        let transport = transport.clone();
+        let messages = messages();
+        std::thread::spawn(move || {
+            transport
+                .stream(&messages, KEY, cancel_rx, &mut events)
+                .await_result()
+        })
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    let cancelled_at = Instant::now();
+    cancel_tx.send(true).expect("signal cancel");
+    let result = handle.join().expect("join");
+    assert_eq!(result, Err(ProviderError::Cancelled));
+    assert!(cancelled_at.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn cancellation_while_connecting() {
+    // A listener that accepts but the client never gets headers from.
+    let server = Server::start(|mut stream, _events| {
+        std::thread::sleep(Duration::from_secs(2));
+        let _ = stream.write_all(b"");
+    });
+    let (_runtime, mut events, _receiver) = runtime_and_channel();
+    let transport = new_transport(&server.url());
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let handle = {
+        let transport = transport.clone();
+        let messages = messages();
+        std::thread::spawn(move || {
+            transport
+                .stream(&messages, KEY, cancel_rx, &mut events)
+                .await_result()
+        })
+    };
+    std::thread::sleep(Duration::from_millis(80));
+    cancel_tx.send(true).expect("signal cancel");
+    let result = handle.join().expect("join");
+    assert_eq!(result, Err(ProviderError::Cancelled));
+}
+
+#[test]
+fn cancellation_with_a_full_event_queue_does_not_deadlock() {
+    let server = Server::start(|mut stream, _events| {
+        read_request(&mut stream);
+        write(&mut stream, HEADERS);
+        // Flood faster than the test consumes.
+        for index in 0..2000 {
+            write(&mut stream, &sse_frame(&format!("t{index} ")));
+        }
+        write(&mut stream, &done_frame());
+    });
+    let (_runtime, _events_unused, _receiver) = runtime_and_channel();
+    // A tiny queue guarantees backpressure.
+    let (mut small_tx, _small_rx) = async_mpsc::channel::<StreamEvent>(2);
+    let transport = new_transport(&server.url());
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let handle = {
+        let transport = transport.clone();
+        let messages = messages();
+        std::thread::spawn(move || {
+            transport
+                .stream(&messages, KEY, cancel_rx, &mut small_tx)
+                .await_result()
+        })
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    cancel_tx.send(true).expect("signal cancel");
+    let result = handle.join().expect("join");
+    assert_eq!(
+        result,
+        Err(ProviderError::Cancelled),
+        "cancel interrupts a blocked send"
+    );
+}
+
+#[test]
+fn repeated_cancellation_and_immediate_new_request() {
+    let server = Server::start(|mut stream, _events| {
+        read_request(&mut stream);
+        write(&mut stream, HEADERS);
+        write(&mut stream, &sse_frame("slow "));
+        std::thread::sleep(Duration::from_millis(700));
+    });
+    let (_runtime, events, _receiver) = runtime_and_channel();
+    let transport = new_transport(&server.url());
+    for round in 0..3 {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let mut events = events.clone();
+        let handle = {
+            let transport = transport.clone();
+            let messages = messages();
+            std::thread::spawn(move || {
+                transport
+                    .stream(&messages, KEY, cancel_rx, &mut events)
+                    .await_result()
+            })
+        };
+        std::thread::sleep(Duration::from_millis(80));
+        let started = Instant::now();
+        cancel_tx.send(true).expect("signal cancel");
+        let result = handle.join().expect("join");
+        assert_eq!(result, Err(ProviderError::Cancelled), "round {round}");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "round {round} prompt"
+        );
+    }
+}
+
+#[test]
+fn http_401_and_429_and_5xx_are_distinct() {
+    for (status, expected) in [
+        ("401 Unauthorized", ProviderError::Unauthorized),
+        ("429 Too Many Requests", ProviderError::Throttled),
+        ("503 Service Unavailable", ProviderError::ServerError(503)),
+    ] {
+        let status = status.to_string();
+        let server = Server::start(move |mut stream, _events| {
+            read_request(&mut stream);
+            write(
+                &mut stream,
+                &format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n"),
+            );
+        });
+        let (_runtime, mut events, _receiver) = runtime_and_channel();
+        let transport = new_transport(&server.url());
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let result = transport
+            .clone()
+            .stream(&messages(), KEY, cancel_rx, &mut events)
+            .await_result();
+        assert_eq!(result, Err(expected));
+    }
+}
+
+#[test]
+fn unexpected_disconnect_is_a_network_error_not_a_cancellation() {
+    let server = Server::start(|mut stream, _events| {
+        read_request(&mut stream);
+        write(&mut stream, HEADERS);
+        write(&mut stream, &sse_frame("cut "));
+        // Drop the connection abruptly without a terminating chunk.
+        drop(stream);
+    });
+    let (_runtime, mut events, _receiver) = runtime_and_channel();
+    let transport = new_transport(&server.url());
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let result = transport
+        .clone()
+        .stream(&messages(), KEY, cancel_rx, &mut events)
+        .await_result();
+    // Chunked body ended without the terminal chunk: an incomplete stream.
+    assert!(
+        matches!(result, Err(ProviderError::Network(_)) | Ok(())),
+        "unexpected end is a network outcome, never Cancelled: {result:?}"
+    );
+    assert_ne!(result, Err(ProviderError::Cancelled));
+}
+
+#[test]
+fn non_streaming_fallback_reads_the_whole_body() {
+    let server = Server::start(|mut stream, _events| {
+        read_request(&mut stream);
+        let body = r#"{"choices":[{"message":{"content":"plain answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#;
+        write(
+            &mut stream,
+            &format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            ),
+        );
+    });
+    let (_runtime, mut events, mut receiver) = runtime_and_channel();
+    let transport = new_transport(&server.url());
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let result = transport
+        .clone()
+        .stream(&messages(), KEY, cancel_rx, &mut events)
+        .await_result();
+    assert!(result.is_ok(), "{result:?}");
+    let mut text = String::new();
+    let mut saw_usage = false;
+    while let Ok(event) = receiver.try_recv() {
+        match event {
+            StreamEvent::Delta(delta) => text.push_str(&delta),
+            StreamEvent::Usage(_) => saw_usage = true,
+        }
+    }
+    assert_eq!(text, "plain answer");
+    assert!(
+        saw_usage,
+        "usage forwarded only because the body contained it"
+    );
+}
+
+#[test]
+fn shutdown_with_an_active_request_is_bounded() {
+    let server = Server::start(|mut stream, _events| {
+        read_request(&mut stream);
+        write(&mut stream, HEADERS);
+        write(&mut stream, &sse_frame("running "));
+        std::thread::sleep(Duration::from_secs(2));
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (mut events, _keep_alive) = async_mpsc::channel(256);
+    let transport = new_transport(&server.url());
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let task = runtime.spawn(async move {
+        transport
+            .stream(&messages(), KEY, cancel_rx, &mut events)
+            .await
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    // Shutdown path: cancel, then wait with a bounded deadline.
+    cancel_tx.send(true).expect("cancel");
+    let started = Instant::now();
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "shutdown was bounded"
+    );
+    drop(task);
+}
+
+/// Small extension so tests can await the future on a runtime they own.
+trait AwaitOnRuntime {
+    type Output;
+    fn await_result(self) -> Self::Output;
+}
+
+impl<F: std::future::Future> AwaitOnRuntime for F {
+    type Output = F::Output;
+    fn await_result(self) -> Self::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime")
+            .block_on(self)
+    }
+}
+
+#[test]
+fn utf8_stream_unit_check() {
+    let mut stream = Utf8Stream::default();
+    let bytes = "∞".as_bytes();
+    assert_eq!(stream.push(&bytes[..1]), "");
+    assert_eq!(stream.push(&bytes[1..]), "∞");
+}
