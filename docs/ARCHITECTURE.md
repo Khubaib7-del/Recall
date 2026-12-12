@@ -168,7 +168,9 @@ flowchart LR
   variants.
 
 The loop polls at the frame interval only while something animates or a request
-is in flight, and blocks on input otherwise. Model requests run on a worker
+is in flight, and blocks on input otherwise. Model requests run as tasks on one
+shared Tokio runtime owned by the worker, with per-request cancellation and an
+explicit timeout policy (ADR 0008). Model requests run on a worker
 thread feeding a bounded queue, so the UI never blocks and no streamed text is
 lost. Bare `recall` opens this workspace on a terminal; scripts keep the demo,
 and `recall chat --plain` stays available permanently.
