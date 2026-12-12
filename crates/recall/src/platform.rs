@@ -121,15 +121,14 @@ pub struct ProjectIdentity {
 /// - Strips the Windows `\\?\` verbatim prefix.
 /// - Uses `/` separators and, on Windows, lowercase (NTFS is case-insensitive).
 pub fn normalize_workspace_root(path: &std::path::Path) -> String {
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| {
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|dir| dir.join(path))
-                .unwrap_or_else(|_| path.to_path_buf())
-        }
-    });
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|dir| dir.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(&absolute));
     let mut text = canonical.to_string_lossy().into_owned();
     for prefix in ["\\\\?\\UNC\\", "\\\\?\\"] {
         if let Some(stripped) = text.strip_prefix(prefix) {
@@ -148,6 +147,25 @@ pub fn normalize_workspace_root(path: &std::path::Path) -> String {
     } else {
         text.to_string()
     }
+}
+
+/// Resolve `.` and `..` without touching the filesystem. Used when the path
+/// (or one of its components) does not exist yet.
+fn lexical_normalize(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Identity for a workspace directory. For a Git worktree, the checkout root
@@ -385,5 +403,17 @@ mod tests {
         let first = project_identity(&ghost);
         let second = project_identity(&ghost);
         assert_eq!(first.id, second.id);
+    }
+
+    #[test]
+    fn lexical_fallback_cleans_dot_segments_without_the_filesystem() {
+        let path = std::path::Path::new("does-not-exist")
+            .join("sub")
+            .join("..")
+            .join("file.txt");
+        assert_eq!(
+            lexical_normalize(&path),
+            std::path::PathBuf::from("does-not-exist").join("file.txt")
+        );
     }
 }
