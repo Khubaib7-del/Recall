@@ -131,6 +131,30 @@ impl DecisionRequest {
         }
     }
 
+    /// A request for the working loop: the case packet plus the approved
+    /// caller's source, its digest and the edit grammar. Never includes the
+    /// answer key or case label.
+    pub fn for_workspace(
+        case: &Case,
+        workspace: &crate::workspace::WorkspaceSnapshot,
+        target: &str,
+    ) -> Self {
+        let mut request = Self::from_case(case);
+        let caller = workspace
+            .file(target)
+            .expect("approved caller exists in the workspace");
+        request.user_content.push_str(&format!(
+            "\nTarget caller: {} ({})\nCurrent caller digest: {}\n```rust\n{}```\nEdit only this caller. Use its own parameters ({}). Allowed helpers: {}. If you reuse, set change.expected_old_digest to the current caller digest.\n",
+            caller.id,
+            caller.path,
+            caller.digest(),
+            caller.source(),
+            crate::workspace::CALLER_PARAMETERS.join(", "),
+            crate::workspace::ALLOWED_HELPERS.join(", ")
+        ));
+        request
+    }
+
     pub fn packet_sha256(&self) -> String {
         sha256_hex(self.user_content.as_bytes())
     }
@@ -166,9 +190,29 @@ impl DecisionRequest {
                         "action": { "type": "string", "enum": ["reuse", "clarify"] },
                         "candidate": { "type": ["string", "null"] },
                         "question": { "type": ["string", "null"] },
-                        "evidence": { "type": "array", "items": { "type": "string" } }
+                        "evidence": { "type": "array", "items": { "type": "string" } },
+                        "competing_interpretation": { "type": ["string", "null"] },
+                        "separating_input": { "type": ["string", "null"] },
+                        "change": {
+                            "type": ["object", "null"],
+                            "properties": {
+                                "helper": { "type": "string" },
+                                "arguments": { "type": "array", "items": { "type": "string" } },
+                                "expected_old_digest": { "type": "string" }
+                            },
+                            "required": ["helper", "arguments", "expected_old_digest"],
+                            "additionalProperties": false
+                        }
                     },
-                    "required": ["action", "candidate", "question", "evidence"],
+                    "required": [
+                        "action",
+                        "candidate",
+                        "question",
+                        "evidence",
+                        "competing_interpretation",
+                        "separating_input",
+                        "change"
+                    ],
                     "additionalProperties": false
                 }
             }
@@ -201,6 +245,10 @@ pub enum Decision {
     Reuse {
         candidate: CandidateId,
         evidence: Vec<String>,
+        /// Optional bounded edit for the working loop (Phase 2A).
+        change: Option<crate::workspace::TypedEdit>,
+        competing_interpretation: Option<String>,
+        separating_input: Option<String>,
     },
     Clarify {
         question: String,
@@ -212,6 +260,13 @@ impl Decision {
     pub fn evidence(&self) -> &[String] {
         match self {
             Decision::Reuse { evidence, .. } | Decision::Clarify { evidence, .. } => evidence,
+        }
+    }
+
+    pub fn change(&self) -> Option<&crate::workspace::TypedEdit> {
+        match self {
+            Decision::Reuse { change, .. } => change.as_ref(),
+            Decision::Clarify { .. } => None,
         }
     }
 
@@ -232,6 +287,7 @@ impl Decision {
             Decision::Reuse {
                 candidate,
                 evidence,
+                ..
             } => {
                 let cited: Vec<&str> = evidence.iter().map(String::as_str).collect();
                 Proposal {
@@ -264,6 +320,32 @@ pub struct RawDecision {
     pub candidate: Option<String>,
     pub question: Option<String>,
     pub evidence: Vec<String>,
+    #[serde(default)]
+    pub competing_interpretation: Option<String>,
+    #[serde(default)]
+    pub separating_input: Option<String>,
+    #[serde(default)]
+    pub change: Option<RawChange>,
+}
+
+/// A bounded edit proposal: which approved helper the caller should invoke,
+/// with which of the caller's own parameters in order, against which snapshot.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawChange {
+    pub helper: String,
+    pub arguments: Vec<String>,
+    pub expected_old_digest: String,
+}
+
+impl RawChange {
+    pub fn to_typed_edit(&self) -> crate::workspace::TypedEdit {
+        crate::workspace::TypedEdit {
+            helper: self.helper.clone(),
+            arguments: self.arguments.clone(),
+            expected_old_digest: self.expected_old_digest.clone(),
+        }
+    }
 }
 
 impl RawDecision {
@@ -301,6 +383,9 @@ impl RawDecision {
                 Ok(Decision::Reuse {
                     candidate,
                     evidence: self.evidence,
+                    change: self.change.as_ref().map(RawChange::to_typed_edit),
+                    competing_interpretation: self.competing_interpretation,
+                    separating_input: self.separating_input,
                 })
             }
             "clarify" => {
@@ -511,6 +596,9 @@ mod tests {
             decision: Decision::Reuse {
                 candidate: CandidateId::LocalDayCount,
                 evidence: vec![String::from("T19")],
+                change: None,
+                competing_interpretation: None,
+                separating_input: None,
             },
             receipt: Receipt::planned(&request_a),
         };

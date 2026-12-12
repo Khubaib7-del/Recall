@@ -12,6 +12,9 @@
 # Rust build output
 /target/
 
+# Generated run records and replays
+/runs/
+
 # OS noise
 .DS_Store
 Thumbs.db
