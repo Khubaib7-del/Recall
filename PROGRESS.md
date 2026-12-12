@@ -3,6 +3,29 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-12 · Silk identity, workspace home and premium conversation layout
+
+- **Status:** PR open for owner review on `feat/tui-silk-workspace`.
+- **Done:** the box-drawing mark is gone; the silk ribbon is rasterized from
+  the approved SVG's real path geometry and gradients at development time and
+  embedded as compact half-block templates (56x22 large, 10x4 small, warm
+  14-color palette) with truecolor, reduced-color and monochrome levels and a
+  travelling-highlight animation. New design tokens, workspace home (mark,
+  wordmark, real version, tagline and composer as one block, collapsing on
+  first keystroke), distinct user/assistant message components, bordered
+  composer with focus feedback, restrained scrollbar, activity line with
+  shimmer, and `/new` with request-history isolation. Commands now stay
+  available while a request runs.
+- **Measured:** silk frame ~1.2 ms in a debug build; process startup ~73 ms.
+  Idle behavior is structural: the loop blocks on input when nothing animates.
+- **Evidence:** fmt and Clippy `-D warnings` clean; 296 tests pass locally
+  (281 unit, 4 CLI, 11 pipeline). TestBackend only - no real-terminal run was
+  recorded here.
+- **Open:** actual HTTP request abortion. The blocking transport can only stop
+  consuming and discard the response; a dedicated async-transport PR is
+  required. Documented in ADR 0007 and PROGRESS.
+- **Next:** Markdown and code presentation, then persistent sessions.
+
 ## 2026-12-12 · Input, scrolling and credential-status fixes
 
 - **Status:** PR open for owner review on `fix/tui-input-scrolling`.
