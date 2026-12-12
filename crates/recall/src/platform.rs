@@ -128,7 +128,7 @@ pub fn normalize_workspace_root(path: &std::path::Path) -> String {
             .map(|dir| dir.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
     };
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(&absolute));
+    let canonical = resolve_existing_prefix(&absolute);
     let mut text = canonical.to_string_lossy().into_owned();
     for prefix in ["\\\\?\\UNC\\", "\\\\?\\"] {
         if let Some(stripped) = text.strip_prefix(prefix) {
@@ -166,6 +166,33 @@ fn lexical_normalize(path: &std::path::Path) -> std::path::PathBuf {
         }
     }
     out
+}
+
+/// Canonicalize the longest existing prefix and re-append the rest.
+///
+/// A path that does not exist yet must still resolve to the same identity as
+/// it will once created - and on macOS `/var` is a symlink to `/private/var`,
+/// so returning the raw path would give one directory two identities.
+fn resolve_existing_prefix(path: &std::path::Path) -> std::path::PathBuf {
+    let normalized = lexical_normalize(path);
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = normalized.clone();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(&current) {
+            let mut result = canonical;
+            for component in suffix.iter().rev() {
+                result.push(component);
+            }
+            return result;
+        }
+        match current.file_name() {
+            Some(name) => {
+                suffix.push(name.to_os_string());
+                current.pop();
+            }
+            None => return normalized,
+        }
+    }
 }
 
 /// Identity for a workspace directory. For a Git worktree, the checkout root
@@ -415,5 +442,21 @@ mod tests {
             lexical_normalize(&path),
             std::path::PathBuf::from("does-not-exist").join("file.txt")
         );
+    }
+
+    #[test]
+    fn missing_children_keep_the_canonical_parent_prefix() {
+        // On macOS the temp dir is under /var, a symlink to /private/var. A
+        // missing child must still start from the canonical parent.
+        let base = std::env::temp_dir().join(format!("recall-prefix-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let existing = normalize_workspace_root(&base);
+        let missing = normalize_workspace_root(&base.join("ghost").join("..").join("missing"));
+        assert!(
+            missing.starts_with(&existing),
+            "existing {existing:?}, missing {missing:?}"
+        );
+        assert!(missing.ends_with("/missing"));
+        std::fs::remove_dir_all(&base).ok();
     }
 }
