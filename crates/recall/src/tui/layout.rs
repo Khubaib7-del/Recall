@@ -260,6 +260,94 @@ pub fn composer_view_start(cursor_line: usize, visible_rows: usize) -> usize {
     cursor_line.saturating_sub(visible_rows.saturating_sub(1))
 }
 
+/// Every rectangle of the chat workspace, computed once from the terminal
+/// size and sidebar state. Rendering and mouse hit-testing both consume this,
+/// so a component can never disagree with its hit region or cross into the
+/// sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceRects {
+    pub sidebar: Rect,
+    /// Conversation column: starts after a docked sidebar.
+    pub conversation: Rect,
+    pub header: Rect,
+    pub transcript: Rect,
+    pub status: Rect,
+    pub composer: Rect,
+    pub footer: Rect,
+}
+
+/// Compute the workspace rectangles.
+///
+/// A docked sidebar takes real horizontal space; an overlay drawer floats on
+/// top and the conversation keeps its full width underneath.
+pub fn workspace(
+    width: u16,
+    height: u16,
+    sidebar_open: bool,
+    sidebar_docked: bool,
+    composer_lines: u16,
+) -> WorkspaceRects {
+    let sidebar = if sidebar_open {
+        sidebar_rect_for(width, height, sidebar_docked)
+    } else {
+        Rect::new(0, 0, 0, height)
+    };
+    let offset = if sidebar_open && sidebar_docked {
+        sidebar.width
+    } else {
+        0
+    };
+    let conversation = Rect {
+        x: offset,
+        y: 0,
+        width: width.saturating_sub(offset),
+        height,
+    };
+    let composer = composer_box(conversation, composer_lines);
+    let status = Rect {
+        x: conversation.x,
+        y: composer.y.saturating_sub(1),
+        width: conversation.width,
+        height: 1,
+    };
+    let transcript = Rect {
+        x: conversation.x,
+        y: 1,
+        width: conversation.width,
+        height: status.y.saturating_sub(1),
+    };
+    WorkspaceRects {
+        sidebar,
+        conversation,
+        header: Rect {
+            x: conversation.x,
+            y: 0,
+            width: conversation.width,
+            height: 1,
+        },
+        transcript,
+        status,
+        composer,
+        footer: Rect {
+            x: conversation.x,
+            y: height.saturating_sub(1),
+            width: conversation.width,
+            height: 1,
+        },
+    }
+}
+
+/// Composer box (border included) at the bottom of the conversation column.
+fn composer_box(conversation: Rect, composer_lines: u16) -> Rect {
+    let rows = composer_rows(composer_lines);
+    Rect {
+        x: conversation.x,
+        y: conversation.y + conversation.height.saturating_sub(rows + 1),
+        width: conversation.width,
+        height: rows,
+    }
+}
+
 /// Composer grows with content up to this many rows.
 pub const COMPOSER_MAX_ROWS: u16 = 5;
 

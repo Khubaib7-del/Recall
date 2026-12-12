@@ -354,6 +354,15 @@ pub enum Effect {
     DeleteSession {
         id: String,
     },
+    /// Count sessions saved before project identity existed.
+    ListLegacy {
+        name: String,
+    },
+    /// Move legacy sessions (ID prefix) into the current project.
+    AdoptLegacy {
+        prefix: String,
+        project_id: String,
+    },
 }
 
 /// Focusable controls on the authentication screen, in tab order.
@@ -488,6 +497,8 @@ pub struct AppState {
     /// Last click (ms, column, row) for double-click detection.
     pub last_click: Option<(u64, u16, u16)>,
     pub project: String,
+    /// Stable workspace identity (normalized root digest), not just a name.
+    pub project_id: String,
     pub branch: Option<String>,
     /// Where the offline screen returns to.
     pub offline_return: Screen,
@@ -506,6 +517,9 @@ pub struct AppState {
     pub active_session: Option<crate::session_store::StoredSession>,
     /// Draft text set aside when switching conversations.
     pub parked_draft: Option<String>,
+    /// Incremented whenever the conversation identity changes (session
+    /// switch, /new, /clear). The render cache resets on a change.
+    pub conversation_generation: u64,
 }
 
 /// What the sidebar is doing with keyboard input.
@@ -572,6 +586,7 @@ impl AppState {
                         .map(|name| name.to_string_lossy().into_owned())
                 })
                 .unwrap_or_else(|| String::from(".")),
+            project_id: String::from("p-local"),
             branch: None,
             offline_return: Screen::Welcome,
             auth_return: Screen::Welcome,
@@ -585,6 +600,7 @@ impl AppState {
             sidebar_mode: SidebarMode::Browse,
             active_session: None,
             parked_draft: None,
+            conversation_generation: 0,
         }
     }
 
@@ -876,6 +892,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             Vec::new()
         }
         AppEvent::SessionRestored { session, messages } => {
+            state.conversation_generation += 1;
             // Park the current draft so switching conversations never loses it.
             if !state.composer.is_empty() {
                 state.parked_draft = Some(state.composer.text());
@@ -1413,6 +1430,7 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
     match commands::find(name).map(|command| command.name) {
         Some("/quit") => vec![Effect::Quit],
         Some("/clear") => {
+            state.conversation_generation += 1;
             state.transcript.clear();
             state.notice = Some(String::from("Conversation cleared."));
             Vec::new()
@@ -1425,6 +1443,7 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
                     "Cancel the active request before starting a new conversation.",
                 ));
             } else {
+                state.conversation_generation += 1;
                 state.transcript.clear();
                 state.chat_phase = ChatPhase::Idle;
                 state.follow_tail = true;
@@ -1555,6 +1574,19 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
             vec![Effect::RefreshSessions {
                 query: query.to_string(),
             }]
+        }
+        Some("/legacy") => {
+            let argument = text.split_once(' ').map(|pair| pair.1).unwrap_or("").trim();
+            if let Some(prefix) = argument.strip_prefix("adopt ") {
+                vec![Effect::AdoptLegacy {
+                    prefix: prefix.trim().to_string(),
+                    project_id: state.project_id.clone(),
+                }]
+            } else {
+                vec![Effect::ListLegacy {
+                    name: state.project.clone(),
+                }]
+            }
         }
         Some("/history") => {
             let argument = text.split_once(' ').map(|pair| pair.1).unwrap_or("").trim();

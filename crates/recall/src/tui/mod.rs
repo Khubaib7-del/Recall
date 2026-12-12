@@ -215,8 +215,7 @@ impl Drop for Worker {
 /// integration tests call this, so a missing feedback step fails the tests.
 pub fn post_render_events(cache: &mut render::chat::TranscriptCache) -> Option<AppEvent> {
     cache
-        .viewport
-        .take()
+        .viewport()
         .map(|(total_lines, view_height)| AppEvent::ViewportInfo {
             total_lines,
             view_height,
@@ -346,7 +345,7 @@ fn execute(
                         .last_model
                         .clone()
                         .unwrap_or_else(|| crate::provider::DEFAULT_MODEL.to_string());
-                    match store.create_session(&project, title, &model) {
+                    match store.create_session(&state.project_id.clone(), &project, title, &model) {
                         Ok(session) => {
                             let id = session.id.clone();
                             state.active_session = Some(session);
@@ -395,6 +394,36 @@ fn execute(
                     state.transcript.clear();
                 }
                 state.notice = Some(String::from("Conversation deleted."));
+            }
+        }
+        Effect::ListLegacy { name } => match store.list_legacy(&name) {
+            Ok(sessions) if sessions.is_empty() => {
+                state.notice = Some(format!("No legacy history saved under {name:?}."));
+            }
+            Ok(sessions) => {
+                let ids: Vec<String> = sessions
+                    .iter()
+                    .map(|session| session.id.chars().take(8).collect())
+                    .collect();
+                state.notice = Some(format!(
+                    "{} legacy conversation(s) from before project identity: {}. Use /legacy adopt <id-prefix> to bring one here.",
+                    sessions.len(),
+                    ids.join(", ")
+                ));
+            }
+            Err(error) => state.notice = Some(format!("history error: {error}")),
+        },
+        Effect::AdoptLegacy { prefix, project_id } => {
+            match store.adopt_legacy(&prefix, &project_id) {
+                Ok(0) => {
+                    state.notice = Some(String::from("No legacy conversation matched that prefix."))
+                }
+                Ok(count) => {
+                    state.notice = Some(format!(
+                        "Adopted {count} conversation(s) into this project."
+                    ));
+                }
+                Err(error) => state.notice = Some(format!("history error: {error}")),
             }
         }
         Effect::Logout => {
@@ -455,6 +484,11 @@ pub fn run(theme: Theme) -> io::Result<()> {
     state.connection = connection_from(&auth);
     state.credential_store_label = auth.store_label().to_string();
     state.branch = current_branch();
+    let identity = crate::platform::project_identity(
+        &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+    );
+    state.project = identity.name;
+    state.project_id = identity.id;
     // Workspace-first: an existing credential opens chat directly.
     if auth.key().is_some() {
         app::enter_chat(&mut state);
@@ -510,7 +544,14 @@ fn event_loop(
 ) -> io::Result<()> {
     use ratatui::crossterm::event;
     let mut cache = render::chat::TranscriptCache::default();
+    let mut generation = state.conversation_generation;
     loop {
+        // Identity changed (session switch, /new, /clear): the old renders no
+        // longer belong to the displayed conversation.
+        if state.conversation_generation != generation {
+            generation = state.conversation_generation;
+            cache.reset();
+        }
         terminal.draw(|frame| render::draw(frame, state, theme, &mut cache))?;
         // Post-render feedback: the renderer measured the transcript, and
         // the reducer needs it for exact scrolling. Shared with the tests so
