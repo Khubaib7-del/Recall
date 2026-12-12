@@ -1,0 +1,675 @@
+//! Free-form Savant conversation.
+//!
+//! Chat messages are plain text with their own history, kept separate from
+//! the fixture's structured decision parser. No model call happens at startup,
+//! and there is no silent fixture fallback: offline mode is always announced.
+
+use crate::auth::{AuthState, CredentialStatus, SaveChoice};
+use crate::fixture::CaseId;
+use crate::provider::{ProviderError, DEFAULT_EFFORT, DEFAULT_MODEL, SUBQ_ENDPOINT};
+use std::collections::VecDeque;
+use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+impl Role {
+    pub fn label(self) -> &'static str {
+        match self {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub role: Role,
+    pub content: String,
+}
+
+/// Conversation history, independent of the decision fixture.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Session {
+    pub history: Vec<Message>,
+}
+
+impl Session {
+    pub fn push_user(&mut self, text: &str) {
+        self.history.push(Message {
+            role: Role::User,
+            content: text.to_string(),
+        });
+    }
+
+    pub fn push_assistant(&mut self, text: &str) {
+        self.history.push(Message {
+            role: Role::Assistant,
+            content: text.to_string(),
+        });
+    }
+
+    pub fn clear(&mut self) {
+        self.history.clear();
+    }
+
+    pub fn turns(&self) -> usize {
+        self.history.iter().filter(|m| m.role == Role::User).count()
+    }
+}
+
+pub trait ChatTransport {
+    /// Send the whole history. `cancel` is checked before and after the call;
+    /// an in-flight HTTP request cannot be aborted synchronously, so a
+    /// cancelled response is discarded rather than retried.
+    fn send(
+        &mut self,
+        messages: &[Message],
+        key: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<String, ProviderError>;
+}
+
+/// Direct SubQ chat adapter. Reuses the endpoint, model and receipt discipline
+/// of the decision adapter but sends ordinary messages.
+#[derive(Debug)]
+pub struct SubqChatTransport {
+    endpoint: String,
+    timeout: Duration,
+    model: String,
+    effort: String,
+}
+
+impl SubqChatTransport {
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            endpoint: SUBQ_ENDPOINT.to_string(),
+            timeout,
+            model: DEFAULT_MODEL.to_string(),
+            effort: DEFAULT_EFFORT.to_string(),
+        }
+    }
+
+    pub fn default_timeout() -> Self {
+        Self::new(Duration::from_secs(120))
+    }
+
+    /// The request body: ordinary chat messages, no structured-output schema.
+    pub fn body_json(&self, messages: &[Message]) -> serde_json::Value {
+        let messages: Vec<serde_json::Value> = messages
+            .iter()
+            .map(|message| {
+                serde_json::json!({ "role": message.role.label(), "content": message.content })
+            })
+            .collect();
+        serde_json::json!({
+            "model": self.model,
+            "reasoning_effort": self.effort,
+            "messages": messages
+        })
+    }
+}
+
+impl ChatTransport for SubqChatTransport {
+    fn send(
+        &mut self,
+        messages: &[Message],
+        key: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<String, ProviderError> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(ProviderError::InvalidDecision(String::from("cancelled")));
+        }
+        let key = key.ok_or(ProviderError::MissingKey)?;
+        let client = reqwest::blocking::Client::builder()
+            .timeout(self.timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        let response = client
+            .post(&self.endpoint)
+            .bearer_auth(key)
+            .json(&self.body_json(messages))
+            .send()
+            .map_err(|error| {
+                if error.is_timeout() {
+                    ProviderError::Timeout
+                } else {
+                    ProviderError::Network(error.to_string())
+                }
+            })?;
+        match response.status().as_u16() {
+            200 => {
+                let body = response
+                    .text()
+                    .map_err(|error| ProviderError::Network(error.to_string()))?;
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(ProviderError::InvalidDecision(String::from("cancelled")));
+                }
+                parse_chat_reply(&body)
+            }
+            401 | 403 => Err(ProviderError::Unauthorized),
+            429 => Err(ProviderError::Throttled),
+            other => Err(ProviderError::ServerError(other)),
+        }
+    }
+}
+
+/// Parse an ordinary Chat Completions reply. Truncation surfaces as
+/// `Truncated` so partial output is never presented as a full answer.
+pub fn parse_chat_reply(body: &str) -> Result<String, ProviderError> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|error| ProviderError::MalformedJson(error.to_string()))?;
+    let choice = value
+        .get("choices")
+        .and_then(|choices| choices.get(0))
+        .ok_or_else(|| ProviderError::MalformedJson(String::from("no choices")))?;
+    if choice.get("finish_reason").and_then(|r| r.as_str()) == Some("length") {
+        return Err(ProviderError::Truncated);
+    }
+    choice
+        .get("message")
+        .and_then(|message| message.get("content"))
+        .and_then(|content| content.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| ProviderError::MalformedJson(String::from("no message content")))
+}
+
+/// Scripted chat transport for offline sessions and tests.
+#[derive(Debug, Default)]
+pub struct FakeChatTransport {
+    pub replies: VecDeque<Result<String, ProviderError>>,
+    pub calls: u32,
+    pub seen: Vec<Vec<Message>>,
+    /// When set, flips the cancel flag during the next send.
+    pub cancel_next: bool,
+}
+
+impl FakeChatTransport {
+    pub fn new(replies: Vec<Result<String, ProviderError>>) -> Self {
+        Self {
+            replies: replies.into(),
+            calls: 0,
+            seen: Vec::new(),
+            cancel_next: false,
+        }
+    }
+
+    pub fn reply(text: &str) -> Self {
+        Self::new(vec![Ok(text.to_string())])
+    }
+}
+
+impl ChatTransport for FakeChatTransport {
+    fn send(
+        &mut self,
+        messages: &[Message],
+        key: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<String, ProviderError> {
+        if key.is_none() {
+            return Err(ProviderError::MissingKey);
+        }
+        self.calls += 1;
+        self.seen.push(messages.to_vec());
+        if self.cancel_next {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        self.replies
+            .pop_front()
+            .unwrap_or(Err(ProviderError::InvalidDecision(String::from(
+                "no scripted reply",
+            ))))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionOptions {
+    pub interactive: bool,
+    pub case: CaseId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionExit {
+    Quit,
+    EndOfInput,
+}
+
+/// Run one chat session over injected streams so it can be tested without a
+/// terminal. `read_key` performs the real no-echo prompt in production and is
+/// injected in tests. Returns when the user quits or input ends.
+pub fn run_session<R: BufRead, W: Write>(
+    input: &mut R,
+    output: &mut W,
+    auth: &mut AuthState,
+    chat: &mut dyn ChatTransport,
+    cancel: &AtomicBool,
+    options: &SessionOptions,
+    read_key: &mut dyn FnMut(&mut W) -> Result<Option<String>, String>,
+) -> SessionExit {
+    let mut session = Session::default();
+    let mut announced = false;
+    let _ = writeln!(
+        output,
+        "Recall · model {} · connection {} · project {}",
+        DEFAULT_MODEL,
+        if auth.key().is_some() {
+            "SubQ"
+        } else {
+            "offline"
+        },
+        std::env::current_dir()
+            .ok()
+            .and_then(|path| path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| String::from("."))
+    );
+
+    if options.interactive && auth.status() == CredentialStatus::Absent {
+        let _ = writeln!(output, "1) Connect SubQ\n2) Explore offline demo\n3) Quit");
+        let mut choice = String::new();
+        if input.read_line(&mut choice).is_err() {
+            return SessionExit::EndOfInput;
+        }
+        match choice.trim() {
+            "1" => {
+                if let Err(error) = connect(auth, input, output, read_key) {
+                    let _ = writeln!(output, "login failed: {error}");
+                }
+            }
+            "2" => {
+                let _ = writeln!(output, "{}", crate::demo::render_report());
+                let _ = writeln!(
+                    output,
+                    "This was the offline fixture demo. Start the session again to chat."
+                );
+                return SessionExit::Quit;
+            }
+            _ => return SessionExit::Quit,
+        }
+    } else if auth.status() == CredentialStatus::Absent {
+        let _ = writeln!(
+            output,
+            "No credential available in a non-interactive session. Set SUBQ_API_KEY or run interactively."
+        );
+        return SessionExit::Quit;
+    }
+
+    loop {
+        if options.interactive {
+            let _ = write!(output, "recall> ");
+            let _ = output.flush();
+        }
+        let mut line = String::new();
+        match input.read_line(&mut line) {
+            Ok(0) => {
+                let _ = writeln!(output);
+                return SessionExit::EndOfInput;
+            }
+            Ok(_) => {}
+            Err(_) => return SessionExit::EndOfInput,
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match line {
+            "/quit" | "/exit" => return SessionExit::Quit,
+            "/help" => {
+                let _ = writeln!(
+                    output,
+                    "/login connect a SubQ key · /status credential and connection · /logout forget local credential\n/clear clear conversation · /quit exit\nAnything else is sent to the model with the conversation history."
+                );
+            }
+            "/status" => {
+                let _ = writeln!(
+                    output,
+                    "credential: {}\nstore: {} · model: {} · history: {} messages",
+                    auth.status().label(),
+                    auth.store_label(),
+                    DEFAULT_MODEL,
+                    session.history.len()
+                );
+            }
+            "/clear" => {
+                session.clear();
+                let _ = writeln!(output, "conversation cleared");
+            }
+            "/login" => {
+                if !options.interactive {
+                    let _ = writeln!(output, "login requires an interactive terminal");
+                    continue;
+                }
+                if let Err(error) = connect(auth, input, output, read_key) {
+                    let _ = writeln!(output, "login failed: {error}");
+                }
+            }
+            "/logout" => match auth.logout() {
+                Ok(()) => {
+                    let _ = writeln!(
+                        output,
+                        "local credential forgotten (no remote revocation was attempted)"
+                    );
+                }
+                Err(error) => {
+                    let _ = writeln!(output, "logout error: {error}");
+                }
+            },
+            text => {
+                let Some(key) = auth.key().map(str::to_string) else {
+                    let _ = writeln!(
+                        output,
+                        "No usable credential ({}). Use /login or set SUBQ_API_KEY.",
+                        auth.status().label()
+                    );
+                    continue;
+                };
+                if !announced {
+                    let _ = writeln!(
+                        output,
+                        "Sending the conversation ({} messages) to {} at api.subq.ai. Only conversation text is sent; no repository files are uploaded.",
+                        session.history.len() + 1,
+                        DEFAULT_MODEL
+                    );
+                    announced = true;
+                }
+                session.push_user(text);
+                cancel.store(false, Ordering::SeqCst);
+                let result = chat.send(&session.history, Some(&key), cancel);
+                let outcome = result.as_ref().map(|_| ()).map_err(|error| error.clone());
+                auth.record_provider_result(&outcome);
+                match result {
+                    Ok(_) if cancel.load(Ordering::SeqCst) => {
+                        let _ = writeln!(output, "[cancelled: response discarded]");
+                    }
+                    Ok(reply) => {
+                        session.push_assistant(&reply);
+                        let _ = writeln!(output, "{reply}");
+                    }
+                    Err(ProviderError::Truncated) => {
+                        let _ = writeln!(
+                            output,
+                            "The reply was truncated; partial output was discarded. The conversation history is unchanged."
+                        );
+                    }
+                    Err(error) => {
+                        let _ = writeln!(
+                            output,
+                            "Request failed: {error}. History kept; nothing was retried."
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Read a key with no echo and store it. The save choice is read from the
+/// session's own input stream so redirected input is never prompted.
+fn connect<R: BufRead, W: Write>(
+    auth: &mut AuthState,
+    input: &mut R,
+    output: &mut W,
+    read_key: &mut dyn FnMut(&mut W) -> Result<Option<String>, String>,
+) -> Result<(), String> {
+    let Some(key) = read_key(output)? else {
+        let _ = writeln!(output, "No key entered; nothing changed.");
+        return Ok(());
+    };
+    let save = if auth.is_persistent() {
+        let _ = writeln!(output, "1) Save in {}  2) Use once", auth.store_label());
+        let mut choice = String::new();
+        input
+            .read_line(&mut choice)
+            .map_err(|_| String::from("could not read the choice"))?;
+        if choice.trim() == "1" {
+            SaveChoice::Save
+        } else {
+            SaveChoice::Once
+        }
+    } else {
+        let _ = writeln!(
+            output,
+            "No OS credential store is available; the key is kept for this session only."
+        );
+        SaveChoice::Once
+    };
+    auth.login(&key, save)
+}
+
+/// Production key prompt: no echo, never parsed as chat.
+pub fn prompt_key<W: Write>(_output: &mut W) -> Result<Option<String>, String> {
+    let key = rpassword::prompt_password("SubQ API key (input hidden): ")
+        .map_err(|_| String::from("could not read the key"))?;
+    if key.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(key))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::FakeStore;
+    use std::io::Cursor;
+    use std::sync::atomic::AtomicBool;
+
+    const SENTINEL: &str = "sentinel-secret-9f2a";
+
+    fn options(interactive: bool) -> SessionOptions {
+        SessionOptions {
+            interactive,
+            case: CaseId::A,
+        }
+    }
+
+    fn run(
+        input: &str,
+        auth: &mut AuthState,
+        chat: &mut dyn ChatTransport,
+        interactive: bool,
+    ) -> (SessionExit, String) {
+        let cancel = AtomicBool::new(false);
+        let mut reader = Cursor::new(input.as_bytes().to_vec());
+        let mut output: Vec<u8> = Vec::new();
+        let mut read_key = |_out: &mut Vec<u8>| Ok(Some(String::from(SENTINEL)));
+        let exit = run_session(
+            &mut reader,
+            &mut output,
+            auth,
+            chat,
+            &cancel,
+            &options(interactive),
+            &mut read_key,
+        );
+        (exit, String::from_utf8(output).expect("utf-8"))
+    }
+
+    #[test]
+    fn no_model_call_on_startup() {
+        let mut auth = AuthState::with_fake(FakeStore::with(SENTINEL), None);
+        let mut chat = FakeChatTransport::reply("hello");
+        let (exit, output) = run("/quit\n", &mut auth, &mut chat, true);
+        assert_eq!(exit, SessionExit::Quit);
+        assert_eq!(chat.calls, 0);
+        assert!(output.contains("connection SubQ"));
+    }
+
+    #[test]
+    fn two_turns_with_a_correction_keep_history() {
+        let mut auth = AuthState::with_fake(FakeStore::with(SENTINEL), None);
+        let mut chat = FakeChatTransport::new(vec![
+            Ok(String::from("first answer")),
+            Ok(String::from("second answer")),
+        ]);
+        let (_, output) = run(
+            "explain the export\nactually use the renewal rule\n/quit\n",
+            &mut auth,
+            &mut chat,
+            true,
+        );
+        assert_eq!(chat.calls, 2);
+        assert_eq!(
+            chat.seen[1].len(),
+            3,
+            "second request carries the correction"
+        );
+        assert_eq!(chat.seen[1][2].content, "actually use the renewal rule");
+        assert!(output.contains("first answer"));
+        assert!(output.contains("second answer"));
+    }
+
+    #[test]
+    fn clear_resets_history() {
+        let mut auth = AuthState::with_fake(FakeStore::with(SENTINEL), None);
+        let mut chat = FakeChatTransport::new(vec![Ok(String::from("a")), Ok(String::from("b"))]);
+        run("one\n/clear\ntwo\n/quit\n", &mut auth, &mut chat, true);
+        assert_eq!(
+            chat.seen[1].len(),
+            1,
+            "history after /clear has one message"
+        );
+    }
+
+    #[test]
+    fn no_key_means_no_model_call_and_a_notice() {
+        let mut auth = AuthState::with_fake(FakeStore::with(SENTINEL), None);
+        let mut chat = FakeChatTransport::reply("unused");
+        let (_, output) = run("/logout\nhello\n/quit\n", &mut auth, &mut chat, true);
+        assert_eq!(chat.calls, 0);
+        assert!(output.contains("No usable credential"));
+    }
+
+    #[test]
+    fn non_interactive_without_key_exits_without_blocking() {
+        let mut auth = AuthState::with_fake(FakeStore::default(), None);
+        let mut chat = FakeChatTransport::reply("unused");
+        let (exit, output) = run("", &mut auth, &mut chat, false);
+        assert_eq!(exit, SessionExit::Quit);
+        assert!(output.contains("non-interactive"));
+        assert!(!output.contains("1) Connect SubQ"));
+        assert_eq!(chat.calls, 0);
+    }
+
+    #[test]
+    fn truncated_reply_is_discarded_and_history_unchanged() {
+        let mut auth = AuthState::with_fake(FakeStore::with(SENTINEL), None);
+        let mut chat = FakeChatTransport::new(vec![Err(ProviderError::Truncated)]);
+        let (_, output) = run("hello\n/status\n/quit\n", &mut auth, &mut chat, true);
+        assert!(output.contains("truncated"));
+        assert!(
+            output.contains("history: 1 messages"),
+            "only the user message remains"
+        );
+    }
+
+    #[test]
+    fn rate_limit_keeps_the_key_but_auth_failure_stops_use() {
+        let mut auth = AuthState::with_fake(FakeStore::with(SENTINEL), None);
+        let mut chat = FakeChatTransport::new(vec![
+            Err(ProviderError::Throttled),
+            Ok(String::from("recovered")),
+            Err(ProviderError::Unauthorized),
+        ]);
+        let (_, output) = run("one\ntwo\nthree\nfour\n/quit\n", &mut auth, &mut chat, true);
+        assert_eq!(chat.calls, 3, "rejected key is not reused");
+        assert!(output.contains("recovered"));
+        assert!(output.contains("credential rejected"));
+    }
+
+    #[test]
+    fn cancelled_response_is_discarded() {
+        let mut auth = AuthState::with_fake(FakeStore::with(SENTINEL), None);
+        let mut chat = FakeChatTransport::reply("should not be shown");
+        chat.cancel_next = true;
+        let (_, output) = run("hello\n/status\n/quit\n", &mut auth, &mut chat, true);
+        assert!(output.contains("[cancelled: response discarded]"));
+        assert!(!output.contains("should not be shown"));
+        assert!(output.contains("history: 1 messages"));
+    }
+
+    #[test]
+    fn menu_connect_saves_the_key_through_the_store() {
+        let mut auth = AuthState::with_fake(FakeStore::default(), None);
+        let mut chat = FakeChatTransport::reply("hi");
+        let (exit, output) = run("1\n1\n/status\n/quit\n", &mut auth, &mut chat, true);
+        assert_eq!(exit, SessionExit::Quit);
+        assert!(output.contains("credential present"));
+        assert!(auth.key().is_some());
+    }
+
+    #[test]
+    fn menu_offline_demo_is_labeled_and_exits() {
+        let mut auth = AuthState::with_fake(FakeStore::default(), None);
+        let mut chat = FakeChatTransport::reply("unused");
+        let (exit, output) = run("2\n", &mut auth, &mut chat, true);
+        assert_eq!(exit, SessionExit::Quit);
+        assert!(output.contains("offline fixtures"));
+        assert_eq!(chat.calls, 0);
+    }
+
+    #[test]
+    fn menu_quit_changes_nothing() {
+        let mut auth = AuthState::with_fake(FakeStore::default(), None);
+        let mut chat = FakeChatTransport::reply("unused");
+        let (exit, _) = run("3\n", &mut auth, &mut chat, true);
+        assert_eq!(exit, SessionExit::Quit);
+        assert_eq!(auth.status(), CredentialStatus::Absent);
+        assert_eq!(chat.calls, 0);
+    }
+
+    #[test]
+    fn eof_exits_cleanly() {
+        let mut auth = AuthState::with_fake(FakeStore::with(SENTINEL), None);
+        let mut chat = FakeChatTransport::reply("unused");
+        let (exit, _) = run("", &mut auth, &mut chat, true);
+        assert_eq!(exit, SessionExit::EndOfInput);
+    }
+
+    #[test]
+    fn key_never_appears_in_session_output() {
+        let mut auth = AuthState::with_fake(FakeStore::with(SENTINEL), None);
+        let mut chat = FakeChatTransport::new(vec![Err(ProviderError::Unauthorized)]);
+        let (_, output) = run("hello\n/status\n/quit\n", &mut auth, &mut chat, true);
+        assert!(!output.contains(SENTINEL));
+    }
+
+    #[test]
+    fn chat_reply_parser_rejects_truncation_and_garbage() {
+        let ok = r#"{"choices":[{"message":{"content":"hello"},"finish_reason":"stop"}]}"#;
+        assert_eq!(parse_chat_reply(ok).unwrap(), "hello");
+        let truncated = r#"{"choices":[{"message":{"content":"hel"},"finish_reason":"length"}]}"#;
+        assert_eq!(
+            parse_chat_reply(truncated).unwrap_err(),
+            ProviderError::Truncated
+        );
+        assert!(matches!(
+            parse_chat_reply("<html>"),
+            Err(ProviderError::MalformedJson(_))
+        ));
+    }
+
+    #[test]
+    fn chat_body_is_plain_messages_without_schema() {
+        let transport = SubqChatTransport::default_timeout();
+        let body = transport.body_json(&[
+            Message {
+                role: Role::User,
+                content: String::from("hi"),
+            },
+            Message {
+                role: Role::Assistant,
+                content: String::from("hello"),
+            },
+        ]);
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][1]["role"], "assistant");
+        assert!(body.get("response_format").is_none());
+    }
+}

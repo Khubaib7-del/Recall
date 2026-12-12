@@ -1,39 +1,53 @@
 //! Recall command-line entry point.
 
+use recall::auth::AuthState;
+use recall::chat::{run_session, SessionExit, SessionOptions, SubqChatTransport};
 use recall::fixture::CaseId;
-use recall::provider::DecisionRequest;
+use recall::provider::{DecisionRequest, SUBQ_ENDPOINT};
 use recall::run::{execute, offline_script, RunConfig, RunRecord, RunStatus};
 use recall::transport::{dry_run_manifest, FakeTransport, SubqHttpTransport};
 use recall::workspace::orion_workspace;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-const USAGE: &str = "usage: recall <demo|decide|run|replay|compare|journal|--version>
+const USAGE: &str = "usage: recall [chat|demo|decide|run|replay|compare|journal|support|--version]
 
+  (no arguments)              interactive session on a terminal; demo when piped
+  chat                        interactive SubQ conversation (same as bare invocation)
   demo                        offline fixture report (no network)
   decide --case A|B|C [mode]  one decision request for a fixture case
         --offline           scripted transport (default; no network)
         --dry-run           print the request manifest only
-        --live              call the SubQ API (requires SUBQ_API_KEY)
+        --live              call the SubQ API (requires a credential)
   run --case A|B|C [mode]     full edit loop, saved under runs/
         --offline           scripted transport (default; no network)
-        --live              call the SubQ API (requires SUBQ_API_KEY)
+        --live              call the SubQ API (requires a credential)
   replay <run-id>             print a saved run record (no network)
   compare [--offline]         three-arm comparison, saved under runs/
-  journal                     recovery demo: crash, reopen, recover once";
+  journal                     recovery demo: crash, reopen, recover once
+  support                     print the platform support matrix";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("demo") | None => {
-            println!("{}", recall::demo::render_report());
-            ExitCode::SUCCESS
+        None => {
+            if std::io::stdin().is_terminal() {
+                chat()
+            } else {
+                demo()
+            }
         }
+        Some("chat") => chat(),
+        Some("demo") => demo(),
         Some("decide") => decide(&args[1..]),
         Some("run") => run(&args[1..]),
         Some("replay") => replay(&args[1..]),
         Some("compare") => compare(),
         Some("journal") => journal_demo(),
+        Some("support") => support(),
         Some("--version") | Some("-V") => {
             println!("recall {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -43,6 +57,76 @@ fn main() -> ExitCode {
             eprintln!("{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+fn demo() -> ExitCode {
+    println!("{}", recall::demo::render_report());
+    ExitCode::SUCCESS
+}
+
+fn support() -> ExitCode {
+    println!(
+        "{:<36} {:<14} {:<9} {:<30} notes",
+        "target", "CLI", "desktop", "credential store"
+    );
+    for row in recall::platform::support_matrix() {
+        println!(
+            "{:<36} {:<14} {:<9} {:<30} {}",
+            row.target,
+            row.cli.label(),
+            row.desktop.label(),
+            row.credential_store,
+            row.notes
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// Interactive session. Installs a Ctrl+C handler that requests cancellation
+/// instead of killing the process mid-conversation.
+fn chat() -> ExitCode {
+    let interactive = std::io::stdin().is_terminal();
+    let mut auth = AuthState::resolve();
+    let mut transport = SubqChatTransport::default_timeout();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _ = ctrlc::set_handler({
+        let flag = Arc::clone(&cancel);
+        move || flag.store(true, Ordering::SeqCst)
+    });
+    let options = SessionOptions {
+        interactive,
+        case: CaseId::A,
+    };
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout();
+    let mut read_key = |out: &mut std::io::Stdout| recall::chat::prompt_key(out);
+    let exit = run_session(
+        &mut input,
+        &mut output,
+        &mut auth,
+        &mut transport,
+        &cancel,
+        &options,
+        &mut read_key,
+    );
+    match exit {
+        SessionExit::Quit | SessionExit::EndOfInput => ExitCode::SUCCESS,
+    }
+}
+
+/// Resolve a credential from the OS store or SUBQ_API_KEY for live commands.
+fn live_transport() -> Result<SubqHttpTransport, String> {
+    let auth = AuthState::resolve();
+    match auth.key() {
+        Some(key) => Ok(SubqHttpTransport::new(
+            SUBQ_ENDPOINT,
+            key.to_string(),
+            std::time::Duration::from_secs(120),
+        )),
+        None => Err(String::from(
+            "no credential: log in with `recall chat` or set SUBQ_API_KEY",
+        )),
     }
 }
 
@@ -102,7 +186,7 @@ fn decide(args: &[String]) -> ExitCode {
             let mut transport = FakeTransport::new(vec![scripted[0].clone()]);
             report_decision(&mut transport, &request)
         }
-        "live" => match SubqHttpTransport::from_env() {
+        "live" => match live_transport() {
             Ok(mut transport) => report_decision(&mut transport, &request),
             Err(error) => {
                 eprintln!("live unavailable: {error}");
@@ -138,7 +222,7 @@ fn run(args: &[String]) -> ExitCode {
     let mut config = RunConfig::new(case, orion_workspace(), "C77");
     config.mode = mode;
     let record = match mode {
-        "live" => match SubqHttpTransport::from_env() {
+        "live" => match live_transport() {
             Ok(mut transport) => execute(&config, &mut transport),
             Err(error) => {
                 eprintln!("live unavailable: {error}");
