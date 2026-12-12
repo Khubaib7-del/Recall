@@ -27,8 +27,14 @@ pub fn map_key(key: KeyEvent) -> Key {
         KeyCode::Down => Key::Down,
         KeyCode::Left => Key::Left,
         KeyCode::Right => Key::Right,
-        KeyCode::Tab | KeyCode::BackTab => Key::Tab,
+        KeyCode::Tab => Key::Tab,
+        KeyCode::BackTab => Key::BackTab,
         KeyCode::Backspace => Key::Backspace,
+        KeyCode::Delete => Key::Delete,
+        KeyCode::Home => Key::Home,
+        KeyCode::End => Key::End,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
         KeyCode::F(1) => Key::F1,
         _ => Key::Unknown,
     }
@@ -56,6 +62,8 @@ pub fn translate(event: Event) -> Option<AppEvent> {
                 column: mouse.column,
                 row: mouse.row,
             }),
+            MouseEventKind::ScrollUp => Some(AppEvent::MouseScroll { up: true }),
+            MouseEventKind::ScrollDown => Some(AppEvent::MouseScroll { up: false }),
             _ => None,
         },
         Event::Paste(text) => Some(AppEvent::Paste(text)),
@@ -120,6 +128,67 @@ mod tests {
         assert_eq!(translate(release), None);
     }
 
+    #[test]
+    fn every_navigation_key_is_forwarded_distinctly() {
+        for (code, expected) in [
+            (KeyCode::PageUp, Key::PageUp),
+            (KeyCode::PageDown, Key::PageDown),
+            (KeyCode::Home, Key::Home),
+            (KeyCode::End, Key::End),
+            (KeyCode::Delete, Key::Delete),
+            (KeyCode::Backspace, Key::Backspace),
+        ] {
+            assert_eq!(
+                translate(key(code, KeyModifiers::NONE)),
+                Some(AppEvent::Key(expected)),
+                "{code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn backtab_is_reverse_navigation_not_tab() {
+        assert_eq!(
+            translate(key(KeyCode::BackTab, KeyModifiers::SHIFT)),
+            Some(AppEvent::Key(Key::BackTab))
+        );
+        assert_eq!(
+            translate(key(KeyCode::Tab, KeyModifiers::NONE)),
+            Some(AppEvent::Key(Key::Tab))
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_maps_to_scroll_events() {
+        let wheel = |kind| {
+            Event::Mouse(ratatui::crossterm::event::MouseEvent {
+                kind,
+                column: 10,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        assert_eq!(
+            translate(wheel(MouseEventKind::ScrollUp)),
+            Some(AppEvent::MouseScroll { up: true })
+        );
+        assert_eq!(
+            translate(wheel(MouseEventKind::ScrollDown)),
+            Some(AppEvent::MouseScroll { up: false })
+        );
+    }
+
+    #[test]
+    fn modifiers_reach_the_key_mapping() {
+        assert_eq!(
+            translate(key(KeyCode::Char('k'), KeyModifiers::CONTROL)),
+            Some(AppEvent::Key(Key::CtrlK))
+        );
+        assert_eq!(
+            translate(key(KeyCode::Enter, KeyModifiers::ALT)),
+            Some(AppEvent::Key(Key::AltEnter))
+        );
+    }
     #[test]
     fn left_click_maps_to_a_pressed_mouse_event() {
         let click = Event::Mouse(ratatui::crossterm::event::MouseEvent {

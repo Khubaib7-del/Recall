@@ -22,6 +22,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub struct TranscriptCache {
     width: u16,
     stable: Vec<Vec<String>>,
+    /// Measured (total wrapped lines, view height) of the last frame. The
+    /// loop feeds this back to the reducer so scrolling clamps exactly.
+    pub viewport: Option<(usize, usize)>,
 }
 
 impl TranscriptCache {
@@ -387,11 +390,13 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut Tran
         let heights: Vec<usize> = wrapped.iter().map(|lines| lines.len() + 1).collect();
         let total: usize = heights.iter().sum();
         let view = transcript_rect.height as usize;
+        let max_offset = total.saturating_sub(view);
         let offset = if state.follow_tail {
-            total.saturating_sub(view)
+            max_offset
         } else {
-            state.scroll.min(total.saturating_sub(1))
+            state.scroll_top.min(max_offset)
         };
+        cache.viewport = Some((total, view));
         let mut rows: Vec<Line> = Vec::new();
         let mut position = 0usize;
         for (index, entry) in state.transcript.iter().enumerate() {
@@ -422,6 +427,45 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut Tran
                 height: transcript_rect.height,
             },
         );
+
+        // Subtle scrollbar when the transcript overflows.
+        if total > view && view > 0 {
+            let track_x = transcript_rect.x + transcript_rect.width.saturating_sub(1);
+            let thumb = (view * view / total).max(1);
+            let thumb_top = offset
+                .saturating_mul(view - thumb)
+                .checked_div(max_offset)
+                .unwrap_or(0);
+            for row in 0..view {
+                let in_thumb = row >= thumb_top && row < thumb_top + thumb;
+                let (symbol, style) = if in_thumb {
+                    ("█", Style::default().fg(theme.iris))
+                } else {
+                    ("│", Style::default().fg(theme.slate))
+                };
+                frame.buffer_mut().set_string(
+                    track_x,
+                    transcript_rect.y + row as u16,
+                    symbol,
+                    style,
+                );
+            }
+        }
+
+        // Jump-to-latest appears only when the user scrolled away.
+        if !state.follow_tail {
+            let rect = layout::jump_button_rect(area.width, area.height, composer_rows);
+            frame.render_widget(
+                ratatui::widgets::Paragraph::new(Span::styled(
+                    " ↓ latest  ",
+                    Style::default()
+                        .fg(theme.ink)
+                        .bg(theme.peach)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                rect,
+            );
+        }
     }
 
     frame.render_widget(

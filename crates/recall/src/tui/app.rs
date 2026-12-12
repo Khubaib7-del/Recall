@@ -85,6 +85,12 @@ pub enum AppEvent {
     MouseScroll {
         up: bool,
     },
+    /// After a frame: how many wrapped lines exist and how many fit. The
+    /// renderer measures; the reducer uses it to clamp scrolling exactly.
+    ViewportInfo {
+        total_lines: usize,
+        view_height: usize,
+    },
     /// Streamed text for one request. Dropped unless the request is current.
     ChatDelta {
         request_id: u64,
@@ -104,7 +110,19 @@ pub enum AppEvent {
 pub enum ChatOutcome {
     Completed,
     Cancelled(CancelReason),
-    Failed(String),
+    Failed { message: String, kind: FailureKind },
+}
+
+/// Coarse failure class, so credential status can be updated without
+/// parsing error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    Unauthorized,
+    Throttled,
+    Timeout,
+    Network,
+    Server,
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,8 +386,10 @@ pub struct AppState {
     pub composer: TextBuffer,
     /// Auto-scroll to the newest line unless the user scrolled away.
     pub follow_tail: bool,
-    /// Scroll offset in wrapped lines from the top.
-    pub scroll: usize,
+    /// Absolute scroll offset in wrapped lines from the top.
+    pub scroll_top: usize,
+    /// Largest useful offset, measured by the renderer for the last frame.
+    pub max_scroll: usize,
     pub last_usage: Option<Usage>,
     pub last_model: Option<String>,
     pub palette_open: bool,
@@ -422,7 +442,8 @@ impl AppState {
             transcript: Vec::new(),
             composer: TextBuffer::new(),
             follow_tail: true,
-            scroll: 0,
+            scroll_top: 0,
+            max_scroll: 0,
             last_usage: None,
             last_model: None,
             palette_open: false,
@@ -638,6 +659,17 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     Vec::new()
                 }
                 Screen::Chat => {
+                    if layout::jump_button_at(
+                        state.width,
+                        state.height,
+                        state.composer.lines().len() as u16,
+                        column,
+                        row,
+                    ) {
+                        state.follow_tail = true;
+                        state.scroll_top = state.max_scroll;
+                        return Vec::new();
+                    }
                     if state.palette_open {
                         let matches = palette_matches(state);
                         if let Some(index) = layout::palette_row_at(
@@ -662,6 +694,18 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
         AppEvent::MouseScroll { up } => {
             if state.screen == Screen::Chat {
                 scroll_by(state, if up { -3 } else { 3 });
+            }
+            Vec::new()
+        }
+        AppEvent::ViewportInfo {
+            total_lines,
+            view_height,
+        } => {
+            state.max_scroll = total_lines.saturating_sub(view_height);
+            if state.follow_tail {
+                state.scroll_top = state.max_scroll;
+            } else {
+                state.scroll_top = state.scroll_top.min(state.max_scroll);
             }
             Vec::new()
         }
@@ -1029,7 +1073,7 @@ fn chat_finished(
                 entry.cancelled = true;
             }
         }
-        ChatOutcome::Failed(message) => {
+        ChatOutcome::Failed { message, .. } => {
             state.chat_phase = ChatPhase::Failed {
                 request_id,
                 message: message.clone(),
@@ -1046,12 +1090,17 @@ fn chat_finished(
     Vec::new()
 }
 
+/// Scroll by `delta` lines. The first upward scroll starts from the true
+/// bottom, offsets are clamped to the measured content, and returning to the
+/// bottom restores tail-following.
 fn scroll_by(state: &mut AppState, delta: i64) {
-    let next = (state.scroll as i64 + delta).max(0) as usize;
-    state.scroll = next;
-    if delta < 0 {
+    if state.follow_tail && delta < 0 {
+        state.scroll_top = state.max_scroll;
         state.follow_tail = false;
     }
+    let next = (state.scroll_top as i64 + delta).clamp(0, state.max_scroll as i64) as usize;
+    state.scroll_top = next;
+    state.follow_tail = next >= state.max_scroll;
 }
 
 fn palette_matches(state: &AppState) -> Vec<Command> {
@@ -1171,11 +1220,21 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             Vec::new()
         }
         Key::Up => {
-            scroll_by(state, -3);
+            // Multiline editing first: arrows move inside the composer until
+            // its edge, then the transcript scrolls.
+            if !state.composer.at_first_line() {
+                state.composer.move_up();
+            } else {
+                scroll_by(state, -3);
+            }
             Vec::new()
         }
         Key::Down => {
-            scroll_by(state, 3);
+            if !state.composer.at_last_line() {
+                state.composer.move_down();
+            } else {
+                scroll_by(state, 3);
+            }
             Vec::new()
         }
         Key::PageUp => {
@@ -1188,11 +1247,12 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
         }
         Key::Home => {
             state.follow_tail = false;
-            state.scroll = 0;
+            state.scroll_top = 0;
             Vec::new()
         }
         Key::End => {
             state.follow_tail = true;
+            state.scroll_top = state.max_scroll;
             Vec::new()
         }
         Key::Backspace => {
@@ -1805,7 +1865,14 @@ mod tests {
         delta(&mut app, 1, "done");
         finish(&mut app, 1, ChatOutcome::Completed);
         let phase = app.chat_phase.clone();
-        finish(&mut app, 1, ChatOutcome::Failed(String::from("late")));
+        finish(
+            &mut app,
+            1,
+            ChatOutcome::Failed {
+                message: String::from("late"),
+                kind: FailureKind::Other,
+            },
+        );
         assert_eq!(app.chat_phase, phase);
     }
 
@@ -1813,7 +1880,14 @@ mod tests {
     fn failed_request_removes_an_empty_placeholder_and_keeps_errors_visible() {
         let mut app = chat_state();
         send_message(&mut app, "hello");
-        finish(&mut app, 1, ChatOutcome::Failed(String::from("throttled")));
+        finish(
+            &mut app,
+            1,
+            ChatOutcome::Failed {
+                message: String::from("throttled"),
+                kind: FailureKind::Throttled,
+            },
+        );
         assert_eq!(
             app.transcript.len(),
             1,
@@ -1855,14 +1929,109 @@ mod tests {
     #[test]
     fn scrolling_marks_tail_following_off_and_end_restores_it() {
         let mut app = chat_state();
+        reduce(
+            &mut app,
+            AppEvent::ViewportInfo {
+                total_lines: 100,
+                view_height: 10,
+            },
+        );
         assert!(app.follow_tail);
+        assert_eq!(app.scroll_top, 90);
         reduce(&mut app, AppEvent::Key(Key::PageUp));
         assert!(!app.follow_tail);
-        assert_eq!(app.scroll, 0, "clamped at the top");
+        assert_eq!(app.scroll_top, 80, "first scroll starts from the bottom");
         reduce(&mut app, AppEvent::Key(Key::Down));
-        assert_eq!(app.scroll, 3);
+        assert_eq!(app.scroll_top, 83);
         reduce(&mut app, AppEvent::Key(Key::End));
         assert!(app.follow_tail);
+        assert_eq!(app.scroll_top, 90);
+    }
+
+    #[test]
+    fn scrolling_clamps_and_restores_following_at_the_bottom() {
+        let mut app = chat_state();
+        reduce(
+            &mut app,
+            AppEvent::ViewportInfo {
+                total_lines: 20,
+                view_height: 10,
+            },
+        );
+        for _ in 0..10 {
+            reduce(&mut app, AppEvent::Key(Key::PageUp));
+        }
+        assert_eq!(app.scroll_top, 0, "never negative");
+        for _ in 0..10 {
+            reduce(&mut app, AppEvent::Key(Key::Down));
+        }
+        assert_eq!(app.scroll_top, 10, "never beyond the content");
+        assert!(app.follow_tail, "reaching the bottom resumes following");
+    }
+
+    #[test]
+    fn viewport_growth_anchors_scrolled_view_and_follows_at_tail() {
+        let mut app = chat_state();
+        reduce(
+            &mut app,
+            AppEvent::ViewportInfo {
+                total_lines: 100,
+                view_height: 10,
+            },
+        );
+        assert_eq!(app.scroll_top, 90);
+        reduce(&mut app, AppEvent::Key(Key::PageUp));
+        assert_eq!(app.scroll_top, 80);
+        // Streaming adds lines: the scrolled view stays anchored.
+        reduce(
+            &mut app,
+            AppEvent::ViewportInfo {
+                total_lines: 150,
+                view_height: 10,
+            },
+        );
+        assert_eq!(app.scroll_top, 80);
+        assert!(!app.follow_tail);
+        // Shrinking the viewport clamps only if needed.
+        reduce(
+            &mut app,
+            AppEvent::ViewportInfo {
+                total_lines: 85,
+                view_height: 10,
+            },
+        );
+        assert_eq!(app.scroll_top, 75);
+        reduce(&mut app, AppEvent::Key(Key::End));
+        reduce(
+            &mut app,
+            AppEvent::ViewportInfo {
+                total_lines: 200,
+                view_height: 10,
+            },
+        );
+        assert_eq!(app.scroll_top, 190, "following keeps the tail pinned");
+    }
+
+    #[test]
+    fn arrows_edit_multiline_composer_before_scrolling() {
+        let mut app = chat_state();
+        reduce(
+            &mut app,
+            AppEvent::ViewportInfo {
+                total_lines: 100,
+                view_height: 10,
+            },
+        );
+        reduce(
+            &mut app,
+            AppEvent::Paste(String::from("line one\nline two")),
+        );
+        assert_eq!(app.composer.cursor_position(), (1, 8));
+        reduce(&mut app, AppEvent::Key(Key::Up));
+        assert_eq!(app.composer.cursor_position(), (0, 8), "cursor moves first");
+        assert_eq!(app.scroll_top, 90, "no scroll while inside the composer");
+        reduce(&mut app, AppEvent::Key(Key::Up));
+        assert_eq!(app.scroll_top, 87, "at the edge, the transcript scrolls");
     }
 
     #[test]

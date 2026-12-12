@@ -93,6 +93,16 @@ impl TextBuffer {
             .unwrap_or(self.chars.len())
     }
 
+    /// Cursor is on the first line.
+    pub fn at_first_line(&self) -> bool {
+        self.line_start() == 0
+    }
+
+    /// Cursor is on the last line.
+    pub fn at_last_line(&self) -> bool {
+        self.line_end() == self.chars.len()
+    }
+
     pub fn home(&mut self) {
         self.cursor = self.line_start();
     }
