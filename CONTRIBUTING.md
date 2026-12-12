@@ -1,0 +1,69 @@
+# Contributing to Recall
+
+Thanks for your interest. Recall is an early-stage project: the engine is not
+implemented yet, so the most useful contributions right now are design
+discussions, documentation fixes and small, well-tested code changes.
+
+## Ground rules
+
+- Be respectful and assume good faith. Harassment or personal attacks are not
+  tolerated.
+- Never commit credentials, tokens, private paths, customer data or generated
+  logs.
+- Only the maintainer merges pull requests. Auto-merge is disabled.
+
+## Workflow
+
+1. **Open or find an issue.** For anything beyond a typo, describe the problem
+   first so scope can be agreed before work starts.
+2. **Branch from the current `main`.**
+   `git switch -c feat/short-description origin/main`
+3. **Make one coherent change per commit.** Use a conventional prefix:
+   `feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `chore:`.
+4. **Verify locally** (see Checks below).
+5. **Open a pull request** using the template. Fill in the problem, the change,
+   the verification commands and their real output summary, risk and rollback.
+   Distinguish offline, mocked and live results.
+
+## Checks
+
+The Rust workspace does not exist yet; these become mandatory once it lands.
+The expected commands are:
+
+```powershell
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+For documentation-only changes, verify that every relative link resolves,
+images render, and Markdown still displays correctly.
+
+Never report a check as passing unless you ran it. If something could not be
+run, say why in the pull request.
+
+## Commit and PR identity
+
+Configure your own Git identity for your commits. Do not reuse or change the
+maintainer's local identity. Do not add `Co-authored-by` or other attribution
+that was not actually involved.
+
+## What we expect in a good PR
+
+- A focused diff that solves one reviewable problem.
+- Tests for behavior changes, or a clear explanation of why none are possible.
+- No unrelated reformatting mixed into functional work.
+- Honest documentation: no fabricated benchmarks, badges or capabilities.
+- Updated `PROGRESS.md` only if the change affects current project status.
+
+## Real-time collaboration
+
+For the current maintainer workflow, AI-assisted development happens in
+OpenCode; see `AGENTS.md` and `OpenCode-PRs.md` in the repository root. Those
+files describe the maintainer's process, not requirements for outside
+contributors.
+
+## License of contributions
+
+By submitting a pull request you agree that your contribution is licensed
+under the project's [MIT License](LICENSE).

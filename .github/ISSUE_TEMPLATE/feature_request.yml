@@ -1,0 +1,33 @@
+name: Feature request
+description: Propose a capability or improvement
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the user or developer situation, not only the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What should Recall do? Alternatives you considered are welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and safety
+      description: Does it change permissions, external effects, provider data handling or cost accounting? If yes, how should those be constrained?
+    validations:
+      required: false
+  - type: textarea
+    id: evidence
+    attributes:
+      label: How could we verify it works?
+      description: A test, fixture or measurement that would separate success from a plausible-looking failure.
+    validations:
+      required: false
