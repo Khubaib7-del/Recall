@@ -191,6 +191,13 @@ impl SubqChatTransport {
         Self::new(Duration::from_secs(120))
     }
 
+    /// Explicit endpoint, for local test servers and future proxies.
+    pub fn with_endpoint(endpoint: &str, timeout: Duration) -> Self {
+        let mut transport = Self::new(timeout);
+        transport.endpoint = endpoint.to_string();
+        transport
+    }
+
     /// The request body: ordinary chat messages, no structured-output schema.
     pub fn body_json(&self, messages: &[Message]) -> serde_json::Value {
         let messages: Vec<serde_json::Value> = messages
@@ -226,11 +233,16 @@ impl ChatTransport for SubqChatTransport {
     ) -> Result<ChatReply, ProviderError> {
         use std::io::Read;
         if cancel.load(Ordering::SeqCst) {
-            return Err(ProviderError::InvalidDecision(String::from("cancelled")));
+            return Err(ProviderError::Cancelled);
         }
         let key = key.ok_or(ProviderError::MissingKey)?;
+        let started = std::time::Instant::now();
+        // Cancellation is checked between reads and on any read failure so a
+        // cancelled request is never reported as a network error. Truly
+        // aborting a blocked read needs the async transport (dedicated PR).
         let client = reqwest::blocking::Client::builder()
             .timeout(self.timeout)
+            .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| ProviderError::Network(error.to_string()))?;
@@ -255,15 +267,33 @@ impl ChatTransport for SubqChatTransport {
                 let mut bytes = [0u8; 4096];
                 loop {
                     if cancel.load(Ordering::SeqCst) {
-                        return Err(ProviderError::InvalidDecision(String::from("cancelled")));
+                        return Err(ProviderError::Cancelled);
                     }
-                    let read = response.read(&mut bytes).map_err(|error| {
-                        if error.kind() == std::io::ErrorKind::TimedOut {
-                            ProviderError::Timeout
-                        } else {
-                            ProviderError::Network(error.to_string())
+                    let read = match response.read(&mut bytes) {
+                        Ok(read) => read,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            if cancel.load(Ordering::SeqCst) {
+                                return Err(ProviderError::Cancelled);
+                            }
+                            if started.elapsed() >= self.timeout {
+                                return Err(ProviderError::Timeout);
+                            }
+                            // Stalled stream: keep polling until data,
+                            // cancellation or the overall deadline.
+                            continue;
                         }
-                    })?;
+                        Err(error) => {
+                            if cancel.load(Ordering::SeqCst) {
+                                return Err(ProviderError::Cancelled);
+                            }
+                            return Err(ProviderError::Network(error.to_string()));
+                        }
+                    };
                     if read == 0 {
                         break;
                     }
@@ -291,7 +321,7 @@ impl ChatTransport for SubqChatTransport {
                     }
                 }
                 if cancel.load(Ordering::SeqCst) {
-                    return Err(ProviderError::InvalidDecision(String::from("cancelled")));
+                    return Err(ProviderError::Cancelled);
                 }
                 if streamed {
                     Ok(ChatReply {

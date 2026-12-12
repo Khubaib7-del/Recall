@@ -49,8 +49,13 @@ pub enum ProviderError {
     InvalidDecision(String),
     UnknownEvidence(String),
     UnknownCandidate(String),
-    StaleEvidence { expected: String, observed: String },
+    StaleEvidence {
+        expected: String,
+        observed: String,
+    },
     SecretInRequest(&'static str),
+    /// The request was cancelled by the user; distinct from a network error.
+    Cancelled,
 }
 
 impl fmt::Display for ProviderError {
@@ -81,6 +86,7 @@ impl fmt::Display for ProviderError {
                     "request text contains a secret-like pattern ({pattern:?}); refused to send"
                 )
             }
+            ProviderError::Cancelled => write!(f, "request cancelled"),
         }
     }
 }
