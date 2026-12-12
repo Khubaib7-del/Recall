@@ -35,8 +35,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None => {
+            // Interactive terminals get the full-screen workspace; scripts
+            // keep the stable default-command output.
             if std::io::stdin().is_terminal() {
-                chat(&[])
+                tui_command()
             } else {
                 demo()
             }
@@ -88,14 +90,22 @@ fn support() -> ExitCode {
 /// Interactive session. Installs a Ctrl+C handler that requests cancellation
 /// instead of killing the process mid-conversation.
 fn chat(args: &[String]) -> ExitCode {
-    if let Some(flag) = args.first() {
-        if flag != "--plain" {
+    let mut plain = false;
+    for flag in args {
+        if flag == "--plain" {
+            plain = true;
+        } else {
             eprintln!("recall chat: unknown option {flag:?}");
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     }
     let interactive = std::io::stdin().is_terminal();
+    // The full-screen workspace is the default on a terminal; --plain and
+    // redirected input keep the line-based REPL.
+    if interactive && !plain {
+        return tui_command();
+    }
     let mut auth = AuthState::resolve();
     let mut transport = SubqChatTransport::default_timeout();
     let cancel = Arc::new(AtomicBool::new(false));
