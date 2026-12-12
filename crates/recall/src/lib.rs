@@ -22,4 +22,5 @@ pub mod run;
 pub mod sha256;
 pub mod snapshot;
 pub mod transport;
+pub mod tui;
 pub mod workspace;
