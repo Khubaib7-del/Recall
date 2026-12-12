@@ -10,9 +10,32 @@ use ratatui::crossterm::event::{
 
 pub fn map_key(key: KeyEvent) -> Key {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     match key.code {
         KeyCode::Char('c') if control => Key::CtrlC,
         KeyCode::Char('k') if control => Key::CtrlK,
+        KeyCode::Char('l') if control => Key::CtrlL,
+        KeyCode::Char('a') if control => Key::CtrlA,
+        KeyCode::Char('v') if control => Key::CtrlV,
+        KeyCode::Char('x') if control => Key::CtrlX,
+        KeyCode::Char('z') if control && shift => Key::CtrlShiftZ,
+        KeyCode::Char('z') if control => Key::CtrlZ,
+        KeyCode::Char('y') if control => Key::CtrlY,
+        KeyCode::Left if control && shift => Key::CtrlShiftLeft,
+        KeyCode::Right if control && shift => Key::CtrlShiftRight,
+        KeyCode::Left if control => Key::CtrlLeft,
+        KeyCode::Right if control => Key::CtrlRight,
+        KeyCode::Left if shift => Key::ShiftLeft,
+        KeyCode::Right if shift => Key::ShiftRight,
+        KeyCode::Up if shift => Key::ShiftUp,
+        KeyCode::Down if shift => Key::ShiftDown,
+        KeyCode::Home if control => Key::CtrlHome,
+        KeyCode::End if control => Key::CtrlEnd,
+        KeyCode::Home if shift => Key::ShiftHome,
+        KeyCode::End if shift => Key::ShiftEnd,
+        KeyCode::Backspace if control => Key::CtrlBackspace,
+        KeyCode::Delete if control => Key::CtrlDelete,
+        KeyCode::Enter if shift => Key::ShiftEnter,
         KeyCode::Char(character) => Key::Char(character),
         KeyCode::Enter
             if key
@@ -57,6 +80,10 @@ pub fn translate(event: Event) -> Option<AppEvent> {
                 column: mouse.column,
                 row: mouse.row,
                 pressed: false,
+            }),
+            MouseEventKind::Drag(MouseButton::Left) => Some(AppEvent::MouseDrag {
+                column: mouse.column,
+                row: mouse.row,
             }),
             MouseEventKind::Moved => Some(AppEvent::MouseMove {
                 column: mouse.column,

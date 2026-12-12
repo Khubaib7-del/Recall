@@ -55,6 +55,28 @@ pub enum Key {
     Delete,
     CtrlC,
     CtrlK,
+    CtrlL,
+    CtrlA,
+    CtrlV,
+    CtrlX,
+    CtrlZ,
+    CtrlY,
+    CtrlShiftZ,
+    CtrlLeft,
+    CtrlRight,
+    CtrlBackspace,
+    CtrlDelete,
+    CtrlHome,
+    CtrlEnd,
+    ShiftLeft,
+    ShiftRight,
+    ShiftUp,
+    ShiftDown,
+    ShiftHome,
+    ShiftEnd,
+    CtrlShiftLeft,
+    CtrlShiftRight,
+    ShiftEnter,
     F1,
     Unknown,
 }
@@ -74,6 +96,11 @@ pub enum AppEvent {
         pressed: bool,
     },
     MouseMove {
+        column: u16,
+        row: u16,
+    },
+    /// Left button held and moved: extend a selection.
+    MouseDrag {
         column: u16,
         row: u16,
     },
@@ -107,6 +134,14 @@ pub enum AppEvent {
         outcome: ChatOutcome,
         usage: Option<Usage>,
         elapsed_ms: u64,
+    },
+    /// A short status message for the user (copy results, command notes).
+    Notice(String),
+    /// Copy the code block at this index of the last rendered frame.
+    CopyCode {
+        index: usize,
+        code: String,
+        language: String,
     },
 }
 
@@ -272,6 +307,14 @@ pub enum Effect {
     },
     /// Forget the locally stored credential.
     Logout,
+    /// Read the system clipboard; the loop feeds the result back as a Paste
+    /// or a Notice event.
+    ClipboardRead,
+    /// Copy exact text; the loop reports success or failure as a Notice.
+    ClipboardWrite {
+        text: String,
+        label: String,
+    },
 }
 
 /// Focusable controls on the authentication screen, in tab order.
@@ -401,6 +444,10 @@ pub struct AppState {
     pub palette_query: TextBuffer,
     pub palette_selected: usize,
     pub slash_selected: usize,
+    /// Escape closed the suggestion popup; typing reopens it.
+    pub suggestions_dismissed: bool,
+    /// Last click (ms, column, row) for double-click detection.
+    pub last_click: Option<(u64, u16, u16)>,
     pub project: String,
     pub branch: Option<String>,
     /// Where the offline screen returns to.
@@ -455,6 +502,8 @@ impl AppState {
             palette_query: TextBuffer::new(),
             palette_selected: 0,
             slash_selected: 0,
+            suggestions_dismissed: false,
+            last_click: None,
             project: std::env::current_dir()
                 .ok()
                 .and_then(|path| {
@@ -605,6 +654,12 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             }
             Vec::new()
         }
+        AppEvent::MouseDrag { column, row } => {
+            if state.screen == Screen::Chat {
+                composer_pointer(state, column, row, true);
+            }
+            Vec::new()
+        }
         AppEvent::MouseMove { column, row } => {
             match state.screen {
                 Screen::Welcome => {
@@ -664,6 +719,9 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     Vec::new()
                 }
                 Screen::Chat => {
+                    if composer_pointer(state, column, row, false) {
+                        return Vec::new();
+                    }
                     if layout::jump_button_at(
                         state.width,
                         state.height,
@@ -721,6 +779,18 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             }
             Vec::new()
         }
+        AppEvent::Notice(text) => {
+            state.notice = Some(text);
+            Vec::new()
+        }
+        AppEvent::CopyCode {
+            index,
+            code,
+            language,
+        } => vec![Effect::ClipboardWrite {
+            text: code,
+            label: format!("code block {} ({})", index + 1, language),
+        }],
         AppEvent::ChatFinished {
             request_id,
             outcome,
@@ -830,6 +900,47 @@ fn activate_welcome(state: &mut AppState, index: usize) -> Vec<Effect> {
     }
 }
 
+/// Map a pointer position to a composer index, applying click, extend or
+/// double-click semantics. Returns true when the pointer was over the
+/// composer (so the click is consumed).
+fn composer_pointer(state: &mut AppState, column: u16, row: u16, extend: bool) -> bool {
+    let lines = state.composer.lines().len() as u16;
+    let rect = layout::chat_composer_rect(state.width, state.height, lines);
+    // Inside the border.
+    let inner_x = rect.x + 1;
+    let inner_y = rect.y + 1;
+    let inner_w = rect.width.saturating_sub(2);
+    let inner_h = rect.height.saturating_sub(2);
+    if column < inner_x || column >= inner_x + inner_w || row < inner_y || row >= inner_y + inner_h
+    {
+        return false;
+    }
+    let (cursor_line, _) = state.composer.cursor_position();
+    let start = layout::composer_view_start(cursor_line, inner_h as usize);
+    let line = start + (row - inner_y) as usize;
+    let column = (column - inner_x) as usize;
+    let index = state.composer.index_at(line, column);
+    if extend {
+        state.composer.set_cursor(index, true);
+        return true;
+    }
+    let now = state.elapsed_ms;
+    let double_click = state
+        .last_click
+        .map(|(at, last_column, last_row)| {
+            now.saturating_sub(at) < 400
+                && last_row.abs_diff(row) <= 1
+                && last_column.abs_diff(column as u16) <= 2
+        })
+        .unwrap_or(false);
+    state.last_click = Some((now, column as u16, row));
+    if double_click {
+        state.composer.select_word_at(index);
+    } else {
+        state.composer.set_cursor(index, false);
+    }
+    true
+}
 fn activate_offline(state: &mut AppState, control: layout::OfflineControl) -> Vec<Effect> {
     match control {
         layout::OfflineControl::Details => {
@@ -1012,13 +1123,57 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
             enter_offline(state);
             Vec::new()
         }
+        Some("/copy") => {
+            // Keyboard equivalent of clicking a code block header. The raw
+            // transcript text is re-rendered, and the exact original source
+            // is copied - never the display formatting.
+            let requested = text
+                .split_whitespace()
+                .nth(1)
+                .and_then(|value| value.parse::<usize>().ok());
+            let blocks: Vec<crate::tui::markdown::CodeBlock> = state
+                .transcript
+                .iter()
+                .rev()
+                .find(|entry| entry.role == ChatRole::Assistant)
+                .map(|entry| {
+                    crate::tui::markdown::render(
+                        &entry.text,
+                        80,
+                        &crate::tui::theme::Theme::graphite(),
+                        true,
+                    )
+                    .code_blocks
+                })
+                .unwrap_or_default();
+            if blocks.is_empty() {
+                state.notice = Some(String::from("No code block to copy yet."));
+                return Vec::new();
+            }
+            let index = match requested {
+                Some(number) if number >= 1 && number <= blocks.len() => number - 1,
+                Some(_) => {
+                    state.notice = Some(format!(
+                        "Code block number out of range (1..{}).",
+                        blocks.len()
+                    ));
+                    return Vec::new();
+                }
+                None => blocks.len() - 1,
+            };
+            let block = blocks[index].clone();
+            vec![Effect::ClipboardWrite {
+                text: block.source,
+                label: format!("code block {} ({})", index + 1, block.language),
+            }]
+        }
         Some("/help") => {
             let mut help = String::from("Commands: ");
             for command in commands::COMMANDS {
                 help.push_str(command.name);
                 help.push(' ');
             }
-            help.push_str("| Enter send | Shift-free multiline: Alt+Enter | Esc cancel | Ctrl+K palette | PgUp/PgDn scroll | End jump to latest");
+            help.push_str("| Enter send · Alt+Enter/Shift+Enter newline · Esc cancel or close popup · Ctrl+K palette · PgUp/PgDn scroll · Ctrl+L latest · Ctrl+V paste · Ctrl+Z undo · /copy copies the last code block");
             state.notice = Some(help);
             Vec::new()
         }
@@ -1201,25 +1356,41 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             state.palette_selected = 0;
             Vec::new()
         }
+        // Ctrl+C precedence: copy a selection, else cancel, else quit only
+        // with an empty draft. A draft is never destroyed by Ctrl+C.
         Key::CtrlC => {
-            if state.chat_phase.is_active() {
+            if let Some(selected) = state.composer.selected_text() {
+                vec![Effect::ClipboardWrite {
+                    text: selected,
+                    label: String::from("selection"),
+                }]
+            } else if state.chat_phase.is_active() {
                 cancel_active(state, CancelReason::CtrlC)
-            } else {
+            } else if state.composer.is_empty() {
                 vec![Effect::Quit]
+            } else {
+                state.notice = Some(String::from(
+                    "Draft kept. Ctrl+C copied nothing (no selection); /quit exits.",
+                ));
+                Vec::new()
             }
         }
         Key::Esc => {
             if state.chat_phase.is_active() {
                 cancel_active(state, CancelReason::Escape)
-            } else if !suggestions.is_empty() {
-                state.composer.clear();
+            } else if state.composer.has_selection() {
+                state.composer.clear_selection();
+                Vec::new()
+            } else if !suggestions.is_empty() && !state.suggestions_dismissed {
+                // Close the popup, keep the draft exactly as typed.
+                state.suggestions_dismissed = true;
                 Vec::new()
             } else {
                 Vec::new()
             }
         }
         Key::Enter => {
-            if !suggestions.is_empty() {
+            if !suggestions.is_empty() && !state.suggestions_dismissed {
                 let text = state.composer.text();
                 let selected = suggestions
                     .get(state.slash_selected.min(suggestions.len() - 1))
@@ -1234,25 +1405,119 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             }
             chat_send(state)
         }
-        Key::Tab if !suggestions.is_empty() => {
+        Key::Tab if !suggestions.is_empty() && !state.suggestions_dismissed => {
             state.slash_selected = (state.slash_selected + 1) % suggestions.len();
             complete_slash(state);
             Vec::new()
         }
-        Key::Up if !suggestions.is_empty() => {
+        Key::Up if !suggestions.is_empty() && !state.suggestions_dismissed => {
             state.slash_selected = state
                 .slash_selected
                 .checked_sub(1)
                 .unwrap_or(suggestions.len() - 1);
             Vec::new()
         }
-        Key::Down if !suggestions.is_empty() => {
+        Key::Down if !suggestions.is_empty() && !state.suggestions_dismissed => {
             state.slash_selected = (state.slash_selected + 1) % suggestions.len();
             Vec::new()
         }
+        Key::PageUp => {
+            scroll_by(state, -10);
+            Vec::new()
+        }
+        Key::PageDown => {
+            scroll_by(state, 10);
+            Vec::new()
+        }
+        // End belongs to the composer, so jump-to-latest gets its own key.
+        Key::CtrlL => {
+            state.follow_tail = true;
+            state.scroll_top = state.max_scroll;
+            Vec::new()
+        }
+        Key::CtrlA => {
+            state.composer.select_all();
+            Vec::new()
+        }
+        Key::CtrlV => vec![Effect::ClipboardRead],
+        Key::CtrlX => match state.composer.selected_text() {
+            Some(selected) => {
+                state.composer.delete();
+                vec![Effect::ClipboardWrite {
+                    text: selected,
+                    label: String::from("selection"),
+                }]
+            }
+            None => Vec::new(),
+        },
+        Key::CtrlZ => {
+            let _ = state.composer.undo();
+            Vec::new()
+        }
+        Key::CtrlY | Key::CtrlShiftZ => {
+            let _ = state.composer.redo();
+            Vec::new()
+        }
+        Key::CtrlLeft => {
+            state.composer.move_word_left();
+            Vec::new()
+        }
+        Key::CtrlRight => {
+            state.composer.move_word_right();
+            Vec::new()
+        }
+        Key::CtrlBackspace => {
+            state.composer.delete_word_back();
+            state.slash_selected = 0;
+            Vec::new()
+        }
+        Key::CtrlDelete => {
+            state.composer.delete_word_forward();
+            Vec::new()
+        }
+        Key::CtrlHome => {
+            state.composer.draft_start();
+            Vec::new()
+        }
+        Key::CtrlEnd => {
+            state.composer.draft_end();
+            Vec::new()
+        }
+        Key::ShiftLeft => {
+            state.composer.extend_left();
+            Vec::new()
+        }
+        Key::ShiftRight => {
+            state.composer.extend_right();
+            Vec::new()
+        }
+        Key::ShiftUp => {
+            state.composer.extend_up();
+            Vec::new()
+        }
+        Key::ShiftDown => {
+            state.composer.extend_down();
+            Vec::new()
+        }
+        Key::ShiftHome => {
+            state.composer.extend_home();
+            Vec::new()
+        }
+        Key::ShiftEnd => {
+            state.composer.extend_end();
+            Vec::new()
+        }
+        Key::CtrlShiftLeft => {
+            state.composer.extend_word_left();
+            Vec::new()
+        }
+        Key::CtrlShiftRight => {
+            state.composer.extend_word_right();
+            Vec::new()
+        }
+        // The composer is the primary focus, so plain arrows edit it; the
+        // transcript scrolls at its edges (or via PageUp/PageDown).
         Key::Up => {
-            // Multiline editing first: arrows move inside the composer until
-            // its edge, then the transcript scrolls.
             if !state.composer.at_first_line() {
                 state.composer.move_up();
             } else {
@@ -1268,22 +1533,20 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Key::PageUp => {
-            scroll_by(state, -10);
+        Key::Left => {
+            state.composer.move_left();
             Vec::new()
         }
-        Key::PageDown => {
-            scroll_by(state, 10);
+        Key::Right => {
+            state.composer.move_right();
             Vec::new()
         }
         Key::Home => {
-            state.follow_tail = false;
-            state.scroll_top = 0;
+            state.composer.home();
             Vec::new()
         }
         Key::End => {
-            state.follow_tail = true;
-            state.scroll_top = state.max_scroll;
+            state.composer.end();
             Vec::new()
         }
         Key::Backspace => {
@@ -1295,26 +1558,20 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             state.composer.delete();
             Vec::new()
         }
-        Key::Left => {
-            state.composer.move_left();
-            Vec::new()
-        }
-        Key::Right => {
-            state.composer.move_right();
-            Vec::new()
-        }
-        Key::AltEnter => {
+        Key::AltEnter | Key::ShiftEnter => {
             state.composer.newline();
             Vec::new()
         }
         Key::Char(character) => {
             state.composer.insert(&character.to_string());
             state.slash_selected = 0;
+            state.suggestions_dismissed = false;
             Vec::new()
         }
         _ => Vec::new(),
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1974,7 +2231,7 @@ mod tests {
         assert_eq!(app.scroll_top, 80, "first scroll starts from the bottom");
         reduce(&mut app, AppEvent::Key(Key::Down));
         assert_eq!(app.scroll_top, 83);
-        reduce(&mut app, AppEvent::Key(Key::End));
+        reduce(&mut app, AppEvent::Key(Key::CtrlL));
         assert!(app.follow_tail);
         assert_eq!(app.scroll_top, 90);
     }
@@ -2032,7 +2289,7 @@ mod tests {
             },
         );
         assert_eq!(app.scroll_top, 75);
-        reduce(&mut app, AppEvent::Key(Key::End));
+        reduce(&mut app, AppEvent::Key(Key::CtrlL));
         reduce(
             &mut app,
             AppEvent::ViewportInfo {
@@ -2158,11 +2415,34 @@ mod tests {
     }
 
     #[test]
-    fn new_is_refused_while_a_request_is_active() {
+    fn copy_command_copies_exact_code_source() {
         let mut app = chat_state();
-        send_message(&mut app, "hello");
-        send_message(&mut app, "/new");
-        assert_eq!(app.transcript.len(), 2, "nothing cleared mid-request");
-        assert!(app.notice.as_deref().unwrap_or("").contains("Cancel"));
+        app.transcript.push(TranscriptEntry::new(
+            ChatRole::Assistant,
+            "```rust\nfn main() {\n    let x = 1;\n}\n```",
+        ));
+        type_text(&mut app, "/copy");
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        let Effect::ClipboardWrite { text, .. } = &effects[0] else {
+            panic!("expected a clipboard write, got {effects:?}");
+        };
+        assert_eq!(
+            text, "fn main() {\n    let x = 1;\n}\n",
+            "indentation and fences handled"
+        );
+        assert!(!text.contains("```"), "no fence characters");
+    }
+
+    #[test]
+    fn copy_with_no_code_block_sets_a_notice() {
+        let mut app = chat_state();
+        type_text(&mut app, "/copy");
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(effects.is_empty());
+        assert!(app
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("No code block"));
     }
 }

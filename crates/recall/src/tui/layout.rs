@@ -234,6 +234,12 @@ pub fn offline_control_at(
     }
     None
 }
+/// First composer line shown so the cursor stays visible. Shared by the
+/// renderer and by mouse hit-testing.
+pub fn composer_view_start(cursor_line: usize, visible_rows: usize) -> usize {
+    cursor_line.saturating_sub(visible_rows.saturating_sub(1))
+}
+
 /// Composer grows with content up to this many rows.
 pub const COMPOSER_MAX_ROWS: u16 = 5;
 

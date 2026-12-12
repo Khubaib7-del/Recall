@@ -5,6 +5,7 @@ pub mod chat;
 pub mod components;
 mod launch;
 mod offline;
+pub mod popup;
 mod welcome;
 
 use crate::tui::app::{AppState, Screen};

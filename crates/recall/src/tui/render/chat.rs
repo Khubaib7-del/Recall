@@ -8,12 +8,13 @@
 use crate::tui::app::{AppState, ChatPhase, ChatRole, TranscriptEntry};
 use crate::tui::commands;
 use crate::tui::layout;
+use crate::tui::render::popup;
 use crate::tui::silk::{self, GraphicsLevel};
 use crate::tui::theme::{Theme, MAX_READING_WIDTH};
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -26,9 +27,42 @@ pub struct TranscriptCache {
     /// Measured (total wrapped lines, view height) of the last frame. The
     /// loop feeds this back to the reducer so scrolling clamps exactly.
     pub viewport: Option<(usize, usize)>,
+    /// Rendered Markdown for completed messages, keyed by entry index and
+    /// text length; bounded so a long conversation cannot grow it forever.
+    markdown: Vec<Option<(usize, crate::tui::markdown::RenderedMarkdown)>>,
+    /// Code blocks of the last frame with their screen rows, for copy clicks.
+    pub code_blocks: Vec<(Rect, crate::tui::markdown::CodeBlock)>,
 }
 
 impl TranscriptCache {
+    /// Rendered Markdown for an entry. Completed entries are cached by text
+    /// length; the streaming tail is re-rendered every frame without
+    /// highlighting, so the whole transcript is never re-parsed per token.
+    pub fn markdown(
+        &mut self,
+        index: usize,
+        entry: &TranscriptEntry,
+        width: u16,
+        theme: &Theme,
+        complete: bool,
+    ) -> crate::tui::markdown::RenderedMarkdown {
+        if index >= self.markdown.len() {
+            self.markdown.resize(index + 1, None);
+        }
+        if complete {
+            if let Some((length, rendered)) = &self.markdown[index] {
+                if *length == entry.text.len() {
+                    return rendered.clone();
+                }
+            }
+        }
+        let rendered = crate::tui::markdown::render(&entry.text, width as usize, theme, complete);
+        if complete {
+            self.markdown[index] = Some((entry.text.len(), rendered.clone()));
+        }
+        rendered
+    }
+
     pub fn wrapped(&mut self, entries: &[TranscriptEntry], width: u16) -> Vec<Vec<String>> {
         if self.width != width {
             self.width = width;
@@ -216,46 +250,6 @@ fn user_message(entry: &TranscriptEntry, width: usize, theme: &Theme) -> Vec<Lin
     lines
 }
 
-fn assistant_message(entry: &TranscriptEntry, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-    let wrapped = wrap_text(&entry.text, width);
-    let mut lines = vec![Line::from(vec![
-        silk::inline_mark(theme),
-        Span::styled(
-            " Recall",
-            Style::default()
-                .fg(theme.assistant)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ])];
-    for row in wrapped {
-        lines.push(Line::from(Span::styled(
-            row,
-            Style::default().fg(theme.text),
-        )));
-    }
-    if entry.cancelled {
-        lines.push(Line::from(Span::styled(
-            " [cancelled]",
-            Style::default().fg(theme.rose),
-        )));
-    }
-    lines
-}
-
-fn message_lines(
-    entry: &TranscriptEntry,
-    wrapped: &[String],
-    width: usize,
-    theme: &Theme,
-) -> Vec<Line<'static>> {
-    let mut display = entry.clone();
-    display.text = wrapped.join("\n");
-    match entry.role {
-        ChatRole::User => user_message(&display, width, theme),
-        ChatRole::Assistant => assistant_message(&display, width, theme),
-    }
-}
-
 fn composer_content(state: &AppState, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
     let lines = state.composer.lines();
     let (cursor_line, cursor_column) = state.composer.cursor_position();
@@ -396,8 +390,55 @@ fn draw_conversation(
     let reading = (transcript_rect.width.saturating_sub(6)).min(MAX_READING_WIDTH) as usize;
     let left = (transcript_rect.width - reading as u16) / 2;
 
-    let wrapped = cache.wrapped(&state.transcript, reading as u16);
-    let heights: Vec<usize> = wrapped.iter().map(|lines| lines.len() + 2).collect();
+    let last = state.transcript.len().saturating_sub(1);
+    let streaming = state.chat_phase.is_active();
+    // (entry index, line index within the entry, block) for copy hit-testing.
+    let mut blocks: Vec<(usize, usize, crate::tui::markdown::CodeBlock)> = Vec::new();
+    let mut rendered_entries: Vec<Vec<Line<'static>>> = Vec::with_capacity(state.transcript.len());
+    for (index, entry) in state.transcript.iter().enumerate() {
+        match entry.role {
+            ChatRole::User => rendered_entries.push(user_message(entry, reading, theme)),
+            ChatRole::Assistant => {
+                let complete = !(streaming && index == last);
+                let rendered = cache.markdown(index, entry, reading as u16, theme, complete);
+                let mut lines = vec![Line::from(vec![
+                    silk::inline_mark(theme),
+                    Span::styled(
+                        " Recall",
+                        Style::default()
+                            .fg(theme.assistant)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ])];
+                // The language header of each code block is its first line
+                // whose leading span is " lang "; record each in order.
+                let mut search_from = 0usize;
+                for block in &rendered.code_blocks {
+                    let needle = format!(" {} ", block.language);
+                    if let Some(found) = rendered.lines[search_from..].iter().position(|line| {
+                        line.spans.first().map(|span| span.content.as_ref())
+                            == Some(needle.as_str())
+                    }) {
+                        let at = search_from + found;
+                        blocks.push((index, at + 1, block.clone()));
+                        search_from = at + 1;
+                    }
+                }
+                lines.extend(rendered.lines.iter().cloned());
+                if entry.cancelled {
+                    lines.push(Line::from(Span::styled(
+                        " [cancelled]",
+                        Style::default().fg(theme.rose),
+                    )));
+                }
+                rendered_entries.push(lines);
+            }
+        }
+    }
+    let heights: Vec<usize> = rendered_entries
+        .iter()
+        .map(|lines| lines.len() + 2)
+        .collect();
     let total: usize = heights.iter().sum();
     let view = transcript_rect.height as usize;
     let max_offset = total.saturating_sub(view);
@@ -410,7 +451,8 @@ fn draw_conversation(
 
     let mut rows: Vec<Line> = Vec::new();
     let mut position = 0usize;
-    for (index, entry) in state.transcript.iter().enumerate() {
+    let mut code_targets: Vec<(Rect, crate::tui::markdown::CodeBlock)> = Vec::new();
+    for (index, lines) in rendered_entries.into_iter().enumerate() {
         let height = heights[index];
         if position + height <= offset {
             position += height;
@@ -419,11 +461,25 @@ fn draw_conversation(
         if position >= offset + view {
             break;
         }
-        let lines = message_lines(entry, &wrapped[index], reading, theme);
         for (line_index, line) in lines.into_iter().enumerate() {
             let global = position + line_index;
             if global >= offset && global < offset + view {
                 rows.push(line);
+            }
+        }
+        // Map code block header lines to their on-screen row for copying.
+        for (_, line_index, block) in blocks.iter().filter(|(owner, _, _)| *owner == index) {
+            let global = position + line_index;
+            if global >= offset && global < offset + view {
+                code_targets.push((
+                    Rect {
+                        x: transcript_rect.x + left,
+                        y: transcript_rect.y + (global - offset) as u16,
+                        width: reading as u16,
+                        height: 1,
+                    },
+                    block.clone(),
+                ));
             }
         }
         if position + height > offset && position + height <= offset + view {
@@ -431,6 +487,8 @@ fn draw_conversation(
         }
         position += height;
     }
+    cache.code_blocks = code_targets;
+
     frame.render_widget(
         Paragraph::new(rows),
         Rect {
@@ -496,87 +554,6 @@ fn draw_conversation(
     );
 }
 
-fn draw_palette(frame: &mut Frame, state: &AppState, theme: &Theme) {
-    let matches: Vec<commands::Command> = {
-        let query = state.palette_query.trimmed();
-        if query.is_empty() {
-            commands::COMMANDS.to_vec()
-        } else {
-            let prefix = if query.starts_with('/') {
-                query
-            } else {
-                format!("/{query}")
-            };
-            commands::matching(&prefix)
-        }
-    };
-    let rect = layout::palette_rect(
-        frame.area().width,
-        frame.area().height,
-        matches.len() as u16,
-    );
-    frame.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.iris))
-        .style(Style::default().bg(theme.slate))
-        .title(Span::styled(
-            " command palette ",
-            Style::default().fg(theme.peach),
-        ));
-    let mut lines = vec![Line::from(vec![
-        Span::styled("/", Style::default().fg(theme.iris)),
-        Span::styled(state.palette_query.text(), Style::default().fg(theme.text)),
-    ])];
-    for (index, command) in matches.iter().enumerate() {
-        let selected = index == state.palette_selected;
-        let style = if selected {
-            Style::default()
-                .fg(theme.ink)
-                .bg(theme.peach)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme.text)
-        };
-        lines.push(Line::from(Span::styled(
-            format!(" {:<10} {}", command.name, command.description),
-            style,
-        )));
-    }
-    frame.render_widget(Paragraph::new(lines).block(block), rect);
-}
-
-fn draw_autocomplete(frame: &mut Frame, state: &AppState, theme: &Theme, composer_rows: u16) {
-    let suggestions = crate::tui::app::slash_suggestions(state);
-    if suggestions.is_empty() || state.palette_open {
-        return;
-    }
-    let rect = layout::autocomplete_rect(
-        frame.area().width,
-        frame.area().height,
-        composer_rows,
-        suggestions.len() as u16,
-    );
-    frame.render_widget(Clear, rect);
-    let lines: Vec<Line> = suggestions
-        .iter()
-        .enumerate()
-        .map(|(index, command)| {
-            let selected = index == state.slash_selected;
-            let style = if selected {
-                Style::default().fg(theme.ink).bg(theme.iris)
-            } else {
-                Style::default().fg(theme.text).bg(theme.slate)
-            };
-            Line::from(Span::styled(
-                format!(" {:<10} {}", command.name, command.description),
-                style,
-            ))
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines), rect);
-}
-
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut TranscriptCache) {
     let area = frame.area();
     let level = GraphicsLevel::from_env(theme).unwrap_or(GraphicsLevel::Mono);
@@ -599,9 +576,56 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut Tran
         draw_conversation(frame, state, theme, area, cache, level);
     }
 
-    draw_autocomplete(frame, state, theme, composer_rows - 2);
+    if let Some(popup) = popup_from_state(state) {
+        let anchor = layout::chat_composer_rect(area.width, area.height, composer_rows - 2).y;
+        let rect = popup::popup_rect(area.width, anchor, &popup);
+        popup::draw(frame, &popup, rect, theme);
+    }
+}
+
+/// Build the autocomplete popup from the current state. One popup serves the
+/// slash menu and the command palette.
+pub fn popup_from_state(state: &AppState) -> Option<popup::Popup> {
+    use popup::{Popup, PopupItem};
     if state.palette_open {
-        draw_palette(frame, state, theme);
+        let query = state.palette_query.trimmed();
+        let prefix = if query.is_empty() || query.starts_with('/') {
+            query
+        } else {
+            return {
+                let items = commands::COMMANDS
+                    .iter()
+                    .filter(|command| command.name.contains(&query))
+                    .map(|command| PopupItem::new(command.name, command.description))
+                    .collect();
+                let mut popup = Popup::new("commands", items);
+                popup.query = state.palette_query.text();
+                popup.selected = state.palette_selected;
+                Some(popup)
+            };
+        };
+        let items = commands::matching(&prefix)
+            .into_iter()
+            .map(|command| PopupItem::new(command.name, command.description))
+            .collect();
+        let mut popup = Popup::new("commands", items);
+        popup.query = state.palette_query.text();
+        popup.selected = state.palette_selected;
+        Some(popup)
+    } else if state.suggestions_dismissed {
+        None
+    } else {
+        let suggestions = crate::tui::app::slash_suggestions(state);
+        if suggestions.is_empty() {
+            return None;
+        }
+        let items = suggestions
+            .into_iter()
+            .map(|command| PopupItem::new(command.name, command.description))
+            .collect();
+        let mut popup = Popup::new("commands", items);
+        popup.selected = state.slash_selected;
+        Some(popup)
     }
 }
 
@@ -766,7 +790,9 @@ mod tests {
         assert!(text.contains("/login"));
         assert!(text.contains("/logout"));
         assert!(!text.contains("/demo"));
-        assert!(text.contains("command palette"));
+        assert!(text.contains(" commands"));
+        // The popup is opaque: no conversation content shows inside it.
+        assert!(!text.contains("What are we building?"));
     }
 
     #[test]

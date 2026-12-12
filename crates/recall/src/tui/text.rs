@@ -1,12 +1,37 @@
-//! A small multiline text buffer with a cursor.
+//! A small multiline text buffer with a cursor, selection and undo history.
 //!
 //! Pure and testable: the composer state lives here, not in a widget, so the
-//! reducer can edit it and the renderer only reads it.
+//! reducer can edit it and the renderer only reads it. All operations are
+//! Unicode-safe (indices are char indices).
+
+/// What kind of edit produced a change; consecutive edits of the same kind
+/// coalesce into one undo step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    Insert,
+    Delete,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Snapshot {
+    chars: Vec<char>,
+    cursor: usize,
+    anchor: Option<usize>,
+    kind: EditKind,
+}
+
+const MAX_UNDO: usize = 200;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TextBuffer {
     chars: Vec<char>,
     cursor: usize,
+    /// Fixed end of the selection; the cursor is the moving end.
+    anchor: Option<usize>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    last_kind: Option<EditKind>,
 }
 
 impl TextBuffer {
@@ -17,6 +42,8 @@ impl TextBuffer {
     pub fn with_text(text: &str) -> Self {
         let mut buffer = Self::new();
         buffer.insert(text);
+        buffer.undo.clear();
+        buffer.redo.clear();
         buffer
     }
 
@@ -40,9 +67,132 @@ impl TextBuffer {
         self.text().trim().to_string()
     }
 
-    /// Insert text at the cursor. `\r\n` and `\r` are normalized to `\n`;
-    /// other control characters are dropped.
+    // ---- Selection ----
+
+    pub fn anchor(&self) -> Option<usize> {
+        self.anchor
+    }
+
+    /// Ordered (start, end) of the selection, if any.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+        if anchor == self.cursor {
+            return None;
+        }
+        Some((anchor.min(self.cursor), anchor.max(self.cursor)))
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection()?;
+        Some(self.chars[start..end].iter().collect())
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection().is_some()
+    }
+
+    pub fn select_all(&mut self) {
+        if self.chars.is_empty() {
+            return;
+        }
+        self.anchor = Some(0);
+        self.cursor = self.chars.len();
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+    }
+
+    /// Extend the selection to the cursor's new position, keeping the anchor.
+    fn extending(&mut self, target: usize) {
+        if self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        self.cursor = target;
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
+    }
+
+    // ---- Undo ----
+
+    fn snapshot(&mut self, kind: EditKind) {
+        if self.last_kind == Some(kind) && kind == EditKind::Insert {
+            return; // coalesce consecutive typing
+        }
+        self.undo.push(Snapshot {
+            chars: self.chars.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+            kind,
+        });
+        if self.undo.len() > MAX_UNDO {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.last_kind = Some(kind);
+    }
+
+    fn restore(&mut self, snapshot: Snapshot) -> Snapshot {
+        let current = Snapshot {
+            chars: self.chars.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+            kind: snapshot.kind,
+        };
+        self.chars = snapshot.chars;
+        self.cursor = snapshot.cursor;
+        self.anchor = snapshot.anchor;
+        current
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(snapshot) = self.undo.pop() else {
+            return false;
+        };
+        let current = self.restore(snapshot);
+        self.redo.push(current);
+        self.last_kind = None;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(snapshot) = self.redo.pop() else {
+            return false;
+        };
+        let current = self.restore(snapshot);
+        self.undo.push(current);
+        self.last_kind = None;
+        true
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    // ---- Editing ----
+
+    /// Remove the selection, if any, and return whether something was removed.
+    fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection() else {
+            return false;
+        };
+        self.chars.drain(start..end);
+        self.cursor = start;
+        self.anchor = None;
+        true
+    }
+
+    /// Insert text at the cursor (typing or paste), replacing any selection.
+    /// `\r\n` and `\r` are normalized to `\n`; other control characters are
+    /// dropped.
     pub fn insert(&mut self, text: &str) {
+        self.snapshot(EditKind::Insert);
+        self.delete_selection();
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         for character in normalized.chars().filter(|c| !c.is_control() || *c == '\n') {
             self.chars.insert(self.cursor, character);
@@ -51,10 +201,18 @@ impl TextBuffer {
     }
 
     pub fn newline(&mut self) {
-        self.insert("\n");
+        self.snapshot(EditKind::Insert);
+        self.delete_selection();
+        self.chars.insert(self.cursor, '\n');
+        self.cursor += 1;
+        self.last_kind = Some(EditKind::Other);
     }
 
     pub fn backspace(&mut self) {
+        self.snapshot(EditKind::Delete);
+        if self.delete_selection() {
+            return;
+        }
         if self.cursor > 0 {
             self.chars.remove(self.cursor - 1);
             self.cursor -= 1;
@@ -62,19 +220,91 @@ impl TextBuffer {
     }
 
     pub fn delete(&mut self) {
+        self.snapshot(EditKind::Delete);
+        if self.delete_selection() {
+            return;
+        }
         if self.cursor < self.chars.len() {
             self.chars.remove(self.cursor);
         }
     }
 
+    /// Delete the word before the cursor (or the selection).
+    pub fn delete_word_back(&mut self) {
+        self.snapshot(EditKind::Delete);
+        if self.delete_selection() {
+            return;
+        }
+        let target = self.previous_word_start(self.cursor);
+        self.chars.drain(target..self.cursor);
+        self.cursor = target;
+    }
+
+    /// Delete the word after the cursor (or the selection).
+    pub fn delete_word_forward(&mut self) {
+        self.snapshot(EditKind::Delete);
+        if self.delete_selection() {
+            return;
+        }
+        let target = self.next_word_end(self.cursor);
+        self.chars.drain(self.cursor..target);
+    }
+
+    // ---- Movement ----
+
+    fn is_word(chars: &[char], index: usize) -> bool {
+        chars
+            .get(index)
+            .map(|c| c.is_alphanumeric() || *c == '_')
+            .unwrap_or(false)
+    }
+
+    fn previous_word_start(&self, from: usize) -> usize {
+        let mut index = from;
+        while index > 0 && !Self::is_word(&self.chars, index - 1) {
+            index -= 1;
+        }
+        while index > 0 && Self::is_word(&self.chars, index - 1) {
+            index -= 1;
+        }
+        index
+    }
+
+    fn next_word_end(&self, from: usize) -> usize {
+        let mut index = from;
+        while index < self.chars.len() && !Self::is_word(&self.chars, index) {
+            index += 1;
+        }
+        while index < self.chars.len() && Self::is_word(&self.chars, index) {
+            index += 1;
+        }
+        index
+    }
+
     pub fn move_left(&mut self) {
+        self.anchor = None;
         self.cursor = self.cursor.saturating_sub(1);
+        self.last_kind = Some(EditKind::Other);
     }
 
     pub fn move_right(&mut self) {
+        self.anchor = None;
         if self.cursor < self.chars.len() {
             self.cursor += 1;
         }
+        self.last_kind = Some(EditKind::Other);
+    }
+
+    pub fn move_word_left(&mut self) {
+        self.anchor = None;
+        self.cursor = self.previous_word_start(self.cursor);
+        self.last_kind = Some(EditKind::Other);
+    }
+
+    pub fn move_word_right(&mut self) {
+        self.anchor = None;
+        self.cursor = self.next_word_end(self.cursor);
+        self.last_kind = Some(EditKind::Other);
     }
 
     fn line_start(&self) -> usize {
@@ -93,26 +323,33 @@ impl TextBuffer {
             .unwrap_or(self.chars.len())
     }
 
-    /// Cursor is on the first line.
-    pub fn at_first_line(&self) -> bool {
-        self.line_start() == 0
-    }
-
-    /// Cursor is on the last line.
-    pub fn at_last_line(&self) -> bool {
-        self.line_end() == self.chars.len()
-    }
-
     pub fn home(&mut self) {
+        self.anchor = None;
         self.cursor = self.line_start();
+        self.last_kind = Some(EditKind::Other);
     }
 
     pub fn end(&mut self) {
+        self.anchor = None;
         self.cursor = self.line_end();
+        self.last_kind = Some(EditKind::Other);
+    }
+
+    pub fn draft_start(&mut self) {
+        self.anchor = None;
+        self.cursor = 0;
+        self.last_kind = Some(EditKind::Other);
+    }
+
+    pub fn draft_end(&mut self) {
+        self.anchor = None;
+        self.cursor = self.chars.len();
+        self.last_kind = Some(EditKind::Other);
     }
 
     /// Move one visual line up, keeping the column where possible.
     pub fn move_up(&mut self) {
+        self.anchor = None;
         let start = self.line_start();
         if start == 0 {
             return;
@@ -125,10 +362,12 @@ impl TextBuffer {
             .map(|index| index + 1)
             .unwrap_or(0);
         self.cursor = (previous_start + column).min(previous_end);
+        self.last_kind = Some(EditKind::Other);
     }
 
     /// Move one visual line down, keeping the column where possible.
     pub fn move_down(&mut self) {
+        self.anchor = None;
         let end = self.line_end();
         if end >= self.chars.len() {
             return;
@@ -141,11 +380,150 @@ impl TextBuffer {
             .map(|index| next_start + index)
             .unwrap_or(self.chars.len());
         self.cursor = (next_start + column).min(next_end);
+        self.last_kind = Some(EditKind::Other);
+    }
+
+    // ---- Shift-extending variants ----
+
+    pub fn extend_left(&mut self) {
+        let target = self.cursor.saturating_sub(1);
+        self.extending(target);
+        self.last_kind = Some(EditKind::Other);
+    }
+
+    pub fn extend_right(&mut self) {
+        let target = if self.cursor < self.chars.len() {
+            self.cursor + 1
+        } else {
+            self.cursor
+        };
+        self.extending(target);
+        self.last_kind = Some(EditKind::Other);
+    }
+
+    pub fn extend_word_left(&mut self) {
+        let target = self.previous_word_start(self.cursor);
+        self.extending(target);
+        self.last_kind = Some(EditKind::Other);
+    }
+
+    pub fn extend_word_right(&mut self) {
+        let target = self.next_word_end(self.cursor);
+        self.extending(target);
+        self.last_kind = Some(EditKind::Other);
+    }
+
+    pub fn extend_home(&mut self) {
+        let target = self.line_start();
+        self.extending(target);
+        self.last_kind = Some(EditKind::Other);
+    }
+
+    pub fn extend_end(&mut self) {
+        let target = self.line_end();
+        self.extending(target);
+        self.last_kind = Some(EditKind::Other);
+    }
+
+    pub fn extend_up(&mut self) {
+        let before = self.cursor;
+        let anchor = self.anchor;
+        self.move_up();
+        self.anchor = anchor.or(Some(before));
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
+    }
+
+    pub fn extend_down(&mut self) {
+        let before = self.cursor;
+        let anchor = self.anchor;
+        self.move_down();
+        self.anchor = anchor.or(Some(before));
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
+    }
+
+    /// Move the cursor to a char index (mouse click), clearing the selection
+    /// or extending it when `extend` is set.
+    pub fn set_cursor(&mut self, index: usize, extend: bool) {
+        let index = index.min(self.chars.len());
+        if extend {
+            self.extending(index);
+        } else {
+            self.anchor = None;
+            self.cursor = index;
+        }
+        self.last_kind = Some(EditKind::Other);
+    }
+
+    /// Char index for a (logical line, char column) position.
+    pub fn index_at(&self, line: usize, column: usize) -> usize {
+        let mut index = 0;
+        let mut current = 0;
+        while current < line {
+            match self.chars[index..].iter().position(|c| *c == '\n') {
+                Some(offset) => {
+                    index += offset + 1;
+                    current += 1;
+                }
+                None => return self.chars.len(),
+            }
+        }
+        let line_len = self.chars[index..]
+            .iter()
+            .position(|c| *c == '\n')
+            .unwrap_or(self.chars.len() - index);
+        index + column.min(line_len)
+    }
+
+    /// Cursor is on the first line.
+    pub fn at_first_line(&self) -> bool {
+        self.line_start() == 0
+    }
+
+    /// Cursor is on the last line.
+    pub fn at_last_line(&self) -> bool {
+        self.line_end() == self.chars.len()
+    }
+
+    /// Start of the word containing the index, and its end (double-click).
+    pub fn word_at(&self, index: usize) -> Option<(usize, usize)> {
+        let index = index.min(self.chars.len());
+        let inside = index < self.chars.len() && Self::is_word(&self.chars, index);
+        let probe = if inside {
+            index
+        } else if index > 0 && Self::is_word(&self.chars, index - 1) {
+            index - 1
+        } else {
+            return None;
+        };
+        let mut start = probe;
+        while start > 0 && Self::is_word(&self.chars, start - 1) {
+            start -= 1;
+        }
+        let mut end = probe;
+        while end < self.chars.len() && Self::is_word(&self.chars, end) {
+            end += 1;
+        }
+        Some((start, end))
+    }
+
+    pub fn select_word_at(&mut self, index: usize) {
+        if let Some((start, end)) = self.word_at(index) {
+            self.anchor = Some(start);
+            self.cursor = end;
+        }
     }
 
     pub fn clear(&mut self) {
         self.chars.clear();
         self.cursor = 0;
+        self.anchor = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.last_kind = None;
     }
 
     /// Lines of the buffer for rendering.
@@ -155,10 +533,9 @@ impl TextBuffer {
 
     /// Cursor position as (line, column) in characters.
     pub fn cursor_position(&self) -> (usize, usize) {
-        let text = self.text();
-        let before = &text[..self.cursor];
-        let line = before.chars().filter(|c| *c == '\n').count();
-        let column = before.chars().rev().take_while(|c| *c != '\n').count();
+        let before = &self.chars[..self.cursor];
+        let line = before.iter().filter(|c| **c == '\n').count();
+        let column = before.iter().rev().take_while(|c| **c != '\n').count();
         (line, column)
     }
 }
@@ -229,5 +606,123 @@ mod tests {
         assert!(buffer.is_empty());
         assert_eq!(buffer.cursor(), 0);
         assert_eq!(buffer.lines(), vec![String::new()]);
+        assert!(!buffer.can_undo());
+    }
+
+    #[test]
+    fn unicode_cursor_moves_by_characters() {
+        let mut buffer = TextBuffer::with_text("aé日🎉b");
+        buffer.draft_end();
+        buffer.move_left();
+        buffer.move_left();
+        assert_eq!(buffer.cursor(), 3, "🎉 and 日 each count as one");
+        buffer.backspace();
+        assert_eq!(buffer.text(), "aé🎉b");
+    }
+
+    #[test]
+    fn selection_is_ordered_and_replaceable() {
+        let mut buffer = TextBuffer::with_text("hello world");
+        buffer.draft_end();
+        for _ in 0..5 {
+            buffer.extend_left();
+        }
+        assert_eq!(buffer.selected_text().as_deref(), Some("world"));
+        buffer.insert("there");
+        assert_eq!(buffer.text(), "hello there");
+        assert!(!buffer.has_selection());
+    }
+
+    #[test]
+    fn shift_selection_collapses_when_returning_to_the_anchor() {
+        let mut buffer = TextBuffer::with_text("abc");
+        buffer.set_cursor(1, false);
+        buffer.extend_right();
+        assert_eq!(buffer.selection(), Some((1, 2)));
+        buffer.extend_left();
+        assert_eq!(buffer.selection(), None);
+    }
+
+    #[test]
+    fn word_navigation_and_deletion() {
+        let mut buffer = TextBuffer::with_text("alpha beta_gamma  delta");
+        buffer.draft_end();
+        buffer.move_word_left();
+        assert_eq!(buffer.cursor(), 18);
+        buffer.move_word_left();
+        assert_eq!(buffer.cursor(), 6);
+        buffer.delete_word_forward();
+        assert_eq!(buffer.text(), "alpha   delta");
+        buffer.draft_end();
+        buffer.delete_word_back();
+        assert_eq!(buffer.text(), "alpha   ");
+    }
+
+    #[test]
+    fn undo_redo_round_trips_and_coalesces_typing() {
+        let mut buffer = TextBuffer::new();
+        buffer.insert("a");
+        buffer.insert("b");
+        buffer.insert("c");
+        assert_eq!(buffer.text(), "abc");
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "", "consecutive typing is one undo step");
+        assert!(buffer.redo());
+        assert_eq!(buffer.text(), "abc");
+        buffer.backspace();
+        assert_eq!(buffer.text(), "ab");
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "abc");
+    }
+
+    #[test]
+    fn undo_restores_selection_and_cursor() {
+        let mut buffer = TextBuffer::with_text("hello");
+        buffer.select_all();
+        buffer.delete();
+        assert!(buffer.is_empty());
+        buffer.undo();
+        assert_eq!(buffer.text(), "hello");
+        assert_eq!(buffer.selection(), Some((0, 5)));
+    }
+
+    #[test]
+    fn undo_history_is_bounded() {
+        let mut buffer = TextBuffer::new();
+        for _ in 0..(MAX_UNDO + 50) {
+            buffer.insert("x");
+            buffer.move_left();
+            buffer.move_right();
+        }
+        assert!(buffer.undo.len() <= MAX_UNDO);
+    }
+
+    #[test]
+    fn index_at_maps_lines_and_columns() {
+        let buffer = TextBuffer::with_text("one\ntwo\nthree");
+        assert_eq!(buffer.index_at(0, 0), 0);
+        assert_eq!(buffer.index_at(1, 2), 6);
+        assert_eq!(buffer.index_at(2, 99), 13);
+        assert_eq!(buffer.index_at(9, 0), 13);
+    }
+
+    #[test]
+    fn double_click_selects_the_word() {
+        let mut buffer = TextBuffer::with_text("alpha beta_gamma");
+        buffer.select_word_at(8);
+        assert_eq!(buffer.selected_text().as_deref(), Some("beta_gamma"));
+        buffer.select_word_at(2);
+        assert_eq!(buffer.selected_text().as_deref(), Some("alpha"));
+    }
+
+    #[test]
+    fn set_cursor_clamps_and_can_extend() {
+        let mut buffer = TextBuffer::with_text("abcdef");
+        buffer.set_cursor(2, false);
+        assert_eq!(buffer.cursor(), 2);
+        buffer.set_cursor(99, false);
+        assert_eq!(buffer.cursor(), 6);
+        buffer.set_cursor(3, true);
+        assert_eq!(buffer.selection(), Some((3, 6)));
     }
 }

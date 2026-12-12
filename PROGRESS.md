@@ -3,6 +3,30 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-12 · Markdown, code blocks, popup and composer editing (PR #17)
+
+- **Status:** PR open for owner review on `feat/markdown-code-popup`.
+- **Done:** Markdown rendering (headings, emphasis, inline code, nested lists,
+  tables, quotes, rules, links, fenced code with language labels) with
+  syntect highlighting (pure-Rust backend), control-sequence sanitization and
+  per-message caching; exact-source code copying via header click or
+  `/copy [n]`; one reusable opaque popup component for the slash menu and
+  palette (uniform rows, aligned columns, scrolling, hover/click); composer
+  editing with selection, bounded undo/redo, word operations, line and draft
+  boundaries, click positioning, drag and double-click selection; clipboard
+  through an injectable interface with graceful failure; Ctrl+C precedence
+  (copy, cancel, quit only when empty); Escape keeps the draft; silk templates
+  regenerated with 4x supersampled area downsampling; ADR 0009.
+- **Evidence:** fmt and Clippy `-D warnings` clean; 352 tests pass locally
+  (321 unit, 16 transport, 4 CLI, 11 pipeline). Renders checked at 61x19,
+  80x24, 100x30 and 140x40 via TestBackend. No real-terminal session or live
+  call was made here.
+- **Known limitations:** no horizontal scrolling in the composer; code copy is
+  header-click or `/copy`, not a floating per-block button; terminal-level
+  shortcut interception varies by host (documented in `/help`).
+- **Next:** PR #18 session history and sidebar; PR #19 preferences and polish;
+  PR #20 README and demo; PR #21+ the coding engine.
+
 ## 2026-12-12 · Cancellable async transport (PR #16)
 
 - **Status:** PR open for owner review on `feat/async-cancellable-transport`.

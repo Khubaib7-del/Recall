@@ -8,9 +8,11 @@
 //! cancelled request can never block or corrupt the next one.
 
 pub mod app;
+pub mod clipboard;
 pub mod commands;
 pub mod input;
 pub mod layout;
+pub mod markdown;
 pub mod masked;
 pub mod render;
 pub mod silk;
@@ -208,7 +210,13 @@ impl Drop for Worker {
     }
 }
 
-fn execute(effect: Effect, state: &mut AppState, auth: &mut AuthState, worker: &mut Worker) {
+fn execute(
+    effect: Effect,
+    state: &mut AppState,
+    auth: &mut AuthState,
+    worker: &mut Worker,
+    clipboard: &mut dyn crate::tui::clipboard::Clipboard,
+) {
     match effect {
         Effect::Quit => state.should_quit = true,
         Effect::Connect { key, save } => {
@@ -259,6 +267,21 @@ fn execute(effect: Effect, state: &mut AppState, auth: &mut AuthState, worker: &
         Effect::CancelRequest { .. } => {
             worker.cancel_active();
         }
+        Effect::ClipboardRead => match clipboard.get_text() {
+            Ok(text) if !text.is_empty() => {
+                state.composer.insert(&text);
+                state.suggestions_dismissed = false;
+            }
+            Ok(_) => state.notice = Some(String::from("Clipboard is empty.")),
+            Err(error) => state.notice = Some(error),
+        },
+        Effect::ClipboardWrite { text, label } => {
+            let shown = text.chars().count();
+            match clipboard.set_text(&text) {
+                Ok(()) => state.notice = Some(format!("Copied {label} ({shown} characters).")),
+                Err(error) => state.notice = Some(error),
+            }
+        }
         Effect::Logout => {
             if let Err(error) = auth.logout() {
                 state.notice = Some(format!("logout error: {error}"));
@@ -272,7 +295,13 @@ fn execute(effect: Effect, state: &mut AppState, auth: &mut AuthState, worker: &
     }
 }
 
-fn apply(event: AppEvent, state: &mut AppState, auth: &mut AuthState, worker: &mut Worker) {
+fn apply(
+    event: AppEvent,
+    state: &mut AppState,
+    auth: &mut AuthState,
+    worker: &mut Worker,
+    clipboard: &mut dyn crate::tui::clipboard::Clipboard,
+) {
     // A real provider outcome is what verifies or rejects a credential; the
     // header must never keep saying "unverified" after a successful reply.
     if let AppEvent::ChatFinished { outcome, .. } = &event {
@@ -296,7 +325,7 @@ fn apply(event: AppEvent, state: &mut AppState, auth: &mut AuthState, worker: &m
         state.connection = connection_from(auth);
     }
     for effect in app::reduce(state, event) {
-        execute(effect, state, auth, worker);
+        execute(effect, state, auth, worker, clipboard);
     }
 }
 
@@ -318,6 +347,7 @@ pub fn run(theme: Theme) -> io::Result<()> {
     let transport = AsyncSubqTransport::new(TimeoutPolicy::defaults());
     let mut worker = Worker::new(transport, ui_sender);
     let started = Instant::now();
+    let mut clipboard = crate::tui::clipboard::SystemClipboard::new();
     let result = event_loop(
         &mut terminal,
         &mut state,
@@ -326,6 +356,7 @@ pub fn run(theme: Theme) -> io::Result<()> {
         &mut ui_receiver,
         &theme,
         started,
+        &mut clipboard,
     );
     drop(worker);
     drop(guard);
@@ -341,6 +372,7 @@ fn event_loop(
     receiver: &mut AsyncReceiver<AppEvent>,
     theme: &Theme,
     started: Instant,
+    clipboard: &mut dyn crate::tui::clipboard::Clipboard,
 ) -> io::Result<()> {
     use ratatui::crossterm::event;
     let mut cache = render::chat::TranscriptCache::default();
@@ -351,7 +383,7 @@ fn event_loop(
         }
         // Drain worker events first; batching happens here, once per frame.
         while let Ok(event) = receiver.try_recv() {
-            apply(event, state, auth, worker);
+            apply(event, state, auth, worker, clipboard);
         }
         if let Some(interval) = state.animation_interval() {
             if !event::poll(interval)? {
@@ -362,14 +394,48 @@ fn event_loop(
                         elapsed_ms: started.elapsed().as_millis() as u64,
                     }
                 };
-                apply(tick, state, auth, worker);
+                apply(tick, state, auth, worker, clipboard);
                 continue;
             }
         }
         // Blocks while idle: no redraw without input.
         let event = event::read()?;
         if let Some(app_event) = input::translate(event) {
-            apply(app_event, state, auth, worker);
+            // A click on a code block's header copies its exact source. The
+            // renderer owns the geometry, so the loop resolves the hit into
+            // a semantic event the reducer can handle purely.
+            if let AppEvent::Mouse {
+                column,
+                row,
+                pressed: true,
+            } = app_event
+            {
+                if state.screen == Screen::Chat {
+                    if let Some((index, block)) = cache
+                        .code_blocks
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (rect, _))| {
+                            column >= rect.x && column < rect.x + rect.width && row == rect.y
+                        })
+                        .map(|(index, (_, block))| (index, block.clone()))
+                    {
+                        apply(
+                            AppEvent::CopyCode {
+                                index,
+                                code: block.source,
+                                language: block.language,
+                            },
+                            state,
+                            auth,
+                            worker,
+                            clipboard,
+                        );
+                        continue;
+                    }
+                }
+            }
+            apply(app_event, state, auth, worker, clipboard);
         }
     }
 }
@@ -378,6 +444,11 @@ fn event_loop(
 mod tests {
     use super::*;
     use crate::auth::{FakeStore, Secret};
+    use crate::tui::clipboard::FakeClipboard;
+
+    fn clipboard() -> FakeClipboard {
+        FakeClipboard::default()
+    }
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::time::Duration;
@@ -398,6 +469,7 @@ mod tests {
             &mut state,
             &mut auth,
             &mut worker,
+            &mut clipboard(),
         );
         assert!(state.should_quit);
     }
@@ -417,6 +489,7 @@ mod tests {
             &mut state,
             &mut auth,
             &mut worker,
+            &mut clipboard(),
         );
         assert_eq!(state.screen, Screen::Welcome);
         assert!(state.auth_input.is_empty(), "input is cleared after use");
@@ -438,6 +511,7 @@ mod tests {
             &mut state,
             &mut auth,
             &mut worker,
+            &mut clipboard(),
         );
         assert_eq!(state.screen, Screen::Welcome);
         assert!(state.connection.has_credential);
@@ -465,6 +539,7 @@ mod tests {
             &mut state,
             &mut auth,
             &mut worker,
+            &mut clipboard(),
         );
         assert_eq!(state.screen, Screen::Chat);
     }
@@ -474,7 +549,13 @@ mod tests {
         let mut state = AppState::new(true, 100, 30);
         let mut auth = AuthState::with_fake(FakeStore::with("k"), None);
         let (mut worker, _receiver) = worker_with("http://127.0.0.1:1/v1/chat/completions");
-        execute(Effect::Logout, &mut state, &mut auth, &mut worker);
+        execute(
+            Effect::Logout,
+            &mut state,
+            &mut auth,
+            &mut worker,
+            &mut clipboard(),
+        );
         assert_eq!(auth.key(), None);
         assert!(!state.connection.has_credential);
     }
