@@ -63,16 +63,78 @@ impl Session {
     }
 }
 
+/// A model reply. `streamed` means the text was already written to the sink
+/// as it arrived, so the caller must not print it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatReply {
+    pub text: String,
+    pub streamed: bool,
+}
+
 pub trait ChatTransport {
-    /// Send the whole history. `cancel` is checked before and after the call;
-    /// an in-flight HTTP request cannot be aborted synchronously, so a
-    /// cancelled response is discarded rather than retried.
+    /// Send the whole history, writing incremental text to `sink` when the
+    /// transport streams. `cancel` is checked before and after the call; an
+    /// in-flight HTTP request cannot be aborted synchronously, so a cancelled
+    /// response is discarded rather than retried.
     fn send(
         &mut self,
         messages: &[Message],
         key: Option<&str>,
         cancel: &AtomicBool,
-    ) -> Result<String, ProviderError>;
+        sink: &mut dyn Write,
+    ) -> Result<ChatReply, ProviderError>;
+}
+
+/// One parsed server-sent event from a streaming Chat Completions response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SseEvent {
+    Content(String),
+    Done,
+    Truncated,
+    Ignore,
+}
+
+/// Consume one raw chunk and return every complete event it finishes.
+///
+/// Handles frames split across chunks, several events per chunk, keep-alives,
+/// `[DONE]`, and `finish_reason: length`. Malformed data lines are ignored
+/// rather than trusted.
+pub fn apply_sse_chunk(buffer: &mut String, chunk: &str) -> Vec<SseEvent> {
+    buffer.push_str(chunk);
+    let mut events = Vec::new();
+    while let Some(end) = buffer.find("\n\n") {
+        let frame: String = buffer.drain(..end + 2).collect();
+        for line in frame.lines() {
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                events.push(SseEvent::Done);
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
+                continue;
+            };
+            let Some(choice) = value.get("choices").and_then(|choices| choices.get(0)) else {
+                events.push(SseEvent::Ignore);
+                continue;
+            };
+            if choice.get("finish_reason").and_then(|r| r.as_str()) == Some("length") {
+                events.push(SseEvent::Truncated);
+                continue;
+            }
+            match choice
+                .get("delta")
+                .and_then(|delta| delta.get("content"))
+                .and_then(|content| content.as_str())
+            {
+                Some(text) if !text.is_empty() => events.push(SseEvent::Content(text.to_string())),
+                _ => events.push(SseEvent::Ignore),
+            }
+        }
+    }
+    events
 }
 
 /// Direct SubQ chat adapter. Reuses the endpoint, model and receipt discipline
@@ -113,6 +175,13 @@ impl SubqChatTransport {
             "messages": messages
         })
     }
+
+    /// Streaming variant of the body.
+    pub fn streaming_body_json(&self, messages: &[Message]) -> serde_json::Value {
+        let mut body = self.body_json(messages);
+        body["stream"] = serde_json::Value::Bool(true);
+        body
+    }
 }
 
 impl ChatTransport for SubqChatTransport {
@@ -121,7 +190,9 @@ impl ChatTransport for SubqChatTransport {
         messages: &[Message],
         key: Option<&str>,
         cancel: &AtomicBool,
-    ) -> Result<String, ProviderError> {
+        sink: &mut dyn Write,
+    ) -> Result<ChatReply, ProviderError> {
+        use std::io::Read;
         if cancel.load(Ordering::SeqCst) {
             return Err(ProviderError::InvalidDecision(String::from("cancelled")));
         }
@@ -131,10 +202,10 @@ impl ChatTransport for SubqChatTransport {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| ProviderError::Network(error.to_string()))?;
-        let response = client
+        let mut response = client
             .post(&self.endpoint)
             .bearer_auth(key)
-            .json(&self.body_json(messages))
+            .json(&self.streaming_body_json(messages))
             .send()
             .map_err(|error| {
                 if error.is_timeout() {
@@ -145,13 +216,60 @@ impl ChatTransport for SubqChatTransport {
             })?;
         match response.status().as_u16() {
             200 => {
-                let body = response
-                    .text()
-                    .map_err(|error| ProviderError::Network(error.to_string()))?;
+                let mut buffer = String::new();
+                let mut full = String::new();
+                let mut streamed = false;
+                let mut bytes = [0u8; 4096];
+                loop {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(ProviderError::InvalidDecision(String::from("cancelled")));
+                    }
+                    let read = response.read(&mut bytes).map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::TimedOut {
+                            ProviderError::Timeout
+                        } else {
+                            ProviderError::Network(error.to_string())
+                        }
+                    })?;
+                    if read == 0 {
+                        break;
+                    }
+                    let chunk = String::from_utf8_lossy(&bytes[..read]);
+                    for event in apply_sse_chunk(&mut buffer, &chunk) {
+                        match event {
+                            SseEvent::Content(text) => {
+                                full.push_str(&text);
+                                streamed = true;
+                                write!(sink, "{text}")
+                                    .and_then(|_| sink.flush())
+                                    .map_err(|error| ProviderError::Network(error.to_string()))?;
+                            }
+                            SseEvent::Done => {
+                                return Ok(ChatReply {
+                                    text: full,
+                                    streamed,
+                                })
+                            }
+                            SseEvent::Truncated => return Err(ProviderError::Truncated),
+                            SseEvent::Ignore => {}
+                        }
+                    }
+                }
                 if cancel.load(Ordering::SeqCst) {
                     return Err(ProviderError::InvalidDecision(String::from("cancelled")));
                 }
-                parse_chat_reply(&body)
+                if streamed {
+                    Ok(ChatReply {
+                        text: full,
+                        streamed,
+                    })
+                } else {
+                    // The provider answered with a plain JSON body.
+                    parse_chat_reply(&buffer).map(|text| ChatReply {
+                        text,
+                        streamed: false,
+                    })
+                }
             }
             401 | 403 => Err(ProviderError::Unauthorized),
             429 => Err(ProviderError::Throttled),
@@ -211,7 +329,8 @@ impl ChatTransport for FakeChatTransport {
         messages: &[Message],
         key: Option<&str>,
         cancel: &AtomicBool,
-    ) -> Result<String, ProviderError> {
+        _sink: &mut dyn Write,
+    ) -> Result<ChatReply, ProviderError> {
         if key.is_none() {
             return Err(ProviderError::MissingKey);
         }
@@ -225,6 +344,10 @@ impl ChatTransport for FakeChatTransport {
             .unwrap_or(Err(ProviderError::InvalidDecision(String::from(
                 "no scripted reply",
             ))))
+            .map(|text| ChatReply {
+                text,
+                streamed: false,
+            })
     }
 }
 
@@ -254,21 +377,28 @@ pub fn run_session<R: BufRead, W: Write>(
 ) -> SessionExit {
     let mut session = Session::default();
     let mut announced = false;
+    let project = std::env::current_dir()
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| String::from("."));
+    let _ = writeln!(output, "Recall v{}", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(
         output,
-        "Recall · model {} · connection {} · project {}",
+        "model: {} | connection: {} | project: {}",
         DEFAULT_MODEL,
         if auth.key().is_some() {
             "SubQ"
         } else {
             "offline"
         },
-        std::env::current_dir()
-            .ok()
-            .and_then(|path| path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| String::from("."))
+        project
+    );
+    let _ = writeln!(
+        output,
+        "tips: /help for commands | Ctrl+C cancels a request | /quit exits"
     );
 
     if options.interactive && auth.status() == CredentialStatus::Absent {
@@ -324,13 +454,13 @@ pub fn run_session<R: BufRead, W: Write>(
             "/help" => {
                 let _ = writeln!(
                     output,
-                    "/login connect a SubQ key · /status credential and connection · /logout forget local credential\n/clear clear conversation · /quit exit\nAnything else is sent to the model with the conversation history."
+                    "/login connect a SubQ key Â· /status credential and connection Â· /logout forget local credential\n/clear clear conversation Â· /quit exit\nAnything else is sent to the model with the conversation history."
                 );
             }
             "/status" => {
                 let _ = writeln!(
                     output,
-                    "credential: {}\nstore: {} · model: {} · history: {} messages",
+                    "credential: {}\nstore: {} Â· model: {} Â· history: {} messages",
                     auth.status().label(),
                     auth.store_label(),
                     DEFAULT_MODEL,
@@ -381,7 +511,7 @@ pub fn run_session<R: BufRead, W: Write>(
                 }
                 session.push_user(text);
                 cancel.store(false, Ordering::SeqCst);
-                let result = chat.send(&session.history, Some(&key), cancel);
+                let result = chat.send(&session.history, Some(&key), cancel, output);
                 let outcome = result.as_ref().map(|_| ()).map_err(|error| error.clone());
                 auth.record_provider_result(&outcome);
                 match result {
@@ -389,8 +519,12 @@ pub fn run_session<R: BufRead, W: Write>(
                         let _ = writeln!(output, "[cancelled: response discarded]");
                     }
                     Ok(reply) => {
-                        session.push_assistant(&reply);
-                        let _ = writeln!(output, "{reply}");
+                        session.push_assistant(&reply.text);
+                        if reply.streamed {
+                            let _ = writeln!(output);
+                        } else {
+                            let _ = writeln!(output, "{}", reply.text);
+                        }
                     }
                     Err(ProviderError::Truncated) => {
                         let _ = writeln!(
@@ -422,8 +556,16 @@ fn connect<R: BufRead, W: Write>(
         let _ = writeln!(output, "No key entered; nothing changed.");
         return Ok(());
     };
+    let _ = writeln!(
+        output,
+        "Key received (it is never echoed or stored in plaintext)."
+    );
     let save = if auth.is_persistent() {
-        let _ = writeln!(output, "1) Save in {}  2) Use once", auth.store_label());
+        let _ = writeln!(
+            output,
+            "Save this key? 1) Save in {}  2) Use once [1/2]",
+            auth.store_label()
+        );
         let mut choice = String::new();
         input
             .read_line(&mut choice)
@@ -498,7 +640,7 @@ mod tests {
         let (exit, output) = run("/quit\n", &mut auth, &mut chat, true);
         assert_eq!(exit, SessionExit::Quit);
         assert_eq!(chat.calls, 0);
-        assert!(output.contains("connection SubQ"));
+        assert!(output.contains("connection: SubQ"));
     }
 
     #[test]
@@ -671,5 +813,70 @@ mod tests {
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][1]["role"], "assistant");
         assert!(body.get("response_format").is_none());
+    }
+
+    #[test]
+    fn sse_parser_handles_split_frames_and_done() {
+        let mut buffer = String::new();
+        assert_eq!(
+            apply_sse_chunk(
+                &mut buffer,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hel"
+            ),
+            Vec::<SseEvent>::new(),
+            "an incomplete frame emits nothing"
+        );
+        let events = apply_sse_chunk(
+            &mut buffer,
+            "lo\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+        );
+        assert_eq!(
+            events,
+            vec![SseEvent::Content(String::from("hello")), SseEvent::Done]
+        );
+    }
+
+    #[test]
+    fn sse_parser_reports_truncation_and_ignores_noise() {
+        let mut buffer = String::new();
+        let events = apply_sse_chunk(
+            &mut buffer,
+            ": keep-alive\n\ndata: not-json\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+        );
+        assert_eq!(events, vec![SseEvent::Truncated]);
+    }
+
+    #[test]
+    fn sse_parser_ignores_role_only_deltas() {
+        let mut buffer = String::new();
+        let events = apply_sse_chunk(
+            &mut buffer,
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+        );
+        assert_eq!(events, vec![SseEvent::Ignore]);
+    }
+
+    #[test]
+    fn streaming_body_requests_a_stream() {
+        let transport = SubqChatTransport::default_timeout();
+        let body = transport.streaming_body_json(&[Message {
+            role: Role::User,
+            content: String::from("hi"),
+        }]);
+        assert_eq!(body["stream"], true);
+        assert!(transport.body_json(&[]).get("stream").is_none());
+    }
+
+    #[test]
+    fn sign_in_confirms_receipt_without_echoing_the_key() {
+        let mut auth = AuthState::with_fake(FakeStore::default(), None);
+        let (_, output) = run(
+            "1\n1\n/status\n/quit\n",
+            &mut auth,
+            &mut FakeChatTransport::reply("unused"),
+            true,
+        );
+        assert!(output.contains("Key received"));
+        assert!(!output.contains(SENTINEL));
     }
 }
