@@ -1,0 +1,10 @@
+# Architecture decision records
+
+Significant technical choices, one small record each. A record states the
+context, the decision, the alternatives considered and the consequences. It is
+not rewritten later: a superseding decision gets a new number.
+
+| ADR | Title | Status |
+|---|---|---|
+| [0001](0001-credential-storage-and-platform-paths.md) | Credential storage and platform paths | Accepted |
+| [0002](0002-interactive-session-boundary.md) | Interactive session boundary | Accepted |

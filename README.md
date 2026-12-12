@@ -95,19 +95,39 @@ claimed before it is measured.
 
 ## Quickstart
 
-Requires a Rust toolchain (1.85 or newer). There are no dependencies, so the
-first build needs no network access:
+Requires a Rust toolchain (1.85 or newer). There are no native build
+dependencies:
 
 ```powershell
-cargo run --locked --offline --bin recall -- demo
+cargo install --locked --path crates/recall   # installs `recall`
+recall                                       # interactive session on a terminal
+recall chat                                  # same session, explicit
+recall demo                                  # offline fixture report
 ```
 
-The demo loads the Orion fixture (three histories of one caller with two
-existing helpers), grades five scripted proposals with an independent grader
-and prints the fixed day-count intervals. It is clearly labeled **offline
-fixtures**: an offline score tests the evaluator, not a model.
+The first build may download crates; runtime and the demo stay fully offline
+unless you use a live mode.
 
-A single decision request can also be inspected without network access:
+In the interactive session, the first launch offers **Connect SubQ**,
+**Explore offline demo** or **Quit**. A SubQ key is read with a hidden prompt
+and can be saved in the OS credential store (Windows Credential Manager, macOS
+Keychain, Linux keyring) or used for the session only. Commands: `/login`,
+`/status`, `/logout`, `/help`, `/clear`, `/quit`. Conversation text is the only
+thing sent to the model - no repository files are uploaded.
+
+Platform support is tracked explicitly (`recall support` prints the matrix):
+
+| Target | CLI | Desktop |
+|---|---|---|
+| Windows x64 | CI-tested | Pending |
+| macOS | CI-tested | Pending |
+| Linux x64 | CI-tested | Pending |
+
+Details: [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Evidence tooling
+
+The engine also exposes the measurable pieces behind the competition work:
 
 ```powershell
 cargo run --bin recall -- decide --case A --offline   # scripted transport
@@ -131,17 +151,14 @@ cargo run --bin recall -- journal                  # crash, reopen, recover once
 
 ## Roadmap
 
-| Milestone | Deliverable | Exit condition |
-|---|---|---|
-| Repository foundation | Public README, governance, templates, roadmap | Owner-reviewed PR merged |
-| Deterministic experiment | Headless Rust CLI, offline paired fixture, independent grader | Reproducible offline run with tests |
-| Savant integration | Provider-neutral request, fake transport, direct adapter, receipts | Mocked edge cases plus one live receipt |
-| Working edit loop | Observe, decide, edit, verify, repair on a disposable copy | A/B produce different tested diffs; C asks; repair path tested |
-| Long-context evidence | Frozen public snapshot, matched context arms | Measured comparison, failures included |
-| Snap routing (optional) | Shadow-mode history routing | Held-out evidence before any active use |
-| Recoverable execution | Durable operations, reconnect, competition demo | Interrupt and recover without repeating work |
+The engine is being built in small, verified milestones: offline foundations
+(merged), the Savant boundary and bounded edit loop (merged, live evidence
+pending), the interactive session (in progress), then real project tools,
+compiler-verified edits, memory and recovery, sandboxing, skills and MCP,
+routing, the mouse-first terminal and the desktop app.
 
-Details: [docs/ROADMAP.md](docs/ROADMAP.md).
+The full milestone table and platform support matrix live in
+[docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Contributing
 

@@ -44,5 +44,19 @@ an already-compromised machine account.
 ## Handling secrets
 
 Never include API keys, tokens or personal data in an issue, pull request,
-commit or prompt. Recall reads provider credentials from the environment at
-runtime and never stores them in the repository.
+commit or prompt. Recall reads provider credentials at runtime and never
+stores them in the repository.
+
+### Credential handling in Recall
+
+- The SubQ key is read with a hidden prompt and stored through one small
+  interface: the OS credential store (Windows Credential Manager, macOS
+  Keychain, Linux keyring) or, where that is unavailable or locked, for the
+  session only. There is no plaintext fallback.
+- `SUBQ_API_KEY` remains supported for automation. It is inherited by child
+  processes, so prefer the credential store for interactive use.
+- A rejected key (401/403) is not reused. Rate limits and timeouts do not
+  invalidate a saved key.
+- Logout forgets local credentials; it does not revoke them on the provider.
+- Keys never appear in logs, receipts, run records, error messages or
+  session output. If you find one that does, report it as a vulnerability.
