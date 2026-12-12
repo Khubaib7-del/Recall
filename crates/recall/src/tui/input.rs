@@ -45,6 +45,10 @@ pub fn translate(event: Event) -> Option<AppEvent> {
                 row: mouse.row,
                 pressed: false,
             }),
+            MouseEventKind::Moved => Some(AppEvent::MouseMove {
+                column: mouse.column,
+                row: mouse.row,
+            }),
             _ => None,
         },
         Event::Paste(text) => Some(AppEvent::Paste(text)),
