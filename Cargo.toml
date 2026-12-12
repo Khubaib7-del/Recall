@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/recall"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+authors = ["Khubaib Nazeer"]
+repository = "https://github.com/Khubaib7-del/Recall"
+
+[profile.release]
+lto = "thin"

@@ -93,6 +93,20 @@ The competition entry is one demonstration of the broader goal. The repository
 will contain the actual evaluation code and recorded results; nothing is
 claimed before it is measured.
 
+## Quickstart
+
+Requires a Rust toolchain (1.85 or newer). There are no dependencies, so the
+first build needs no network access:
+
+```powershell
+cargo run --locked --offline --bin recall -- demo
+```
+
+The demo loads the Orion fixture (three histories of one caller with two
+existing helpers), grades five scripted proposals with an independent grader
+and prints the fixed day-count intervals. It is clearly labeled **offline
+fixtures**: an offline score tests the evaluator, not a model.
+
 ## Roadmap
 
 | Milestone | Deliverable | Exit condition |
@@ -100,8 +114,9 @@ claimed before it is measured.
 | Repository foundation | Public README, governance, templates, roadmap | Owner-reviewed PR merged |
 | Deterministic experiment | Headless Rust CLI, offline paired fixture, independent grader | Reproducible offline run with tests |
 | Savant integration | Provider-neutral request, fake transport, direct adapter, receipts | Mocked edge cases plus one live receipt |
+| Working edit loop | Observe, decide, edit, verify, repair on a disposable copy | A/B produce different tested diffs; C asks; repair path tested |
 | Long-context evidence | Frozen public snapshot, matched context arms | Measured comparison, failures included |
-| Snap routing | Shadow-mode history routing | Held-out evidence before any active use |
+| Snap routing (optional) | Shadow-mode history routing | Held-out evidence before any active use |
 | Recoverable execution | Durable operations, reconnect, competition demo | Interrupt and recover without repeating work |
 
 Details: [docs/ROADMAP.md](docs/ROADMAP.md).
