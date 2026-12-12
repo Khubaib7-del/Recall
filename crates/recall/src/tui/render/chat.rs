@@ -18,71 +18,85 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// Wrapped lines for every completed message at one width; the last entry is
-/// re-wrapped every frame because it is the one being streamed into.
+/// Cache identity for one rendered message. Content, width, theme and
+/// completion state all change the output, so all of them are part of the key:
+/// two different messages of equal length can never share an entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MarkdownKey {
+    content: String,
+    width: u16,
+    theme: u64,
+    complete: bool,
+}
+
+/// Bounded cache of rendered Markdown, plus the last frame's measurements.
 #[derive(Debug, Default)]
 pub struct TranscriptCache {
-    width: u16,
-    stable: Vec<Vec<String>>,
-    /// Measured (total wrapped lines, view height) of the last frame. The
-    /// loop feeds this back to the reducer so scrolling clamps exactly.
-    pub viewport: Option<(usize, usize)>,
-    /// Rendered Markdown for completed messages, keyed by entry index and
-    /// text length; bounded so a long conversation cannot grow it forever.
-    markdown: Vec<Option<(usize, crate::tui::markdown::RenderedMarkdown)>>,
+    viewport: Option<(usize, usize)>,
+    markdown: std::collections::HashMap<MarkdownKey, crate::tui::markdown::RenderedMarkdown>,
+    order: std::collections::VecDeque<MarkdownKey>,
     /// Code blocks of the last frame with their screen rows, for copy clicks.
     pub code_blocks: Vec<(Rect, crate::tui::markdown::CodeBlock)>,
 }
 
+/// Upper bound on cached renders, so a long session cannot grow forever.
+pub const MAX_CACHED_RENDERS: usize = 256;
+
+/// FNV-1a fingerprint of the theme, so a theme change invalidates renders.
+pub fn theme_fingerprint(theme: &Theme) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in format!("{theme:?}").bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
 impl TranscriptCache {
-    /// Rendered Markdown for an entry. Completed entries are cached by text
-    /// length; the streaming tail is re-rendered every frame without
-    /// highlighting, so the whole transcript is never re-parsed per token.
+    /// Drop everything. Called when the conversation identity changes
+    /// (session switch, /new, /clear), never on ordinary streaming.
+    pub fn reset(&mut self) {
+        self.markdown.clear();
+        self.order.clear();
+        self.code_blocks.clear();
+        self.viewport = None;
+    }
+
+    /// Rendered Markdown for an entry, keyed by content fingerprint.
+    /// Completed entries are cached; the streaming tail is always fresh.
     pub fn markdown(
         &mut self,
-        index: usize,
         entry: &TranscriptEntry,
         width: u16,
         theme: &Theme,
         complete: bool,
     ) -> crate::tui::markdown::RenderedMarkdown {
-        if index >= self.markdown.len() {
-            self.markdown.resize(index + 1, None);
-        }
-        if complete {
-            if let Some((length, rendered)) = &self.markdown[index] {
-                if *length == entry.text.len() {
-                    return rendered.clone();
-                }
-            }
+        let key = MarkdownKey {
+            content: crate::sha256::sha256_hex(entry.text.as_bytes()),
+            width,
+            theme: theme_fingerprint(theme),
+            complete,
+        };
+        if let Some(rendered) = self.markdown.get(&key) {
+            return rendered.clone();
         }
         let rendered = crate::tui::markdown::render(&entry.text, width as usize, theme, complete);
         if complete {
-            self.markdown[index] = Some((entry.text.len(), rendered.clone()));
+            if self.order.len() >= MAX_CACHED_RENDERS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.markdown.remove(&oldest);
+                }
+            }
+            self.order.push_back(key.clone());
+            self.markdown.insert(key, rendered.clone());
         }
         rendered
     }
 
-    pub fn wrapped(&mut self, entries: &[TranscriptEntry], width: u16) -> Vec<Vec<String>> {
-        if self.width != width {
-            self.width = width;
-            self.stable.clear();
-        }
-        let stable_len = entries.len().saturating_sub(1);
-        if self.stable.len() > stable_len {
-            self.stable.truncate(stable_len);
-        }
-        for entry in &entries[self.stable.len()..stable_len] {
-            self.stable.push(wrap_text(&entry.text, width as usize));
-        }
-        let mut all = self.stable.clone();
-        if let Some(last) = entries.last() {
-            all.push(wrap_text(&last.text, width as usize));
-        }
-        all
+    pub fn viewport(&self) -> Option<(usize, usize)> {
+        self.viewport
     }
 }
-
 /// Word-wrap text by display width, preserving explicit newlines and
 /// hard-splitting words that do not fit. Unicode-width aware.
 pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
@@ -303,9 +317,12 @@ fn split_at_column(text: &str, column: usize) -> (String, String) {
     (text[..split].to_string(), text[split..].to_string())
 }
 
-fn draw_composer(frame: &mut Frame, state: &AppState, theme: &Theme, composer_rows: u16) {
-    let area = frame.area();
-    let rect = layout::chat_composer_rect(area.width, area.height, composer_rows - 2);
+fn draw_composer_at(
+    frame: &mut Frame,
+    state: &AppState,
+    theme: &Theme,
+    rect: ratatui::layout::Rect,
+) {
     let border = if state.palette_open {
         theme.iris
     } else {
@@ -341,26 +358,9 @@ fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
 /// composer directly beneath - one cohesive block, not a logo floating far
 /// above an input field.
 fn draw_home(frame: &mut Frame, state: &AppState, theme: &Theme, level: GraphicsLevel, area: Rect) {
-    let mark = silk::large(level, 30, None);
-    let mark_height = mark.len() as u16;
-    let composer_rows = layout::composer_rows(state.composer.lines().len() as u16);
-    let block_height = mark_height + 4 + composer_rows + 2;
-    let top = area.height.saturating_sub(block_height) / 2;
-
-    let mark_area = Rect {
-        x: area.width.saturating_sub(30) / 2,
-        y: top,
-        width: 30.min(area.width),
-        height: mark_height,
-    };
-    frame.render_widget(Paragraph::new(mark), mark_area);
-
-    let text_area = Rect {
-        x: area.x,
-        y: top + mark_height,
-        width: area.width,
-        height: 3,
-    };
+    let home = layout::home_layout(area, state.composer.lines().len() as u16);
+    let mark = silk::large(level, layout::HOME_MARK_WIDTH as usize, None);
+    frame.render_widget(Paragraph::new(mark), home.mark);
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(
@@ -379,23 +379,16 @@ fn draw_home(frame: &mut Frame, state: &AppState, theme: &Theme, level: Graphics
             )),
         ])
         .alignment(Alignment::Center),
-        text_area,
+        home.text,
     );
-
-    draw_composer(frame, state, theme, composer_rows);
-    let hint_area = Rect {
-        x: area.x,
-        y: area.height.saturating_sub(1),
-        width: area.width,
-        height: 1,
-    };
+    draw_composer_at(frame, state, theme, home.composer);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             "/ commands · Ctrl+K palette · type to begin",
             Style::default().fg(theme.muted),
         )))
         .alignment(Alignment::Center),
-        hint_area,
+        home.hint,
     );
 }
 
@@ -403,12 +396,11 @@ fn draw_conversation(
     frame: &mut Frame,
     state: &AppState,
     theme: &Theme,
-    area: Rect,
+    rects: layout::WorkspaceRects,
     cache: &mut TranscriptCache,
     _level: GraphicsLevel,
 ) {
-    let composer_rows = layout::composer_rows(state.composer.lines().len() as u16);
-    let transcript_rect = layout::chat_transcript_rect(area.width, area.height, composer_rows - 2);
+    let transcript_rect = rects.transcript;
     let reading = (transcript_rect.width.saturating_sub(6)).min(MAX_READING_WIDTH) as usize;
     let left = (transcript_rect.width - reading as u16) / 2;
 
@@ -417,12 +409,12 @@ fn draw_conversation(
     // (entry index, line index within the entry, block) for copy hit-testing.
     let mut blocks: Vec<(usize, usize, crate::tui::markdown::CodeBlock)> = Vec::new();
     let mut rendered_entries: Vec<Vec<Line<'static>>> = Vec::with_capacity(state.transcript.len());
-    for (index, entry) in state.transcript.iter().enumerate() {
+    for (entry_index, entry) in state.transcript.iter().enumerate() {
         match entry.role {
             ChatRole::User => rendered_entries.push(user_message(entry, reading, theme)),
             ChatRole::Assistant => {
-                let complete = !(streaming && index == last);
-                let rendered = cache.markdown(index, entry, reading as u16, theme, complete);
+                let complete = !(streaming && entry_index == last);
+                let rendered = cache.markdown(entry, reading as u16, theme, complete);
                 let mut lines = vec![Line::from(vec![
                     silk::inline_mark(theme),
                     Span::styled(
@@ -442,7 +434,7 @@ fn draw_conversation(
                             == Some(needle.as_str())
                     }) {
                         let at = search_from + found;
-                        blocks.push((index, at + 1, block.clone()));
+                        blocks.push((entry_index, at + 1, block.clone()));
                         search_from = at + 1;
                     }
                 }
@@ -550,7 +542,6 @@ fn draw_conversation(
 
     // Jump-to-latest appears only when the user scrolled away.
     if !state.follow_tail {
-        let rect = layout::jump_button_rect(area.width, area.height, composer_rows - 2);
         frame.render_widget(
             Paragraph::new(Span::styled(
                 " ↓ latest  ",
@@ -559,49 +550,40 @@ fn draw_conversation(
                     .bg(theme.peach)
                     .add_modifier(Modifier::BOLD),
             )),
-            rect,
+            layout::jump_button_in(rects.transcript),
         );
     }
 
     if let Some(activity) = activity_line(state, theme) {
-        frame.render_widget(
-            Paragraph::new(activity),
-            layout::chat_status_rect(area.width, area.height, composer_rows - 2),
-        );
+        frame.render_widget(Paragraph::new(activity), rects.status);
     }
-    draw_composer(frame, state, theme, composer_rows);
-    frame.render_widget(
-        Paragraph::new(footer_line(state, theme)),
-        layout::chat_footer_rect(area.width, area.height),
-    );
+    draw_composer_at(frame, state, theme, rects.composer);
+    frame.render_widget(Paragraph::new(footer_line(state, theme)), rects.footer);
 }
 
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut TranscriptCache) {
-    // The conversation lays itself out in whatever remains after the sidebar.
-    let area = crate::tui::render::sidebar::conversation_area(state, frame.area());
+    // One geometry for rendering and hit-testing: a docked sidebar shrinks the
+    // conversation column, an overlay drawer floats above it.
+    let rects = layout::workspace(
+        frame.area().width,
+        frame.area().height,
+        state.sidebar_open,
+        state.sidebar_docked(),
+        state.composer.lines().len() as u16,
+    );
     let level = GraphicsLevel::from_env(theme).unwrap_or(GraphicsLevel::Mono);
-    let composer_rows = layout::composer_rows(state.composer.lines().len() as u16);
     let home = state.transcript.is_empty() && state.composer.is_empty();
 
-    frame.render_widget(
-        Paragraph::new(header_line(state, theme)),
-        Rect {
-            x: 0,
-            y: 0,
-            width: area.width,
-            height: 1,
-        },
-    );
+    frame.render_widget(Paragraph::new(header_line(state, theme)), rects.header);
 
     if home {
-        draw_home(frame, state, theme, level, area);
+        draw_home(frame, state, theme, level, rects.conversation);
     } else {
-        draw_conversation(frame, state, theme, area, cache, level);
+        draw_conversation(frame, state, theme, rects, cache, level);
     }
 
     if let Some(popup) = popup_from_state(state) {
-        let anchor = layout::chat_composer_rect(area.width, area.height, composer_rows - 2).y;
-        let rect = popup::popup_rect(area.width, anchor, &popup);
+        let rect = popup::popup_rect_in(rects.conversation, rects.composer.y, &popup);
         popup::draw(frame, &popup, rect, theme);
     }
 }
@@ -789,19 +771,80 @@ mod tests {
     }
 
     #[test]
-    fn cache_reuses_stable_messages_and_rewraps_the_tail() {
+    fn cache_identity_is_content_not_index_or_length() {
+        // The reproduced bug: two sessions whose assistant messages have the
+        // same byte length showed the first one's text in the second session.
+        let theme = Theme::graphite();
         let mut cache = TranscriptCache::default();
-        let mut entries = vec![
-            TranscriptEntry::new(ChatRole::User, "first"),
-            TranscriptEntry::new(ChatRole::Assistant, "partial"),
-        ];
-        let first = cache.wrapped(&entries, 40);
-        entries[1].text.push_str(" more");
-        let second = cache.wrapped(&entries, 40);
-        assert_eq!(first[0], second[0]);
-        assert_ne!(first[1], second[1]);
-        let narrower = cache.wrapped(&entries, 10);
-        assert!(narrower[0].len() >= first[0].len());
+        let first = TranscriptEntry::new(ChatRole::Assistant, "answer alpha");
+        let second = TranscriptEntry::new(ChatRole::Assistant, "answer bravo");
+        assert_eq!(
+            first.text.len(),
+            second.text.len(),
+            "the trap is equal length"
+        );
+        let rendered_first = cache.markdown(&first, 40, &theme, true);
+        let rendered_second = cache.markdown(&second, 40, &theme, true);
+        assert_ne!(rendered_first.lines, rendered_second.lines);
+        assert_eq!(
+            rendered_second.lines,
+            crate::tui::markdown::render(&second.text, 40, &theme, true).lines
+        );
+        // And the first entry is still served correctly afterwards.
+        assert_eq!(
+            cache.markdown(&first, 40, &theme, true).lines,
+            rendered_first.lines
+        );
+    }
+
+    #[test]
+    fn cache_key_accounts_for_width_theme_and_completion() {
+        let theme = Theme::graphite();
+        let mut cache = TranscriptCache::default();
+        let entry =
+            TranscriptEntry::new(ChatRole::Assistant, "# heading with a long line that wraps");
+        let narrow = cache.markdown(&entry, 12, &theme, true);
+        let wide = cache.markdown(&entry, 80, &theme, true);
+        assert_ne!(
+            narrow.lines.len(),
+            wide.lines.len(),
+            "width changes the render"
+        );
+        let mono = cache.markdown(&entry, 12, &Theme::mono(), true);
+        assert_ne!(mono.lines, narrow.lines, "theme changes the render");
+        // Completion affects code highlighting: the streaming tail is plain.
+        let code = TranscriptEntry::new(
+            ChatRole::Assistant,
+            "```rust\nfn main() { let x = 1; }\n```",
+        );
+        let streaming = cache.markdown(&code, 60, &theme, false);
+        let finished = cache.markdown(&code, 60, &theme, true);
+        let styled = |rendered: &crate::tui::markdown::RenderedMarkdown| {
+            rendered
+                .lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .filter(|span| span.style.fg.is_some())
+                .count()
+        };
+        assert!(
+            styled(&finished) > styled(&streaming),
+            "completion enables highlighting"
+        );
+    }
+
+    #[test]
+    fn cache_is_bounded_and_reset_drops_everything() {
+        let theme = Theme::graphite();
+        let mut cache = TranscriptCache::default();
+        for index in 0..(MAX_CACHED_RENDERS + 20) {
+            let entry = TranscriptEntry::new(ChatRole::Assistant, &format!("message {index}"));
+            cache.markdown(&entry, 40, &theme, true);
+        }
+        assert!(cache.markdown.len() <= MAX_CACHED_RENDERS);
+        cache.reset();
+        assert!(cache.markdown.is_empty());
+        assert!(cache.order.is_empty());
     }
 
     #[test]
@@ -862,6 +905,58 @@ mod tests {
             .chunks(width as usize)
             .map(|row| row.to_vec())
             .collect()
+    }
+
+    fn render_rows(state: &AppState, width: u16, height: u16) -> Vec<String> {
+        buffer_rows(state, width, height)
+            .iter()
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn home_composer_sits_directly_under_the_branding() {
+        let rows = render_rows(&chat_state(), 100, 30);
+        let tagline = rows
+            .iter()
+            .position(|row| row.contains("A coding agent with project memory"))
+            .expect("tagline");
+        let border = rows
+            .iter()
+            .enumerate()
+            .skip(tagline)
+            .find(|(_, row)| row.contains('┌'))
+            .map(|(index, _)| index)
+            .expect("composer border");
+        assert!(
+            border <= tagline + 2,
+            "composer begins right under the branding (tagline {tagline}, border {border})"
+        );
+        assert!(
+            rows[border..].iter().any(|row| row.contains('└')),
+            "composer is fully visible"
+        );
+    }
+
+    #[test]
+    fn docked_sidebar_keeps_the_conversation_inside_its_column() {
+        let mut state = chat_state();
+        state.width = 140;
+        state.height = 40;
+        state.sidebar_open = true;
+        state
+            .transcript
+            .push(TranscriptEntry::new(ChatRole::User, "COLUMN CHECK"));
+        let rows = render_rows(&state, 140, 40);
+        let sidebar_width = state.workspace_rects().sidebar.width as usize;
+        assert!(rows.iter().any(|row| row.contains("COLUMN CHECK")));
+        for row in &rows {
+            let left: String = row.chars().take(sidebar_width).collect();
+            assert!(
+                !left.contains("COLUMN"),
+                "conversation crosses into the sidebar: {left:?}"
+            );
+        }
     }
 
     #[test]

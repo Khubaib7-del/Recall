@@ -48,6 +48,10 @@ pub fn sidebar_rect(state: &AppState, frame: Rect) -> Rect {
 /// One day in seconds, for the date buckets.
 const DAY: i64 = 86_400;
 
+/// First row of the conversation list (brand, new-chat and search rows plus
+/// one blank row). Shared by drawing and hit-testing.
+pub const LIST_TOP: u16 = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bucket {
     Today,
@@ -69,43 +73,32 @@ impl Bucket {
     }
 }
 
-/// Bucket for an update timestamp relative to `now` (both seconds).
-/// Timestamps in the future (clock skew) count as Today.
+/// Bucket for an update timestamp relative to `now` (both seconds), by
+/// calendar day so a late-night session is never called "Today" just because
+/// it is less than 24 hours old. Future timestamps (clock skew) are Unknown.
 pub fn bucket(updated_at: i64, now: i64) -> Bucket {
-    if updated_at > now + DAY {
-        return Bucket::Unknown;
-    }
-    let age = (now - updated_at).max(0) / DAY;
-    match age {
+    let day = |seconds: i64| seconds.div_euclid(DAY);
+    let days = day(now) - day(updated_at);
+    match days {
         0 => Bucket::Today,
         1 => Bucket::Yesterday,
         2..=7 => Bucket::PreviousSevenDays,
-        _ => Bucket::Older,
+        8.. => Bucket::Older,
+        _ => Bucket::Unknown,
     }
 }
 
-/// Rows the sidebar list can show, given the screen height and chrome.
-pub fn list_rows(state: &AppState) -> usize {
-    state.height.saturating_sub(7) as usize
+/// One painted row of the session list: a date label or a session (by index
+/// into the filtered list).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarRow {
+    Label(Bucket),
+    Session(usize),
 }
 
-/// Session row under the pointer (0-based within the filtered list).
-pub fn session_row_at(state: &AppState, column: u16, row: u16) -> Option<usize> {
-    let rect = sidebar_rect(state, Rect::new(0, 0, state.width, state.height));
-    if column >= rect.width || row < 5 {
-        return None;
-    }
-    let index = state.sidebar_scroll + (row - 5) as usize;
-    if index < state.filtered_sessions().len() {
-        Some(index)
-    } else {
-        None
-    }
-}
-
-/// One row per session or per date label, tagged so selection stays attached
-/// to a session even when labels are interleaved.
-fn grouped_rows(sessions: &[&StoredSession], now: i64) -> Vec<(Option<usize>, Option<Bucket>)> {
+/// Rows for a sorted session list, grouped by date. Labels are emitted once
+/// per bucket change, so a label always belongs to the sessions under it.
+pub fn grouped_rows(sessions: &[&StoredSession], now: i64) -> Vec<SidebarRow> {
     let mut rows = Vec::new();
     let mut current: Option<Bucket> = None;
     for (index, session) in sessions.iter().enumerate() {
@@ -113,12 +106,47 @@ fn grouped_rows(sessions: &[&StoredSession], now: i64) -> Vec<(Option<usize>, Op
         if current != Some(bucket) {
             current = Some(bucket);
             if !matches!(bucket, Bucket::Unknown) {
-                rows.push((None, Some(bucket)));
+                rows.push(SidebarRow::Label(bucket));
             }
         }
-        rows.push((Some(index), None));
+        rows.push(SidebarRow::Session(index));
     }
     rows
+}
+
+/// The rows currently shown for the app state.
+pub fn sidebar_rows(state: &AppState) -> Vec<SidebarRow> {
+    grouped_rows(&state.filtered_sessions(), now_seconds())
+}
+
+/// Rows the sidebar list can show, given the screen height and chrome.
+pub fn list_rows(state: &AppState) -> usize {
+    state.height.saturating_sub(7) as usize
+}
+
+/// Largest useful scroll offset for the current list.
+pub fn max_scroll(state: &AppState) -> usize {
+    sidebar_rows(state)
+        .len()
+        .saturating_sub(list_rows(state).max(1))
+}
+
+/// Session index under the pointer, following scroll and date labels. Labels
+/// are not selectable, so a click on one does nothing rather than selecting a
+/// neighbouring session.
+pub fn session_row_at(state: &AppState, column: u16, row: u16) -> Option<usize> {
+    let rect = sidebar_rect(state, Rect::new(0, 0, state.width, state.height));
+    if column >= rect.width || row < rect.y + LIST_TOP {
+        return None;
+    }
+    let offset = (row - rect.y - LIST_TOP) as usize;
+    if offset >= list_rows(state) {
+        return None;
+    }
+    match sidebar_rows(state).get(state.sidebar_scroll + offset) {
+        Some(SidebarRow::Session(index)) => Some(*index),
+        _ => None,
+    }
 }
 
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
@@ -170,10 +198,9 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
             Style::default().fg(theme.muted),
         )));
     } else {
-        let now = now_seconds();
-        let rows = grouped_rows(&filtered, now);
+        let rows = sidebar_rows(state);
         let visible = list_rows(state);
-        for (offset, (session_index, label)) in rows
+        for (offset, sidebar_row) in rows
             .into_iter()
             .skip(state.sidebar_scroll)
             .take(visible)
@@ -181,11 +208,11 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         {
             let row_area = Rect {
                 x: rect.x,
-                y: rect.y + 4 + offset as u16,
+                y: rect.y + LIST_TOP + offset as u16,
                 width: rect.width.saturating_sub(1),
                 height: 1,
             };
-            if let Some(label) = label {
+            if let SidebarRow::Label(label) = sidebar_row {
                 frame.render_widget(
                     Paragraph::new(Line::from(Span::styled(
                         format!(" {}", label.label()),
@@ -195,7 +222,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
                 );
                 continue;
             }
-            let Some(session_index) = session_index else {
+            let SidebarRow::Session(session_index) = sidebar_row else {
                 continue;
             };
             let Some(session) = filtered.get(session_index) else {
@@ -312,7 +339,41 @@ mod tests {
     fn row_hit_testing_matches_the_list() {
         let mut state = AppState::new(true, 140, 40);
         state.sidebar_open = true;
+        let now = now_seconds();
         state.sessions = (0..5)
+            .map(|index| StoredSession {
+                id: format!("s{index}"),
+                project: String::from("recall"),
+                title: format!("chat {index}"),
+                model: String::from("m"),
+                created_at: 0,
+                // Two today, three older: an interleaved date label.
+                updated_at: if index < 2 { now } else { now - 30 * DAY },
+            })
+            .collect();
+        assert_eq!(
+            session_row_at(&state, 5, 4),
+            None,
+            "date label is not a row"
+        );
+        assert_eq!(session_row_at(&state, 5, 5), Some(0));
+        assert_eq!(session_row_at(&state, 5, 6), Some(1));
+        assert_eq!(session_row_at(&state, 5, 7), None, "second date label");
+        assert_eq!(
+            session_row_at(&state, 5, 8),
+            Some(2),
+            "the session after a label keeps its own index"
+        );
+        assert_eq!(session_row_at(&state, 5, 3), None, "header rows excluded");
+        assert_eq!(session_row_at(&state, 5, 40), None);
+        assert_eq!(session_row_at(&state, 99, 5), None, "outside the sidebar");
+    }
+
+    #[test]
+    fn hit_testing_follows_the_scroll_offset() {
+        let mut state = AppState::new(true, 140, 18);
+        state.sidebar_open = true;
+        state.sessions = (0..10)
             .map(|index| StoredSession {
                 id: format!("s{index}"),
                 project: String::from("recall"),
@@ -322,14 +383,80 @@ mod tests {
                 updated_at: 0,
             })
             .collect();
-        assert_eq!(session_row_at(&state, 5, 5), Some(0));
-        assert_eq!(session_row_at(&state, 5, 7), Some(2));
+        // All sessions share one "Older" label: row 0 is the label.
+        assert_eq!(session_row_at(&state, 5, LIST_TOP), None);
+        assert_eq!(session_row_at(&state, 5, LIST_TOP + 1), Some(0));
+        state.sidebar_scroll = 3;
         assert_eq!(
-            session_row_at(&state, 5, 4),
-            None,
-            "header rows are excluded"
+            session_row_at(&state, 5, LIST_TOP + 1),
+            Some(3),
+            "pointer maps through the scroll offset"
         );
-        assert_eq!(session_row_at(&state, 5, 20), None);
-        assert_eq!(session_row_at(&state, 99, 5), None, "outside the sidebar");
+    }
+
+    #[test]
+    fn scrolling_is_bounded_by_the_list_length() {
+        let mut state = AppState::new(true, 140, 18);
+        state.sidebar_open = true;
+        assert_eq!(max_scroll(&state), 0, "empty list cannot scroll");
+        state.sessions = (0..30)
+            .map(|index| StoredSession {
+                id: format!("s{index}"),
+                project: String::from("recall"),
+                title: format!("chat {index}"),
+                model: String::from("m"),
+                created_at: 0,
+                updated_at: 0,
+            })
+            .collect();
+        // 11 visible rows, one label + 30 sessions = 31 rows.
+        assert_eq!(list_rows(&state), 11);
+        assert_eq!(max_scroll(&state), 31 - 11);
+    }
+
+    #[test]
+    fn buckets_use_calendar_days_not_elapsed_hours() {
+        // Just after midnight, a session from 23:50 the previous evening is
+        // 10 minutes old but belongs to yesterday.
+        let midnight = 100 * DAY;
+        assert_eq!(bucket(midnight - 600, midnight), Bucket::Yesterday);
+        assert_eq!(
+            bucket(midnight - DAY - 600, midnight),
+            Bucket::PreviousSevenDays
+        );
+    }
+
+    #[test]
+    fn overlay_sidebar_is_opaque_over_the_conversation() {
+        use crate::tui::app::{ChatRole, Screen, TranscriptEntry};
+        use crate::tui::theme::Theme;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut state = AppState::new(true, 80, 24);
+        state.screen = Screen::Chat;
+        state.sidebar_open = true;
+        state
+            .transcript
+            .push(TranscriptEntry::new(ChatRole::User, "VISIBLECONVERSATION"));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        let mut cache = super::super::chat::TranscriptCache::default();
+        terminal
+            .draw(|frame| super::super::draw(frame, &state, &Theme::graphite(), &mut cache))
+            .expect("draw");
+        let content = &terminal.backend().buffer().content;
+        let rect = sidebar_rect(&state, Rect::new(0, 0, 80, 24));
+        assert_eq!(rect.width, 30, "overlay drawer");
+        for row in 0..rect.height {
+            let row_start = row as usize * 80;
+            let text: String = content[row_start..row_start + rect.width as usize]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(
+                !text.contains("VISIBLE") && !text.contains("CONVERSATION"),
+                "row {row} bleeds through: {text:?}"
+            );
+        }
     }
 }

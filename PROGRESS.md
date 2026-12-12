@@ -3,6 +3,15 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-13 · TUI stabilization, preferences and final polish (PR #19)
+
+- **Status:** PR open for owner review on `fix/tui-stabilization`.
+- **Root causes fixed:** history was keyed by folder name, so two same-named projects shared conversations; the Markdown cache was keyed by entry index and text length, so a different message of equal length reused another conversation's render; sidebar hit-testing was off by one against its header and blind to interleaved date labels, with unbounded scrolling; chat layout was computed separately from mouse hit-testing; the empty-state composer sat at the bottom, away from the branding; `/history` toggled a flag without swapping the store.
+- **Done:** workspace identity from the normalized Git root (schema v2 with `project_id` and a project registry; pre-identity rows stay invisible until explicit `/legacy adopt <prefix>`); content-keyed, bounded render cache reset by a conversation generation counter; one `WorkspaceRects` geometry for header/transcript/status/composer/footer plus popup offset and home layout; grouped date rows shared by drawing and hit-testing with calendar-day buckets; bounded scrolling that keeps the selection visible; sidebar mouse hover/click and composer focus; rename now targets the selected session and no longer filters the list it is renaming in; opaque overlay drawer; preferences overlay (`/settings`) for history storage and reduced motion, persisted with environment > file > default precedence; storage changes swap the live store; a failed disk open reports session-only honestly. ADR 0011.
+- **Evidence:** fmt clean; Clippy `-D warnings` clean; 413 tests pass locally (380 unit, 16 transport, 4 CLI, 13 pipeline). CI (Windows) passed; macOS and Ubuntu caught one real identity bug - a missing path component fell back without lexical cleanup, and on macOS `/var` is a symlink to `/private/var`, so the same directory could get two identities. Normalization now canonicalizes the longest existing prefix and appends the rest, with direct regression tests. New regressions cover the equal-length cache collision, width/theme/completion invalidation, cache bound and reset, same-name project isolation, legacy invisibility and adoption, docked/overlay geometry, date-label hit-testing, bounded scroll, overlay opacity, home composer placement, palette click geometry, preferences keyboard/mouse, rename targeting, and identity-scoped session refresh. Renders are TestBackend at 61x19, 80x24, 100x30 and 140x40; no real-terminal recording here.
+- **Known limitations:** search matches conversation titles, not message bodies; the theme remains an environment setting; legacy adoption is by ID prefix.
+- **Next:** PR #20 README and demonstration; PR #21+ the coding engine.
+
 ## 2026-12-12 · Sessions, sidebar and post-render scrolling fix (PR #18)
 
 - **Status:** PR open for owner review on `feat/sessions-sidebar`.

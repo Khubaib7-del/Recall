@@ -14,7 +14,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
 /// Current schema version, tracked in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Whether conversation history is written to disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,19 +197,97 @@ impl SessionStore {
                 )
                 .map_err(|error| error.to_string())?;
         }
+        if version < 2 {
+            // Additive migration: legacy sessions keep project_id NULL and
+            // are never listed automatically for any project.
+            self.connection
+                .execute_batch(
+                    "BEGIN;
+                     CREATE TABLE IF NOT EXISTS projects (
+                         id TEXT PRIMARY KEY,
+                         name TEXT NOT NULL,
+                         root TEXT NOT NULL,
+                         last_seen INTEGER NOT NULL
+                     );
+                     ALTER TABLE sessions ADD COLUMN project_id TEXT;
+                     CREATE INDEX IF NOT EXISTS sessions_by_project_id
+                         ON sessions(project_id, updated_at DESC);
+                     PRAGMA user_version = 2;
+                     COMMIT;",
+                )
+                .map_err(|error| error.to_string())?;
+        }
         Ok(())
     }
 
+    /// Register (or refresh) a project root.
+    pub fn register_project(&self, id: &str, name: &str, root: &str) -> Result<(), String> {
+        self.connection
+            .execute(
+                "INSERT INTO projects (id, name, root, last_seen) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET name = ?2, root = ?3, last_seen = ?4",
+                params![id, name, root, now()],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// Sessions stored before project identity existed, for one legacy
+    /// project name. Returned only on explicit request.
+    pub fn list_legacy(&self, name: &str) -> Result<Vec<StoredSession>, String> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT id, project, title, model, created_at, updated_at
+                 FROM sessions WHERE project_id IS NULL AND project = ?1
+                 ORDER BY updated_at DESC, id DESC",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(params![name], |row| {
+                Ok(StoredSession {
+                    id: row.get(0)?,
+                    project: row.get(1)?,
+                    title: row.get(2)?,
+                    model: row.get(3)?,
+                    created_at: row.get(4)?,
+                    updated_at: row.get(5)?,
+                })
+            })
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
+    }
+
+    /// Explicitly adopt legacy sessions (by ID prefix) into a project. This is
+    /// the only way legacy history becomes visible again.
+    pub fn adopt_legacy(&self, id_prefix: &str, project_id: &str) -> Result<usize, String> {
+        if id_prefix.len() < 6 {
+            return Err(String::from("give at least 6 characters of a session id"));
+        }
+        let changed = self
+            .connection
+            .execute(
+                "UPDATE sessions SET project_id = ?2 WHERE project_id IS NULL AND id LIKE ?1",
+                params![format!("{id_prefix}%"), project_id],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(changed)
+    }
+
+    /// Create a session for a project. `project_id` is the stable workspace
+    /// identity; `name` is only the human-readable label.
     pub fn create_session(
         &self,
-        project: &str,
+        project_id: &str,
+        name: &str,
         title: &str,
         model: &str,
     ) -> Result<StoredSession, String> {
         let timestamp = now();
         let session = StoredSession {
             id: new_id("s"),
-            project: project.to_string(),
+            project: name.to_string(),
             title: title.to_string(),
             model: model.to_string(),
             created_at: timestamp,
@@ -217,15 +295,16 @@ impl SessionStore {
         };
         self.connection
             .execute(
-                "INSERT INTO sessions (id, project, title, model, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO sessions (id, project, title, model, created_at, updated_at, project_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     session.id,
                     session.project,
                     session.title,
                     session.model,
                     session.created_at,
-                    session.updated_at
+                    session.updated_at,
+                    project_id
                 ],
             )
             .map_err(|error| error.to_string())?;
@@ -282,17 +361,17 @@ impl SessionStore {
         Ok(message)
     }
 
-    /// Sessions for one project, newest first.
-    pub fn list_sessions(&self, project: &str) -> Result<Vec<StoredSession>, String> {
+    /// Sessions for one project identity, newest first.
+    pub fn list_sessions(&self, project_id: &str) -> Result<Vec<StoredSession>, String> {
         let mut statement = self
             .connection
             .prepare(
                 "SELECT id, project, title, model, created_at, updated_at
-                 FROM sessions WHERE project = ?1 ORDER BY updated_at DESC, id DESC",
+                 FROM sessions WHERE project_id = ?1 ORDER BY updated_at DESC, id DESC",
             )
             .map_err(|error| error.to_string())?;
         let rows = statement
-            .query_map(params![project], |row| {
+            .query_map(params![project_id], |row| {
                 Ok(StoredSession {
                     id: row.get(0)?,
                     project: row.get(1)?,
@@ -310,7 +389,7 @@ impl SessionStore {
     /// Case-insensitive title search within a project.
     pub fn search_sessions(
         &self,
-        project: &str,
+        project_id: &str,
         query: &str,
     ) -> Result<Vec<StoredSession>, String> {
         let pattern = format!("%{}%", query.to_lowercase());
@@ -319,12 +398,12 @@ impl SessionStore {
             .prepare(
                 "SELECT id, project, title, model, created_at, updated_at
                  FROM sessions
-                 WHERE project = ?1 AND lower(title) LIKE ?2
+                 WHERE project_id = ?1 AND lower(title) LIKE ?2
                  ORDER BY updated_at DESC, id DESC",
             )
             .map_err(|error| error.to_string())?;
         let rows = statement
-            .query_map(params![project, pattern], |row| {
+            .query_map(params![project_id, pattern], |row| {
                 Ok(StoredSession {
                     id: row.get(0)?,
                     project: row.get(1)?,
@@ -435,7 +514,7 @@ mod tests {
     fn sessions_round_trip_with_messages() {
         let mut store = store();
         let session = store
-            .create_session("recall", "First chat", "subq-savant-1.4")
+            .create_session("p-a", "recall", "First chat", "subq-savant-1.4")
             .unwrap();
         store
             .append_message(
@@ -474,7 +553,7 @@ mod tests {
     #[test]
     fn states_are_preserved() {
         let mut store = store();
-        let session = store.create_session("p", "t", "m").unwrap();
+        let session = store.create_session("p-x", "p", "t", "m").unwrap();
         for state in [
             MessageState::Completed,
             MessageState::Cancelled,
@@ -503,25 +582,72 @@ mod tests {
     #[test]
     fn projects_are_isolated_in_listing_and_search() {
         let store = store();
-        store.create_session("alpha", "Alpha chat", "m").unwrap();
-        store.create_session("beta", "Beta chat", "m").unwrap();
-        assert_eq!(store.list_sessions("alpha").unwrap().len(), 1);
-        assert_eq!(store.list_sessions("beta").unwrap()[0].title, "Beta chat");
-        assert!(store.search_sessions("alpha", "beta").unwrap().is_empty());
+        store
+            .create_session("p-alpha", "alpha", "Alpha chat", "m")
+            .unwrap();
+        store
+            .create_session("p-beta", "beta", "Beta chat", "m")
+            .unwrap();
+        assert_eq!(store.list_sessions("p-alpha").unwrap().len(), 1);
+        assert_eq!(store.list_sessions("p-beta").unwrap()[0].title, "Beta chat");
+        assert!(store.search_sessions("p-alpha", "beta").unwrap().is_empty());
+    }
+
+    #[test]
+    fn same_named_projects_never_share_history() {
+        let store = store();
+        store.create_session("p-one", "myapp", "One", "m").unwrap();
+        store.create_session("p-two", "myapp", "Two", "m").unwrap();
+        let one = store.list_sessions("p-one").unwrap();
+        let two = store.list_sessions("p-two").unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(two.len(), 1);
+        assert_eq!(one[0].title, "One");
+        assert_eq!(two[0].title, "Two");
+        assert_eq!(one[0].project, two[0].project, "same display label");
+    }
+
+    #[test]
+    fn projects_registry_records_one_root_per_identity() {
+        let store = store();
+        store
+            .register_project("p-a", "myapp", "/work/one/myapp")
+            .unwrap();
+        // Re-registering refreshes instead of duplicating.
+        store
+            .register_project("p-a", "myapp", "/work/one/myapp")
+            .unwrap();
+        store
+            .register_project("p-b", "myapp", "/work/two/myapp")
+            .unwrap();
+        let count: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        let root: String = store
+            .connection
+            .query_row("SELECT root FROM projects WHERE id = 'p-b'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(root, "/work/two/myapp");
     }
 
     #[test]
     fn search_is_case_insensitive() {
         let store = store();
-        store.create_session("p", "Fix CSV Export", "m").unwrap();
-        assert_eq!(store.search_sessions("p", "csv").unwrap().len(), 1);
-        assert_eq!(store.search_sessions("p", "nomatch").unwrap().len(), 0);
+        store
+            .create_session("p-csv", "p", "Fix CSV Export", "m")
+            .unwrap();
+        assert_eq!(store.search_sessions("p-csv", "csv").unwrap().len(), 1);
+        assert_eq!(store.search_sessions("p-csv", "nomatch").unwrap().len(), 0);
     }
 
     #[test]
     fn rename_and_delete() {
         let mut store = store();
-        let session = store.create_session("p", "old", "m").unwrap();
+        let session = store.create_session("p-r", "p", "old", "m").unwrap();
         store.rename_session(&session.id, "new name").unwrap();
         assert_eq!(
             store.get_session(&session.id).unwrap().unwrap().title,
@@ -564,7 +690,7 @@ mod tests {
     #[test]
     fn interrupted_write_leaves_previous_state() {
         let mut store = store();
-        let session = store.create_session("p", "t", "m").unwrap();
+        let session = store.create_session("p-x", "p", "t", "m").unwrap();
         store
             .append_message(
                 &session.id,
@@ -622,7 +748,9 @@ mod tests {
         let session_id;
         {
             let mut store = SessionStore::open(&path).expect("open");
-            let session = store.create_session("recall", "restart test", "m").unwrap();
+            let session = store
+                .create_session("p-restart", "recall", "restart test", "m")
+                .unwrap();
             session_id = session.id.clone();
             store
                 .append_message(
@@ -646,6 +774,44 @@ mod tests {
             assert_eq!(messages[0].content, "before restart");
         }
         std::fs::remove_file(&path).ok();
+    }
+    #[test]
+    fn legacy_history_migrates_without_leaking_into_any_project() {
+        let path = std::env::temp_dir().join(format!("recall-legacy-{}.db", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        // A v1 database, as written by the previous release.
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE sessions (id TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL,
+                        model TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                     CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                        turn INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
+                        state TEXT NOT NULL, usage_json TEXT, created_at INTEGER NOT NULL);
+                     INSERT INTO sessions VALUES ('s-old-1', 'myapp', 'old chat', 'm', 1, 1);
+                     PRAGMA user_version = 1;",
+                )
+                .unwrap();
+        }
+        let store = SessionStore::open(&path).expect("migrates");
+        assert_eq!(store.version().unwrap(), SCHEMA_VERSION);
+        // Never listed for a real project, even one with the same name.
+        assert!(store.list_sessions("p-anything").unwrap().is_empty());
+        let legacy = store.list_legacy("myapp").unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].title, "old chat");
+        // Adoption is explicit and prefix-based.
+        assert_eq!(store.adopt_legacy("s-old-", "p-mine").unwrap(), 1);
+        assert_eq!(store.list_sessions("p-mine").unwrap().len(), 1);
+        assert!(store.list_legacy("myapp").unwrap().is_empty());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn adoption_requires_a_meaningful_prefix() {
+        let store = store();
+        assert!(store.adopt_legacy("s", "p").is_err());
     }
     #[test]
     fn history_mode_parsing() {

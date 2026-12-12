@@ -9,7 +9,11 @@ pub struct Command {
     pub description: &'static str,
 }
 
-pub const COMMANDS: [Command; 14] = [
+pub const COMMANDS: [Command; 16] = [
+    Command {
+        name: "/legacy",
+        description: "Review or adopt pre-identity history",
+    },
     Command {
         name: "/chats",
         description: "Conversation history sidebar",
@@ -29,6 +33,10 @@ pub const COMMANDS: [Command; 14] = [
     Command {
         name: "/history",
         description: "Show or change history mode",
+    },
+    Command {
+        name: "/settings",
+        description: "Preferences: storage and motion",
     },
     Command {
         name: "/copy",
