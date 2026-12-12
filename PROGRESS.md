@@ -3,6 +3,24 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-12 · Interactive session, sign-in and cross-platform groundwork (PR #6)
+
+- **Status:** PR open for owner review on `feat/interactive-session`.
+- **Done:** bare `recall` enters an interactive session on a terminal (piped
+  input keeps the demo); `recall chat`; sign-in menu with hidden key prompt;
+  OS credential store with session-only fallback; `/login`, `/status`,
+  `/logout`, `/help`, `/clear`, `/quit`; free-form multi-turn chat with its own
+  history, cancellation, truncation and error handling; per-OS path
+  resolution; `recall support` matrix; macOS added to CI; ADR 0001 and 0002;
+  roadmap reconciled to the 14-phase plan.
+- **Evidence:** fmt, Clippy `-D warnings` and the workspace suite pass locally
+  (129 tests). Interactive dispatch is tested with injected streams; no
+  manual terminal run has been recorded yet.
+- **Blocked:** live chat and the first live smoke test need a SubQ key entered
+  by the owner; no key has been used in development.
+- **Next:** owner review, then project tools (list/search/read) on the merged
+  session.
+
 ## 2026-12-12 · Long-context comparison and durable recovery (PR #5)
 
 - **Status:** PR open for owner review on `feat/phase3-evidence-replay`.
