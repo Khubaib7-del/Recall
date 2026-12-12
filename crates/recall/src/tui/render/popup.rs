@@ -115,6 +115,17 @@ pub fn popup_rect(width: u16, anchor_y: u16, popup: &Popup) -> Rect {
     }
 }
 
+/// Popup geometry inside a conversation column: the column may start after a
+/// docked sidebar, so the horizontal offset is applied here, once, for both
+/// drawing and hit-testing.
+pub fn popup_rect_in(conversation: Rect, anchor_y: u16, popup: &Popup) -> Rect {
+    let rect = popup_rect(conversation.width, anchor_y, popup);
+    Rect {
+        x: rect.x + conversation.x,
+        ..rect
+    }
+}
+
 /// Which item row is under the pointer.
 pub fn item_at(rect: Rect, popup: &Popup, column: u16, row: u16) -> Option<usize> {
     if column < rect.x || column >= rect.x + rect.width || row < rect.y + 2 {

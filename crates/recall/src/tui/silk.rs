@@ -200,6 +200,13 @@ pub fn large(level: GraphicsLevel, width: usize, phase: Option<f32>) -> Vec<Line
     )
 }
 
+/// Rows the large mark occupies at `width`, independent of the graphics level.
+/// Layout uses it to reserve space without rendering.
+pub fn large_height(width: usize) -> usize {
+    let target_width = width.clamp(1, silk_data::LARGE_WIDTH);
+    (silk_data::LARGE_ROWS * target_width / silk_data::LARGE_WIDTH).max(1)
+}
+
 /// Small activity mark beside status text.
 pub fn small(level: GraphicsLevel, phase: Option<f32>) -> Vec<Line<'static>> {
     render(

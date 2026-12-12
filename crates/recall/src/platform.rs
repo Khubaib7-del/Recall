@@ -91,6 +91,11 @@ impl PlatformPaths {
     pub fn runs_dir(&self) -> PathBuf {
         self.data_dir.join("runs")
     }
+
+    /// Local conversation database.
+    pub fn history_db(&self) -> PathBuf {
+        self.data_dir.join("history.db")
+    }
 }
 
 /// Stable identity of a workspace directory.

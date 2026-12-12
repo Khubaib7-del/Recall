@@ -6,6 +6,7 @@ pub mod components;
 mod launch;
 mod offline;
 pub mod popup;
+pub mod preferences;
 pub mod sidebar;
 mod welcome;
 
@@ -43,6 +44,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut chat
         Screen::Chat => {
             chat::draw(frame, state, theme, cache);
             sidebar::draw(frame, state, theme);
+            preferences::draw(frame, state, theme, area);
         }
     }
 }

@@ -14,6 +14,7 @@ pub mod input;
 pub mod layout;
 pub mod markdown;
 pub mod masked;
+pub mod preferences;
 pub mod render;
 pub mod silk;
 pub mod silk_data;
@@ -36,14 +37,6 @@ use tokio::sync::watch;
 /// Bounded queue between workers and the UI. Senders await capacity, so no
 /// streamed text is ever dropped during normal backpressure.
 pub const EVENT_QUEUE: usize = 1024;
-
-/// Reduced motion is honored from the environment; a preferences screen will
-/// own it later.
-pub fn reduced_motion() -> bool {
-    std::env::var("RECALL_REDUCED_MOTION")
-        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
 
 /// Map the credential service's status to what the header may claim.
 pub fn connection_from(auth: &AuthState) -> app::ConnectionView {
@@ -296,11 +289,11 @@ fn execute(
             }
         }
         Effect::RefreshSessions { query } => {
-            let project = state.project.clone();
+            let project_id = state.project_id.clone();
             let result = if query.trim().is_empty() {
-                store.list_sessions(&project)
+                store.list_sessions(&project_id)
             } else {
-                store.search_sessions(&project, query.trim())
+                store.search_sessions(&project_id, query.trim())
             };
             match result {
                 Ok(sessions) => {
@@ -314,6 +307,7 @@ fn execute(
             Ok(messages) => match store.get_session(&id) {
                 Ok(Some(session)) => {
                     state.sidebar_open = false;
+                    state.composer_focused = true;
                     for effect in
                         app::reduce(state, AppEvent::SessionRestored { session, messages })
                     {
@@ -345,7 +339,7 @@ fn execute(
                         .last_model
                         .clone()
                         .unwrap_or_else(|| crate::provider::DEFAULT_MODEL.to_string());
-                    match store.create_session(&state.project_id.clone(), &project, title, &model) {
+                    match store.create_session(&state.project_id, &project, title, &model) {
                         Ok(session) => {
                             let id = session.id.clone();
                             state.active_session = Some(session);
@@ -426,6 +420,51 @@ fn execute(
                 Err(error) => state.notice = Some(format!("history error: {error}")),
             }
         }
+        Effect::SetHistoryMode(mode) => {
+            if mode == state.history_mode {
+                return;
+            }
+            let opened = match mode {
+                HistoryMode::Local => {
+                    let path = crate::platform::PlatformPaths::resolve().history_db();
+                    SessionStore::open(&path)
+                }
+                HistoryMode::SessionOnly => SessionStore::in_memory(),
+            };
+            match opened {
+                Ok(new_store) => {
+                    *store = new_store;
+                    state.history_mode = mode;
+                    state.sessions.clear();
+                    state.sidebar_selected = 0;
+                    state.sidebar_scroll = 0;
+                    state.sidebar_hover = None;
+                    register_current_project(state, store);
+                    state.notice = Some(match mode {
+                        HistoryMode::Local => {
+                            String::from("History: saved locally on this machine.")
+                        }
+                        HistoryMode::SessionOnly => String::from(
+                            "History: session only. Nothing new is written to disk; saved conversations remain on disk.",
+                        ),
+                    });
+                }
+                Err(error) => {
+                    state.notice = Some(format!(
+                        "history unavailable ({error}); keeping {}",
+                        state.history_mode.label()
+                    ));
+                }
+            }
+        }
+        Effect::SetReducedMotion(enabled) => {
+            state.reduced_motion = enabled;
+            state.notice = Some(format!(
+                "Reduced motion {}.",
+                if enabled { "on" } else { "off" }
+            ));
+        }
+        Effect::SavePreferences => persist_preferences(state),
         Effect::Logout => {
             if let Err(error) = auth.logout() {
                 state.notice = Some(format!("logout error: {error}"));
@@ -435,6 +474,35 @@ fn execute(
                 ));
             }
             state.connection = connection_from(auth);
+        }
+    }
+}
+
+/// Record which workspace root owns the current project id. Best effort:
+/// the registry is informational and never required to chat.
+fn register_current_project(state: &AppState, store: &SessionStore) {
+    if state.project_root.is_empty() {
+        return;
+    }
+    let _ = store.register_project(&state.project_id, &state.project, &state.project_root);
+}
+
+/// Save the current preferences. A failure is reported, never fatal: a
+/// read-only config directory must not end the session.
+fn persist_preferences(state: &mut AppState) {
+    let current = preferences::Preferences {
+        reduced_motion: state.reduced_motion,
+        history: state.history_mode,
+    };
+    if let Err(error) = current.save(&preferences::Preferences::path()) {
+        let note = format!("preference not saved: {error}");
+        match &mut state.notice {
+            Some(notice) => {
+                notice.push_str(" (");
+                notice.push_str(&note);
+                notice.push(')');
+            }
+            None => state.notice = Some(note),
         }
     }
 }
@@ -480,7 +548,10 @@ pub fn run(theme: Theme) -> io::Result<()> {
     let (guard, mut terminal) = terminal::enter_terminal()?;
     let size = terminal.size()?;
     let mut auth = AuthState::resolve();
-    let mut state = AppState::new(reduced_motion(), size.width, size.height);
+    // Saved preferences, overridden by explicit environment values.
+    let preferences = preferences::Preferences::resolve();
+    let mut state = AppState::new(preferences.reduced_motion, size.width, size.height);
+    state.history_mode = preferences.history;
     state.connection = connection_from(&auth);
     state.credential_store_label = auth.store_label().to_string();
     state.branch = current_branch();
@@ -489,6 +560,7 @@ pub fn run(theme: Theme) -> io::Result<()> {
     );
     state.project = identity.name;
     state.project_id = identity.id;
+    state.project_root = identity.root;
     // Workspace-first: an existing credential opens chat directly.
     if auth.key().is_some() {
         app::enter_chat(&mut state);
@@ -502,10 +574,10 @@ pub fn run(theme: Theme) -> io::Result<()> {
     // conversation text touches disk.
     let mut store = match state.history_mode {
         HistoryMode::Local => {
-            let path = crate::platform::PlatformPaths::resolve()
-                .data_dir
-                .join("history.db");
+            let path = crate::platform::PlatformPaths::resolve().history_db();
             SessionStore::open(&path).unwrap_or_else(|error| {
+                // Never claim local persistence when the disk store failed.
+                state.history_mode = HistoryMode::SessionOnly;
                 state.notice = Some(format!(
                     "history unavailable ({error}); continuing session-only"
                 ));
@@ -514,6 +586,7 @@ pub fn run(theme: Theme) -> io::Result<()> {
         }
         HistoryMode::SessionOnly => SessionStore::in_memory().expect("in-memory store"),
     };
+    register_current_project(&state, &store);
     let result = event_loop(
         &mut terminal,
         &mut state,
@@ -655,6 +728,63 @@ mod tests {
             &mut SessionStore::in_memory().expect("store"),
         );
         assert!(state.should_quit);
+    }
+
+    #[test]
+    fn session_refresh_is_scoped_by_identity_not_name() {
+        let mut state = AppState::new(true, 100, 30);
+        state.project = String::from("myapp");
+        state.project_id = String::from("p-one");
+        let mut auth = AuthState::with_fake(FakeStore::default(), None);
+        let (mut worker, _receiver) = worker_with("http://127.0.0.1:1/v1/chat/completions");
+        let mut store = SessionStore::in_memory().expect("store");
+        store.create_session("p-one", "myapp", "Mine", "m").unwrap();
+        store
+            .create_session("p-two", "myapp", "Theirs", "m")
+            .unwrap();
+        let mut refresh = |state: &mut AppState, store: &mut SessionStore| {
+            execute(
+                Effect::RefreshSessions {
+                    query: String::new(),
+                },
+                state,
+                &mut auth,
+                &mut worker,
+                &mut clipboard(),
+                store,
+            );
+        };
+        refresh(&mut state, &mut store);
+        assert_eq!(state.sessions.len(), 1);
+        assert_eq!(state.sessions[0].title, "Mine");
+        state.project_id = String::from("p-two");
+        refresh(&mut state, &mut store);
+        assert_eq!(state.sessions.len(), 1);
+        assert_eq!(state.sessions[0].title, "Theirs");
+    }
+
+    #[test]
+    fn switching_history_mode_swaps_the_store() {
+        use crate::session_store::HistoryMode;
+        let mut state = AppState::new(true, 100, 30);
+        state.history_mode = HistoryMode::Local;
+        let mut auth = AuthState::with_fake(FakeStore::default(), None);
+        let (mut worker, _receiver) = worker_with("http://127.0.0.1:1/v1/chat/completions");
+        let mut store = SessionStore::in_memory().expect("store");
+        execute(
+            Effect::SetHistoryMode(HistoryMode::SessionOnly),
+            &mut state,
+            &mut auth,
+            &mut worker,
+            &mut clipboard(),
+            &mut store,
+        );
+        assert_eq!(state.history_mode, HistoryMode::SessionOnly);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("session only"));
     }
 
     #[test]

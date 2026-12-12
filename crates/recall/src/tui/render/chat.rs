@@ -317,9 +317,12 @@ fn split_at_column(text: &str, column: usize) -> (String, String) {
     (text[..split].to_string(), text[split..].to_string())
 }
 
-fn draw_composer(frame: &mut Frame, state: &AppState, theme: &Theme, composer_rows: u16) {
-    let area = frame.area();
-    let rect = layout::chat_composer_rect(area.width, area.height, composer_rows - 2);
+fn draw_composer_at(
+    frame: &mut Frame,
+    state: &AppState,
+    theme: &Theme,
+    rect: ratatui::layout::Rect,
+) {
     let border = if state.palette_open {
         theme.iris
     } else {
@@ -355,26 +358,9 @@ fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
 /// composer directly beneath - one cohesive block, not a logo floating far
 /// above an input field.
 fn draw_home(frame: &mut Frame, state: &AppState, theme: &Theme, level: GraphicsLevel, area: Rect) {
-    let mark = silk::large(level, 30, None);
-    let mark_height = mark.len() as u16;
-    let composer_rows = layout::composer_rows(state.composer.lines().len() as u16);
-    let block_height = mark_height + 4 + composer_rows + 2;
-    let top = area.height.saturating_sub(block_height) / 2;
-
-    let mark_area = Rect {
-        x: area.width.saturating_sub(30) / 2,
-        y: top,
-        width: 30.min(area.width),
-        height: mark_height,
-    };
-    frame.render_widget(Paragraph::new(mark), mark_area);
-
-    let text_area = Rect {
-        x: area.x,
-        y: top + mark_height,
-        width: area.width,
-        height: 3,
-    };
+    let home = layout::home_layout(area, state.composer.lines().len() as u16);
+    let mark = silk::large(level, layout::HOME_MARK_WIDTH as usize, None);
+    frame.render_widget(Paragraph::new(mark), home.mark);
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(
@@ -393,23 +379,16 @@ fn draw_home(frame: &mut Frame, state: &AppState, theme: &Theme, level: Graphics
             )),
         ])
         .alignment(Alignment::Center),
-        text_area,
+        home.text,
     );
-
-    draw_composer(frame, state, theme, composer_rows);
-    let hint_area = Rect {
-        x: area.x,
-        y: area.height.saturating_sub(1),
-        width: area.width,
-        height: 1,
-    };
+    draw_composer_at(frame, state, theme, home.composer);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             "/ commands · Ctrl+K palette · type to begin",
             Style::default().fg(theme.muted),
         )))
         .alignment(Alignment::Center),
-        hint_area,
+        home.hint,
     );
 }
 
@@ -417,12 +396,11 @@ fn draw_conversation(
     frame: &mut Frame,
     state: &AppState,
     theme: &Theme,
-    area: Rect,
+    rects: layout::WorkspaceRects,
     cache: &mut TranscriptCache,
     _level: GraphicsLevel,
 ) {
-    let composer_rows = layout::composer_rows(state.composer.lines().len() as u16);
-    let transcript_rect = layout::chat_transcript_rect(area.width, area.height, composer_rows - 2);
+    let transcript_rect = rects.transcript;
     let reading = (transcript_rect.width.saturating_sub(6)).min(MAX_READING_WIDTH) as usize;
     let left = (transcript_rect.width - reading as u16) / 2;
 
@@ -564,7 +542,6 @@ fn draw_conversation(
 
     // Jump-to-latest appears only when the user scrolled away.
     if !state.follow_tail {
-        let rect = layout::jump_button_rect(area.width, area.height, composer_rows - 2);
         frame.render_widget(
             Paragraph::new(Span::styled(
                 " ↓ latest  ",
@@ -573,49 +550,40 @@ fn draw_conversation(
                     .bg(theme.peach)
                     .add_modifier(Modifier::BOLD),
             )),
-            rect,
+            layout::jump_button_in(rects.transcript),
         );
     }
 
     if let Some(activity) = activity_line(state, theme) {
-        frame.render_widget(
-            Paragraph::new(activity),
-            layout::chat_status_rect(area.width, area.height, composer_rows - 2),
-        );
+        frame.render_widget(Paragraph::new(activity), rects.status);
     }
-    draw_composer(frame, state, theme, composer_rows);
-    frame.render_widget(
-        Paragraph::new(footer_line(state, theme)),
-        layout::chat_footer_rect(area.width, area.height),
-    );
+    draw_composer_at(frame, state, theme, rects.composer);
+    frame.render_widget(Paragraph::new(footer_line(state, theme)), rects.footer);
 }
 
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut TranscriptCache) {
-    // The conversation lays itself out in whatever remains after the sidebar.
-    let area = crate::tui::render::sidebar::conversation_area(state, frame.area());
+    // One geometry for rendering and hit-testing: a docked sidebar shrinks the
+    // conversation column, an overlay drawer floats above it.
+    let rects = layout::workspace(
+        frame.area().width,
+        frame.area().height,
+        state.sidebar_open,
+        state.sidebar_docked(),
+        state.composer.lines().len() as u16,
+    );
     let level = GraphicsLevel::from_env(theme).unwrap_or(GraphicsLevel::Mono);
-    let composer_rows = layout::composer_rows(state.composer.lines().len() as u16);
     let home = state.transcript.is_empty() && state.composer.is_empty();
 
-    frame.render_widget(
-        Paragraph::new(header_line(state, theme)),
-        Rect {
-            x: 0,
-            y: 0,
-            width: area.width,
-            height: 1,
-        },
-    );
+    frame.render_widget(Paragraph::new(header_line(state, theme)), rects.header);
 
     if home {
-        draw_home(frame, state, theme, level, area);
+        draw_home(frame, state, theme, level, rects.conversation);
     } else {
-        draw_conversation(frame, state, theme, area, cache, level);
+        draw_conversation(frame, state, theme, rects, cache, level);
     }
 
     if let Some(popup) = popup_from_state(state) {
-        let anchor = layout::chat_composer_rect(area.width, area.height, composer_rows - 2).y;
-        let rect = popup::popup_rect(area.width, anchor, &popup);
+        let rect = popup::popup_rect_in(rects.conversation, rects.composer.y, &popup);
         popup::draw(frame, &popup, rect, theme);
     }
 }
@@ -937,6 +905,58 @@ mod tests {
             .chunks(width as usize)
             .map(|row| row.to_vec())
             .collect()
+    }
+
+    fn render_rows(state: &AppState, width: u16, height: u16) -> Vec<String> {
+        buffer_rows(state, width, height)
+            .iter()
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn home_composer_sits_directly_under_the_branding() {
+        let rows = render_rows(&chat_state(), 100, 30);
+        let tagline = rows
+            .iter()
+            .position(|row| row.contains("A coding agent with project memory"))
+            .expect("tagline");
+        let border = rows
+            .iter()
+            .enumerate()
+            .skip(tagline)
+            .find(|(_, row)| row.contains('┌'))
+            .map(|(index, _)| index)
+            .expect("composer border");
+        assert!(
+            border <= tagline + 2,
+            "composer begins right under the branding (tagline {tagline}, border {border})"
+        );
+        assert!(
+            rows[border..].iter().any(|row| row.contains('└')),
+            "composer is fully visible"
+        );
+    }
+
+    #[test]
+    fn docked_sidebar_keeps_the_conversation_inside_its_column() {
+        let mut state = chat_state();
+        state.width = 140;
+        state.height = 40;
+        state.sidebar_open = true;
+        state
+            .transcript
+            .push(TranscriptEntry::new(ChatRole::User, "COLUMN CHECK"));
+        let rows = render_rows(&state, 140, 40);
+        let sidebar_width = state.workspace_rects().sidebar.width as usize;
+        assert!(rows.iter().any(|row| row.contains("COLUMN CHECK")));
+        for row in &rows {
+            let left: String = row.chars().take(sidebar_width).collect();
+            assert!(
+                !left.contains("COLUMN"),
+                "conversation crosses into the sidebar: {left:?}"
+            );
+        }
     }
 
     #[test]

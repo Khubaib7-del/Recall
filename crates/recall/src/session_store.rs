@@ -594,6 +594,47 @@ mod tests {
     }
 
     #[test]
+    fn same_named_projects_never_share_history() {
+        let store = store();
+        store.create_session("p-one", "myapp", "One", "m").unwrap();
+        store.create_session("p-two", "myapp", "Two", "m").unwrap();
+        let one = store.list_sessions("p-one").unwrap();
+        let two = store.list_sessions("p-two").unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(two.len(), 1);
+        assert_eq!(one[0].title, "One");
+        assert_eq!(two[0].title, "Two");
+        assert_eq!(one[0].project, two[0].project, "same display label");
+    }
+
+    #[test]
+    fn projects_registry_records_one_root_per_identity() {
+        let store = store();
+        store
+            .register_project("p-a", "myapp", "/work/one/myapp")
+            .unwrap();
+        // Re-registering refreshes instead of duplicating.
+        store
+            .register_project("p-a", "myapp", "/work/one/myapp")
+            .unwrap();
+        store
+            .register_project("p-b", "myapp", "/work/two/myapp")
+            .unwrap();
+        let count: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        let root: String = store
+            .connection
+            .query_row("SELECT root FROM projects WHERE id = 'p-b'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(root, "/work/two/myapp");
+    }
+
+    #[test]
     fn search_is_case_insensitive() {
         let store = store();
         store

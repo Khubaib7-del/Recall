@@ -348,6 +348,58 @@ fn composer_box(conversation: Rect, composer_lines: u16) -> Rect {
     }
 }
 
+/// Width of the large silk mark on the empty-state home screen.
+pub const HOME_MARK_WIDTH: u16 = 30;
+
+/// The empty-state home composition: mark, wordmark block, composer and hint
+/// as one vertically centered group. Rendering and mouse hit-testing both use
+/// this so the composer sits with the branding, not at the bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HomeLayout {
+    pub mark: Rect,
+    pub text: Rect,
+    pub composer: Rect,
+    pub hint: Rect,
+}
+
+pub fn home_layout(area: Rect, composer_lines: u16) -> HomeLayout {
+    let mark_height = crate::tui::silk::large_height(HOME_MARK_WIDTH as usize) as u16;
+    let rows = composer_rows(composer_lines);
+    // mark, three text rows, a gap, the composer and two rows of breathing room.
+    let block_height = mark_height + 4 + rows + 2;
+    let top = area.y + area.height.saturating_sub(block_height) / 2;
+    let mark_width = HOME_MARK_WIDTH.min(area.width);
+    let mark = Rect {
+        x: area.x + area.width.saturating_sub(HOME_MARK_WIDTH) / 2,
+        y: top,
+        width: mark_width,
+        height: mark_height,
+    };
+    let text = Rect {
+        x: area.x,
+        y: top + mark_height,
+        width: area.width,
+        height: 3,
+    };
+    HomeLayout {
+        mark,
+        text,
+        composer: Rect {
+            x: area.x,
+            // Keep the hint row free even in a short terminal.
+            y: (text.y + text.height + 1).min(area.y + area.height.saturating_sub(rows + 1)),
+            width: area.width,
+            height: rows,
+        },
+        hint: Rect {
+            x: area.x,
+            y: area.y + area.height.saturating_sub(1),
+            width: area.width,
+            height: 1,
+        },
+    }
+}
+
 /// Composer grows with content up to this many rows.
 pub const COMPOSER_MAX_ROWS: u16 = 5;
 
@@ -356,45 +408,22 @@ pub fn composer_rows(lines: u16) -> u16 {
     lines.clamp(1, COMPOSER_MAX_ROWS) + 2
 }
 
-/// Transcript area: below the header, above the status, composer and footer.
+/// Transcript area without a sidebar. Delegates to [`workspace`] so there is
+/// exactly one layout implementation.
 pub fn chat_transcript_rect(width: u16, height: u16, composer_lines: u16) -> Rect {
-    let composer = composer_rows(composer_lines);
-    let bottom = 1 + composer + 2; // footer + composer + status + gap
-    Rect {
-        x: 0,
-        y: 1,
-        width,
-        height: height.saturating_sub(1 + bottom.saturating_sub(1)),
-    }
+    workspace(width, height, false, false, composer_lines).transcript
 }
 
 pub fn chat_status_rect(width: u16, height: u16, composer_lines: u16) -> Rect {
-    let composer = composer_rows(composer_lines);
-    Rect {
-        x: 0,
-        y: height.saturating_sub(composer + 2),
-        width,
-        height: 1,
-    }
+    workspace(width, height, false, false, composer_lines).status
 }
 
 pub fn chat_composer_rect(width: u16, height: u16, composer_lines: u16) -> Rect {
-    let composer = composer_rows(composer_lines);
-    Rect {
-        x: 0,
-        y: height.saturating_sub(composer + 1),
-        width,
-        height: composer,
-    }
+    workspace(width, height, false, false, composer_lines).composer
 }
 
 pub fn chat_footer_rect(width: u16, height: u16) -> Rect {
-    Rect {
-        x: 0,
-        y: height.saturating_sub(1),
-        width,
-        height: 1,
-    }
+    workspace(width, height, false, false, 0).footer
 }
 
 /// Palette overlay, centered, one row per command plus a query row.
@@ -423,20 +452,57 @@ pub fn palette_row_at(width: u16, height: u16, rows: u16, column: u16, row: u16)
     }
 }
 
-/// Clickable "jump to latest" control at the bottom-right of the transcript.
-pub fn jump_button_rect(width: u16, height: u16, composer_lines: u16) -> Rect {
-    let transcript = chat_transcript_rect(width, height, composer_lines);
+/// Clickable "jump to latest" control at the bottom-right of a transcript.
+pub fn jump_button_in(transcript: Rect) -> Rect {
     Rect {
-        x: width.saturating_sub(13),
+        x: transcript.x + transcript.width.saturating_sub(13),
         y: transcript.y + transcript.height.saturating_sub(1),
         width: 12,
         height: 1,
     }
 }
 
-pub fn jump_button_at(width: u16, height: u16, composer_lines: u16, column: u16, row: u16) -> bool {
-    let rect = jump_button_rect(width, height, composer_lines);
+pub fn jump_button_at_in(transcript: Rect, column: u16, row: u16) -> bool {
+    let rect = jump_button_in(transcript);
     column >= rect.x && column < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
+}
+
+pub fn jump_button_rect(width: u16, height: u16, composer_lines: u16) -> Rect {
+    jump_button_in(workspace(width, height, false, false, composer_lines).transcript)
+}
+
+pub fn jump_button_at(width: u16, height: u16, composer_lines: u16, column: u16, row: u16) -> bool {
+    jump_button_at_in(
+        workspace(width, height, false, false, composer_lines).transcript,
+        column,
+        row,
+    )
+}
+
+/// Preferences overlay: centered panel, one row per preference.
+pub const PREFERENCES_WIDTH: u16 = 54;
+
+pub fn preferences_rect(area: Rect, rows: u16) -> Rect {
+    let box_width = PREFERENCES_WIDTH.min(area.width.saturating_sub(4));
+    let box_height = (rows + 3).min(area.height.saturating_sub(2));
+    Rect {
+        x: area.x + area.width.saturating_sub(box_width) / 2,
+        y: area.y + area.height.saturating_sub(box_height) / 2,
+        width: box_width,
+        height: box_height,
+    }
+}
+
+/// Preference row under the pointer, inside the border.
+pub fn preferences_row_at(area: Rect, rows: u16, column: u16, row: u16) -> Option<usize> {
+    let rect = preferences_rect(area, rows);
+    if column < rect.x + 1 || column >= rect.x + rect.width.saturating_sub(1) {
+        return None;
+    }
+    if row < rect.y + 1 || row >= rect.y + 1 + rows {
+        return None;
+    }
+    Some((row - rect.y - 1) as usize)
 }
 
 /// Autocomplete popup sits directly above the composer.
@@ -554,5 +620,78 @@ mod tests {
         let open = offline_layout(100, 30, true);
         assert_eq!(open.details_button.y, 27);
         assert!(open.details.height > closed.details.height);
+    }
+
+    #[test]
+    fn workspace_docked_sidebar_shifts_every_conversation_rect() {
+        let rects = workspace(140, 40, true, true, 1);
+        assert_eq!(rects.sidebar.width, SIDEBAR_WIDTH);
+        assert_eq!(rects.conversation.x, SIDEBAR_WIDTH);
+        for part in [
+            rects.header,
+            rects.transcript,
+            rects.status,
+            rects.composer,
+            rects.footer,
+        ] {
+            assert_eq!(part.x, SIDEBAR_WIDTH, "part crosses into the sidebar");
+            assert!(part.x + part.width <= 140);
+        }
+        assert_eq!(rects.conversation.width, 140 - SIDEBAR_WIDTH);
+    }
+
+    #[test]
+    fn workspace_overlay_keeps_the_conversation_full_width() {
+        let rects = workspace(80, 24, true, false, 1);
+        assert_eq!(rects.conversation.x, 0);
+        assert_eq!(rects.conversation.width, 80);
+        assert_eq!(rects.sidebar.width, 30);
+    }
+
+    #[test]
+    fn workspace_never_overlaps_the_docked_sidebar() {
+        let rects = workspace(100, 30, true, true, 3);
+        for part in [
+            rects.header,
+            rects.transcript,
+            rects.status,
+            rects.composer,
+            rects.footer,
+        ] {
+            assert!(
+                part.x >= rects.sidebar.x + rects.sidebar.width,
+                "overlap at {part:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_ignores_the_sidebar_when_it_is_closed() {
+        assert_eq!(
+            workspace(100, 30, false, false, 1),
+            workspace(100, 30, false, true, 1)
+        );
+    }
+
+    #[test]
+    fn home_composer_follows_the_branding_block() {
+        let area = Rect::new(0, 0, 100, 30);
+        let home = home_layout(area, 1);
+        assert!(home.mark.y + home.mark.height <= home.text.y);
+        assert_eq!(home.composer.y, home.text.y + home.text.height + 1);
+        assert!(home.composer.y + home.composer.height <= home.hint.y);
+        assert_eq!(home.composer.width, area.width);
+    }
+
+    #[test]
+    fn home_composer_stays_on_screen_in_a_short_terminal() {
+        for height in [18u16, 19, 24, 40] {
+            let area = Rect::new(0, 0, 61, height);
+            let home = home_layout(area, 1);
+            assert!(
+                home.composer.y + home.composer.height <= home.hint.y,
+                "composer overlaps the hint at {height}"
+            );
+        }
     }
 }

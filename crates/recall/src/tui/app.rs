@@ -363,6 +363,12 @@ pub enum Effect {
         prefix: String,
         project_id: String,
     },
+    /// Switch where conversation history is stored.
+    SetHistoryMode(crate::session_store::HistoryMode),
+    /// Turn animation on or off.
+    SetReducedMotion(bool),
+    /// Write the current preferences to the user's config directory.
+    SavePreferences,
 }
 
 /// Focusable controls on the authentication screen, in tab order.
@@ -499,6 +505,8 @@ pub struct AppState {
     pub project: String,
     /// Stable workspace identity (normalized root digest), not just a name.
     pub project_id: String,
+    /// Normalized workspace root, for display and the project registry.
+    pub project_root: String,
     pub branch: Option<String>,
     /// Where the offline screen returns to.
     pub offline_return: Screen,
@@ -514,12 +522,23 @@ pub struct AppState {
     pub sidebar_search: TextBuffer,
     pub sidebar_hover: Option<usize>,
     pub sidebar_mode: SidebarMode,
+    /// Session being renamed, fixed when rename mode opens so editing the
+    /// title cannot change which session is renamed.
+    pub sidebar_rename_id: Option<String>,
+    /// Keyboard focus: the sidebar captures keys while it is open unless the
+    /// user clicked back into the composer.
+    pub composer_focused: bool,
     pub active_session: Option<crate::session_store::StoredSession>,
     /// Draft text set aside when switching conversations.
     pub parked_draft: Option<String>,
     /// Incremented whenever the conversation identity changes (session
     /// switch, /new, /clear). The render cache resets on a change.
     pub conversation_generation: u64,
+
+    // ---- Preferences overlay ----
+    pub preferences_open: bool,
+    pub preferences_selected: usize,
+    pub preferences_hover: Option<usize>,
 }
 
 /// What the sidebar is doing with keyboard input.
@@ -587,6 +606,7 @@ impl AppState {
                 })
                 .unwrap_or_else(|| String::from(".")),
             project_id: String::from("p-local"),
+            project_root: String::new(),
             branch: None,
             offline_return: Screen::Welcome,
             auth_return: Screen::Welcome,
@@ -598,9 +618,14 @@ impl AppState {
             sidebar_search: TextBuffer::new(),
             sidebar_hover: None,
             sidebar_mode: SidebarMode::Browse,
+            sidebar_rename_id: None,
+            composer_focused: true,
             active_session: None,
             parked_draft: None,
             conversation_generation: 0,
+            preferences_open: false,
+            preferences_selected: 0,
+            preferences_hover: None,
         }
     }
 
@@ -609,9 +634,41 @@ impl AppState {
         self.width >= 100
     }
 
-    /// Sessions after applying the sidebar search filter.
+    /// One geometry for rendering and hit-testing.
+    pub fn workspace_rects(&self) -> layout::WorkspaceRects {
+        layout::workspace(
+            self.width,
+            self.height,
+            self.sidebar_open,
+            self.sidebar_docked(),
+            self.composer.lines().len() as u16,
+        )
+    }
+
+    /// Whether the empty-state home composition is showing.
+    pub fn at_home(&self) -> bool {
+        self.transcript.is_empty() && self.composer.is_empty()
+    }
+
+    /// The composer rectangle in the current state: part of the home
+    /// composition when empty, docked at the bottom otherwise.
+    pub fn composer_rect(&self) -> ratatui::layout::Rect {
+        let rects = self.workspace_rects();
+        if self.at_home() {
+            layout::home_layout(rects.conversation, self.composer.lines().len() as u16).composer
+        } else {
+            rects.composer
+        }
+    }
+
+    /// Sessions after applying the sidebar search filter. While renaming,
+    /// the buffer holds the new title, so it must not filter the list.
     pub fn filtered_sessions(&self) -> Vec<&crate::session_store::StoredSession> {
-        let query = self.sidebar_search.trimmed().to_lowercase();
+        let query = if self.sidebar_mode == SidebarMode::Rename {
+            String::new()
+        } else {
+            self.sidebar_search.trimmed().to_lowercase()
+        };
         self.sessions
             .iter()
             .filter(|session| query.is_empty() || session.title.to_lowercase().contains(&query))
@@ -725,6 +782,9 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
         AppEvent::Resize { width, height } => {
             state.width = width;
             state.height = height;
+            if state.sidebar_open {
+                keep_sidebar_selection_visible(state);
+            }
             Vec::new()
         }
         AppEvent::Tick { elapsed_ms } => {
@@ -749,6 +809,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     state.auth_input.insert(&text);
                     state.auth_error = None;
                 }
+                Screen::Chat if state.preferences_open => {}
                 Screen::Chat if state.palette_open => state.palette_query.insert(&text),
                 Screen::Chat => state.composer.insert(&text),
                 _ => {}
@@ -756,7 +817,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             Vec::new()
         }
         AppEvent::MouseDrag { column, row } => {
-            if state.screen == Screen::Chat {
+            if state.screen == Screen::Chat && !state.preferences_open {
                 composer_pointer(state, column, row, true);
             }
             Vec::new()
@@ -769,6 +830,20 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                 Screen::Auth => {
                     state.auth_hover =
                         layout::auth_control_at(state.width, state.height, column, row)
+                }
+                Screen::Chat => {
+                    if state.preferences_open {
+                        let rects = state.workspace_rects();
+                        state.preferences_hover = layout::preferences_row_at(
+                            rects.conversation,
+                            crate::tui::render::preferences::ROWS,
+                            column,
+                            row,
+                        );
+                    } else if state.sidebar_open {
+                        state.sidebar_hover =
+                            crate::tui::render::sidebar::session_row_at(state, column, row);
+                    }
                 }
                 _ => {}
             }
@@ -820,34 +895,72 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     Vec::new()
                 }
                 Screen::Chat => {
+                    if state.preferences_open {
+                        let rects = state.workspace_rects();
+                        return match layout::preferences_row_at(
+                            rects.conversation,
+                            crate::tui::render::preferences::ROWS,
+                            column,
+                            row,
+                        ) {
+                            Some(index) => {
+                                state.preferences_selected = index;
+                                toggle_preference(state)
+                            }
+                            None => {
+                                state.preferences_open = false;
+                                Vec::new()
+                            }
+                        };
+                    }
+                    if state.sidebar_open {
+                        let sidebar = state.workspace_rects().sidebar;
+                        let inside_sidebar = column >= sidebar.x
+                            && column < sidebar.x + sidebar.width
+                            && row >= sidebar.y
+                            && row < sidebar.y + sidebar.height;
+                        if inside_sidebar {
+                            state.composer_focused = false;
+                            if let Some(index) =
+                                crate::tui::render::sidebar::session_row_at(state, column, row)
+                            {
+                                state.sidebar_selected = index;
+                                return open_selected_session(state);
+                            }
+                            return Vec::new();
+                        }
+                        // An overlay drawer closes when the pointer acts elsewhere.
+                        if !state.sidebar_docked() {
+                            state.sidebar_open = false;
+                            state.composer_focused = true;
+                        }
+                    }
                     if composer_pointer(state, column, row, false) {
+                        state.composer_focused = true;
                         return Vec::new();
                     }
-                    if layout::jump_button_at(
-                        state.width,
-                        state.height,
-                        state.composer.lines().len() as u16,
-                        column,
-                        row,
-                    ) {
+                    let rects = state.workspace_rects();
+                    if layout::jump_button_at_in(rects.transcript, column, row) {
                         state.follow_tail = true;
                         state.scroll_top = state.max_scroll;
                         return Vec::new();
                     }
                     if state.palette_open {
-                        let matches = palette_matches(state);
-                        if let Some(index) = layout::palette_row_at(
-                            state.width,
-                            state.height,
-                            matches.len() as u16,
-                            column,
-                            row,
-                        ) {
-                            state.palette_selected = index;
-                            if let Some(command) = matches.get(index) {
-                                let name = command.name.to_string();
-                                state.palette_open = false;
-                                return execute_command(state, &name);
+                        if let Some(popup) = crate::tui::render::chat::popup_from_state(state) {
+                            let rect = crate::tui::render::popup::popup_rect_in(
+                                rects.conversation,
+                                rects.composer.y,
+                                &popup,
+                            );
+                            if let Some(index) =
+                                crate::tui::render::popup::item_at(rect, &popup, column, row)
+                            {
+                                state.palette_selected = index;
+                                if let Some(command) = popup.items.get(index) {
+                                    let name = command.label.clone();
+                                    state.palette_open = false;
+                                    return execute_command(state, &name);
+                                }
                             }
                         }
                     }
@@ -886,9 +999,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
         }
         AppEvent::SessionsLoaded(sessions) => {
             state.sessions = sessions;
-            state.sidebar_selected = state
-                .sidebar_selected
-                .min(state.sessions.len().saturating_sub(1));
+            normalize_sidebar(state);
             Vec::new()
         }
         AppEvent::SessionRestored { session, messages } => {
@@ -1050,6 +1161,9 @@ fn activate_welcome(state: &mut AppState, index: usize) -> Vec<Effect> {
 /// controls; the composer scrolls the draft; the sidebar scrolls its list;
 /// everything else scrolls the transcript.
 fn route_wheel(state: &mut AppState, column: u16, row: u16, up: bool) {
+    if state.preferences_open {
+        return;
+    }
     let inside = |rect: ratatui::layout::Rect| {
         column >= rect.x
             && column < rect.x + rect.width
@@ -1068,21 +1182,18 @@ fn route_wheel(state: &mut AppState, column: u16, row: u16, up: bool) {
         return;
     }
     if state.sidebar_open {
-        let sidebar = layout::sidebar_rect_for(state.width, state.height, state.sidebar_docked());
+        let sidebar = state.workspace_rects().sidebar;
         if inside(sidebar) {
             if up {
                 state.sidebar_scroll = state.sidebar_scroll.saturating_sub(3);
             } else {
                 state.sidebar_scroll += 3;
             }
+            clamp_sidebar_scroll(state);
             return;
         }
     }
-    let composer = layout::chat_composer_rect(
-        state.width,
-        state.height,
-        state.composer.lines().len() as u16,
-    );
+    let composer = state.composer_rect();
     if inside(composer) {
         if up {
             state.composer.move_up();
@@ -1094,8 +1205,7 @@ fn route_wheel(state: &mut AppState, column: u16, row: u16, up: bool) {
     scroll_by(state, if up { -3 } else { 3 });
 }
 fn composer_pointer(state: &mut AppState, column: u16, row: u16, extend: bool) -> bool {
-    let lines = state.composer.lines().len() as u16;
-    let rect = layout::chat_composer_rect(state.width, state.height, lines);
+    let rect = state.composer_rect();
     // Inside the border.
     let inner_x = rect.x + 1;
     let inner_y = rect.y + 1;
@@ -1131,16 +1241,90 @@ fn composer_pointer(state: &mut AppState, column: u16, row: u16, extend: bool) -
     }
     true
 }
+fn toggle_preference(state: &mut AppState) -> Vec<Effect> {
+    match state.preferences_selected {
+        0 => {
+            use crate::session_store::HistoryMode;
+            let next = match state.history_mode {
+                HistoryMode::Local => HistoryMode::SessionOnly,
+                HistoryMode::SessionOnly => HistoryMode::Local,
+            };
+            vec![Effect::SetHistoryMode(next), Effect::SavePreferences]
+        }
+        1 => vec![
+            Effect::SetReducedMotion(!state.reduced_motion),
+            Effect::SavePreferences,
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn preferences_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    let last = crate::tui::render::preferences::ROWS.saturating_sub(1) as usize;
+    match key {
+        Key::Esc | Key::Char('q') | Key::CtrlK => {
+            state.preferences_open = false;
+            Vec::new()
+        }
+        Key::Up | Key::Char('k') | Key::BackTab => {
+            state.preferences_selected = state.preferences_selected.saturating_sub(1);
+            Vec::new()
+        }
+        Key::Down | Key::Char('j') | Key::Tab => {
+            state.preferences_selected = (state.preferences_selected + 1).min(last);
+            Vec::new()
+        }
+        Key::Enter | Key::Char(' ') | Key::Left | Key::Right => toggle_preference(state),
+        _ => Vec::new(),
+    }
+}
+
 fn toggle_sidebar(state: &mut AppState) -> Vec<Effect> {
     state.sidebar_open = !state.sidebar_open;
     state.sidebar_mode = SidebarMode::Browse;
+    state.composer_focused = !state.sidebar_open;
     if state.sidebar_open {
+        keep_sidebar_selection_visible(state);
         vec![Effect::RefreshSessions {
             query: state.sidebar_search.trimmed(),
         }]
     } else {
         Vec::new()
     }
+}
+
+/// Clamp the sidebar scroll to the real list length.
+fn clamp_sidebar_scroll(state: &mut AppState) {
+    state.sidebar_scroll = state
+        .sidebar_scroll
+        .min(crate::tui::render::sidebar::max_scroll(state));
+}
+
+/// Keep the selected session's row inside the visible window.
+fn keep_sidebar_selection_visible(state: &mut AppState) {
+    use crate::tui::render::sidebar::{list_rows, sidebar_rows, SidebarRow};
+    let rows = sidebar_rows(state);
+    let Some(position) = rows.iter().position(
+        |row| matches!(row, SidebarRow::Session(index) if *index == state.sidebar_selected),
+    ) else {
+        clamp_sidebar_scroll(state);
+        return;
+    };
+    let visible = list_rows(state).max(1);
+    if position < state.sidebar_scroll {
+        state.sidebar_scroll = position;
+    } else if position >= state.sidebar_scroll + visible {
+        state.sidebar_scroll = position + 1 - visible;
+    }
+    clamp_sidebar_scroll(state);
+}
+
+/// Re-clamp selection, scroll and hover after the list content changes.
+fn normalize_sidebar(state: &mut AppState) {
+    let count = state.filtered_sessions().len();
+    state.sidebar_selected = state.sidebar_selected.min(count.saturating_sub(1));
+    state.sidebar_hover = state.sidebar_hover.filter(|index| *index < count);
+    keep_sidebar_selection_visible(state);
 }
 
 fn open_selected_session(state: &mut AppState) -> Vec<Effect> {
@@ -1178,10 +1362,12 @@ fn sidebar_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             }
             Key::Backspace => {
                 state.sidebar_search.backspace();
+                normalize_sidebar(state);
                 Vec::new()
             }
             Key::Char(character) => {
                 state.sidebar_search.insert(&character.to_string());
+                normalize_sidebar(state);
                 Vec::new()
             }
             _ => Vec::new(),
@@ -1190,17 +1376,15 @@ fn sidebar_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             Key::Esc => {
                 state.sidebar_mode = SidebarMode::Browse;
                 state.sidebar_search.clear();
+                state.sidebar_rename_id = None;
                 Vec::new()
             }
             Key::Enter => {
                 let title = state.sidebar_search.trimmed();
                 state.sidebar_mode = SidebarMode::Browse;
-                match (&state.active_session, title.is_empty()) {
-                    (Some(session), false) => {
-                        let id = session.id.clone();
-                        state.sidebar_search.clear();
-                        vec![Effect::RenameSession { id, title }]
-                    }
+                state.sidebar_search.clear();
+                match (state.sidebar_rename_id.take(), title.is_empty()) {
+                    (Some(id), false) => vec![Effect::RenameSession { id, title }],
                     _ => Vec::new(),
                 }
             }
@@ -1239,10 +1423,12 @@ fn sidebar_key(state: &mut AppState, key: Key) -> Vec<Effect> {
         SidebarMode::Browse => match key {
             Key::Esc | Key::CtrlB | Key::Char('q') => {
                 state.sidebar_open = false;
+                state.composer_focused = true;
                 Vec::new()
             }
             Key::Up | Key::Char('k') => {
                 state.sidebar_selected = state.sidebar_selected.saturating_sub(1);
+                keep_sidebar_selection_visible(state);
                 Vec::new()
             }
             Key::Down | Key::Char('j') => {
@@ -1250,6 +1436,7 @@ fn sidebar_key(state: &mut AppState, key: Key) -> Vec<Effect> {
                 if state.sidebar_selected + 1 < count {
                     state.sidebar_selected += 1;
                 }
+                keep_sidebar_selection_visible(state);
                 Vec::new()
             }
             Key::Enter => open_selected_session(state),
@@ -1260,6 +1447,7 @@ fn sidebar_key(state: &mut AppState, key: Key) -> Vec<Effect> {
                     .map(|session| (*session).clone())
                 {
                     state.sidebar_mode = SidebarMode::Rename;
+                    state.sidebar_rename_id = Some(session.id.clone());
                     state.sidebar_search = TextBuffer::with_text(&session.title);
                 }
                 Vec::new()
@@ -1276,11 +1464,16 @@ fn sidebar_key(state: &mut AppState, key: Key) -> Vec<Effect> {
                 Vec::new()
             }
             Key::PageUp => {
-                state.sidebar_scroll = state.sidebar_scroll.saturating_sub(5);
+                state.sidebar_selected = state.sidebar_selected.saturating_sub(5);
+                keep_sidebar_selection_visible(state);
                 Vec::new()
             }
             Key::PageDown => {
-                state.sidebar_scroll += 5;
+                let count = state.filtered_sessions().len();
+                if count > 0 {
+                    state.sidebar_selected = (state.sidebar_selected + 5).min(count - 1);
+                }
+                keep_sidebar_selection_visible(state);
                 Vec::new()
             }
             _ => Vec::new(),
@@ -1591,15 +1784,26 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
         Some("/history") => {
             let argument = text.split_once(' ').map(|pair| pair.1).unwrap_or("").trim();
             use crate::session_store::HistoryMode;
-            state.history_mode = match argument {
-                "on" => HistoryMode::Local,
-                "off" => HistoryMode::SessionOnly,
-                _ => state.history_mode,
+            let mode = match argument {
+                "on" => Some(HistoryMode::Local),
+                "off" => Some(HistoryMode::SessionOnly),
+                _ => None,
             };
-            state.notice = Some(format!(
-                "Conversation history: {}. Local only - never used for training or sent anywhere.",
-                state.history_mode.label()
-            ));
+            match mode {
+                Some(mode) => vec![Effect::SetHistoryMode(mode)],
+                None => {
+                    state.notice = Some(format!(
+                        "Conversation history: {}. Local only - never used for training or sent anywhere.",
+                        state.history_mode.label()
+                    ));
+                    Vec::new()
+                }
+            }
+        }
+        Some("/settings") => {
+            state.preferences_open = true;
+            state.preferences_selected = 0;
+            state.preferences_hover = None;
             Vec::new()
         }
         Some("/help") => {
@@ -1814,13 +2018,16 @@ fn palette_key(state: &mut AppState, key: Key) -> Vec<Effect> {
 }
 
 fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    if state.preferences_open {
+        return preferences_key(state, key);
+    }
     if state.palette_open {
         return palette_key(state, key);
     }
     if key == Key::CtrlB {
         return toggle_sidebar(state);
     }
-    if state.sidebar_open {
+    if state.sidebar_open && !state.composer_focused {
         return sidebar_key(state, key);
     }
     let suggestions = slash_suggestions(state);
@@ -2924,5 +3131,269 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("No code block"));
+    }
+
+    // ---- Preferences, sidebar geometry and mouse ----
+
+    fn stored(index: usize, updated_at: i64) -> crate::session_store::StoredSession {
+        crate::session_store::StoredSession {
+            id: format!("s{index}"),
+            project: String::from("recall"),
+            title: format!("chat {index}"),
+            model: String::from("m"),
+            created_at: 0,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn settings_opens_the_preferences_overlay_and_escape_closes_it() {
+        let mut app = chat_state();
+        send_message(&mut app, "/settings");
+        assert!(app.preferences_open);
+        reduce(&mut app, AppEvent::Key(Key::Esc));
+        assert!(
+            !app.preferences_open,
+            "Esc closes preferences, not the chat"
+        );
+        assert_eq!(app.screen, Screen::Chat);
+    }
+
+    #[test]
+    fn preferences_toggle_history_and_motion_by_keyboard() {
+        use crate::session_store::HistoryMode;
+        let mut app = chat_state();
+        app.reduced_motion = false;
+        app.history_mode = HistoryMode::Local;
+        send_message(&mut app, "/settings");
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert_eq!(
+            effects,
+            vec![
+                Effect::SetHistoryMode(HistoryMode::SessionOnly),
+                Effect::SavePreferences
+            ]
+        );
+        reduce(&mut app, AppEvent::Key(Key::Down));
+        let effects = reduce(&mut app, AppEvent::Key(Key::Char(' ')));
+        assert_eq!(
+            effects,
+            vec![Effect::SetReducedMotion(true), Effect::SavePreferences]
+        );
+    }
+
+    #[test]
+    fn preferences_overlay_is_mouse_clickable_and_hoverable() {
+        let mut app = chat_state();
+        app.reduced_motion = false;
+        send_message(&mut app, "/settings");
+        let rect = layout::preferences_rect(
+            app.workspace_rects().conversation,
+            crate::tui::render::preferences::ROWS,
+        );
+        let (column, row) = (rect.x + 2, rect.y + 2);
+        reduce(&mut app, AppEvent::MouseMove { column, row });
+        assert_eq!(app.preferences_hover, Some(1));
+        let effects = reduce(
+            &mut app,
+            AppEvent::Mouse {
+                column,
+                row,
+                pressed: true,
+            },
+        );
+        assert_eq!(app.preferences_selected, 1);
+        assert_eq!(
+            effects,
+            vec![Effect::SetReducedMotion(true), Effect::SavePreferences]
+        );
+    }
+
+    #[test]
+    fn palette_click_uses_the_drawn_popup_geometry() {
+        let mut app = chat_state();
+        app.palette_open = true;
+        let popup = crate::tui::render::chat::popup_from_state(&app).expect("popup");
+        let rects = app.workspace_rects();
+        let rect =
+            crate::tui::render::popup::popup_rect_in(rects.conversation, rects.composer.y, &popup);
+        // The first item row sits below the title border and the query row.
+        let effects = reduce(
+            &mut app,
+            AppEvent::Mouse {
+                column: rect.x + 2,
+                row: rect.y + 2,
+                pressed: true,
+            },
+        );
+        assert!(!app.palette_open, "the clicked command runs and closes it");
+        assert!(
+            app.composer.is_empty(),
+            "the command is not typed into the composer"
+        );
+        // The first registered command is /legacy.
+        assert!(matches!(&effects[0], Effect::ListLegacy { .. }));
+    }
+
+    #[test]
+    fn sidebar_mouse_hover_and_click_follow_the_date_labels() {
+        let mut app = chat_state();
+        app.sidebar_open = true;
+        app.sessions = (0..4).map(|index| stored(index, 0)).collect();
+        let label_row = crate::tui::render::sidebar::LIST_TOP;
+        let first_session_row = label_row + 1;
+        reduce(
+            &mut app,
+            AppEvent::MouseMove {
+                column: 5,
+                row: first_session_row,
+            },
+        );
+        assert_eq!(app.sidebar_hover, Some(0));
+        let effects = reduce(
+            &mut app,
+            AppEvent::Mouse {
+                column: 5,
+                row: label_row,
+                pressed: true,
+            },
+        );
+        assert!(effects.is_empty(), "a date label is not selectable");
+        let effects = reduce(
+            &mut app,
+            AppEvent::Mouse {
+                column: 5,
+                row: first_session_row,
+                pressed: true,
+            },
+        );
+        assert_eq!(app.sidebar_selected, 0);
+        assert!(matches!(&effects[0], Effect::OpenSession { id } if id == "s0"));
+    }
+
+    #[test]
+    fn rename_targets_the_selected_session_and_keeps_the_list_stable() {
+        let mut app = chat_state();
+        app.sessions = vec![stored(0, 0), stored(1, 0)];
+        app.active_session = Some(stored(1, 0));
+        reduce(&mut app, AppEvent::Key(Key::CtrlB));
+        app.sidebar_selected = 0; // selected s0, active s1
+        reduce(&mut app, AppEvent::Key(Key::Char('r')));
+        assert_eq!(app.sidebar_mode, SidebarMode::Rename);
+        for character in "renamed".chars() {
+            reduce(&mut app, AppEvent::Key(Key::Char(character)));
+        }
+        assert_eq!(
+            app.filtered_sessions().len(),
+            2,
+            "the edited title does not filter the list"
+        );
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(
+            matches!(&effects[0], Effect::RenameSession { id, .. } if id == "s0"),
+            "the selected session is renamed, not the active one: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn sidebar_selection_stays_visible_and_scrolling_is_bounded() {
+        use crate::tui::render::sidebar::{list_rows, max_scroll, sidebar_rows, SidebarRow};
+        let mut app = AppState::new(true, 100, 18);
+        app.connection = ConnectionView::stored();
+        enter_chat(&mut app);
+        app.sessions = (0..30).map(|index| stored(index, 0)).collect();
+        reduce(&mut app, AppEvent::Key(Key::CtrlB));
+        assert!(app.sidebar_open && !app.composer_focused);
+        for _ in 0..20 {
+            reduce(&mut app, AppEvent::Key(Key::Down));
+        }
+        assert_eq!(app.sidebar_selected, 20);
+        let rows = sidebar_rows(&app);
+        let position = rows
+            .iter()
+            .position(|row| matches!(row, SidebarRow::Session(index) if *index == 20))
+            .expect("selected row exists");
+        let visible = list_rows(&app);
+        assert!(position >= app.sidebar_scroll && position < app.sidebar_scroll + visible);
+        for _ in 0..50 {
+            reduce(&mut app, AppEvent::Key(Key::PageDown));
+        }
+        assert_eq!(
+            app.sidebar_selected, 29,
+            "selection stops at the last session"
+        );
+        assert_eq!(
+            app.sidebar_scroll,
+            max_scroll(&app),
+            "scroll is bounded by the list length"
+        );
+    }
+
+    #[test]
+    fn history_command_routes_through_the_store_effect() {
+        use crate::session_store::HistoryMode;
+        let mut app = chat_state();
+        app.history_mode = HistoryMode::Local;
+        let effects = send_message(&mut app, "/history off");
+        assert_eq!(
+            effects,
+            vec![Effect::SetHistoryMode(HistoryMode::SessionOnly)]
+        );
+        assert_eq!(
+            app.history_mode,
+            HistoryMode::Local,
+            "the effect owns the switch"
+        );
+    }
+
+    #[test]
+    fn docked_sidebar_and_conversation_share_one_geometry() {
+        let mut app = AppState::new(true, 140, 40);
+        app.connection = ConnectionView::stored();
+        enter_chat(&mut app);
+        app.sidebar_open = true;
+        let rects = app.workspace_rects();
+        assert_eq!(rects.conversation.x, rects.sidebar.width);
+        for part in [
+            rects.header,
+            rects.transcript,
+            rects.status,
+            rects.composer,
+            rects.footer,
+        ] {
+            assert_eq!(part.x, rects.conversation.x);
+            assert!(part.x + part.width <= 140);
+        }
+        assert_eq!(rects.conversation.width, 140 - rects.sidebar.width);
+        // The empty-state composer sits with the branding, above the docked
+        // position, and is hit-testable exactly where it is drawn.
+        let home_composer = app.composer_rect();
+        assert!(home_composer.y < rects.composer.y);
+        reduce(
+            &mut app,
+            AppEvent::Mouse {
+                column: home_composer.x + 2,
+                row: home_composer.y + 1,
+                pressed: true,
+            },
+        );
+        assert!(app.sidebar_open, "a docked sidebar stays open");
+        reduce(&mut app, AppEvent::Key(Key::Char('x')));
+        assert_eq!(app.composer.text(), "x");
+        // A click inside the sidebar moves keyboard focus back to it.
+        reduce(
+            &mut app,
+            AppEvent::Mouse {
+                column: 2,
+                row: home_composer.y + 1,
+                pressed: true,
+            },
+        );
+        reduce(&mut app, AppEvent::Key(Key::Char('y')));
+        assert_eq!(
+            app.composer.text(),
+            "x",
+            "the keystroke went to the sidebar, not the composer"
+        );
     }
 }

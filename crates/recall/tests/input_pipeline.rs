@@ -301,6 +301,17 @@ fn sidebar_toggles_from_a_physical_ctrl_b_and_resizes_safely() {
 #[test]
 fn wheel_over_the_sidebar_scrolls_it_not_the_transcript() {
     let mut harness = Harness::chat(140, 40);
+    // Enough sessions that the list is taller than the viewport.
+    harness.state.sessions = (0..40)
+        .map(|index| recall::session_store::StoredSession {
+            id: format!("s{index}"),
+            project: String::from("recall"),
+            title: format!("chat {index}"),
+            model: String::from("m"),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .collect();
     harness.draw();
     harness.sync_viewport();
     harness.key(KeyCode::Char('b'), KeyModifiers::CONTROL);
@@ -315,6 +326,14 @@ fn wheel_over_the_sidebar_scrolls_it_not_the_transcript() {
     assert_eq!(
         harness.state.sidebar_scroll, 3,
         "over the transcript the sidebar stays"
+    );
+    // Bounded: scrolling past the end clamps to the real list length.
+    for _ in 0..100 {
+        harness.mouse(MouseEventKind::ScrollDown, 5, 10);
+    }
+    assert_eq!(
+        harness.state.sidebar_scroll,
+        recall::tui::render::sidebar::max_scroll(&harness.state)
     );
 }
 
