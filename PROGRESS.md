@@ -3,6 +3,19 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-12 · Session UX and streaming replies (PR #7, stacked on #6)
+
+- **Status:** PR open for owner review on `feat/session-ux`.
+- **Done:** streamed Savant replies (SSE parser with split-frame, keep-alive,
+  `[DONE]` and truncation handling, plain-JSON fallback); startup panel with
+  version, model, connection, project and tips; explicit "Key received"
+  confirmation after the hidden prompt; clearer save prompt. ASCII-only
+  session output.
+- **Evidence:** fmt, Clippy `-D warnings` and the workspace suite pass
+  locally (134 tests: 130 unit, 4 CLI). SSE parsing is unit-tested; a real
+  streamed response has not been observed yet (no key).
+- **Next:** owner review and merge after #6; then project tools.
+
 ## 2026-12-12 · Interactive session, sign-in and cross-platform groundwork (PR #6)
 
 - **Status:** PR open for owner review on `feat/interactive-session`.
