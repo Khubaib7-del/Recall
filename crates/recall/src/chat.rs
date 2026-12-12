@@ -69,6 +69,25 @@ impl Session {
 pub struct ChatReply {
     pub text: String,
     pub streamed: bool,
+    /// Provider-reported usage, when the provider actually returned it.
+    pub usage: crate::provider::Usage,
+}
+
+impl ChatReply {
+    /// Usage only when at least one field was measured; never a zero default
+    /// presented as data.
+    pub fn usage_nonempty(&self) -> Option<crate::provider::Usage> {
+        let usage = &self.usage;
+        if usage.prompt_tokens.is_some()
+            || usage.completion_tokens.is_some()
+            || usage.total_tokens.is_some()
+            || usage.cached_tokens.is_some()
+        {
+            Some(usage.clone())
+        } else {
+            None
+        }
+    }
 }
 
 pub trait ChatTransport {
@@ -91,6 +110,8 @@ pub enum SseEvent {
     Content(String),
     Done,
     Truncated,
+    /// Provider-reported usage from the final frame.
+    Usage(crate::provider::Usage),
     Ignore,
 }
 
@@ -116,6 +137,15 @@ pub fn apply_sse_chunk(buffer: &mut String, chunk: &str) -> Vec<SseEvent> {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
                 continue;
             };
+            if let Some(usage) = value.get("usage") {
+                if !usage.is_null() {
+                    if let Ok(usage) =
+                        serde_json::from_value::<crate::provider::Usage>(usage.clone())
+                    {
+                        events.push(SseEvent::Usage(usage));
+                    }
+                }
+            }
             let Some(choice) = value.get("choices").and_then(|choices| choices.get(0)) else {
                 events.push(SseEvent::Ignore);
                 continue;
@@ -180,6 +210,8 @@ impl SubqChatTransport {
     pub fn streaming_body_json(&self, messages: &[Message]) -> serde_json::Value {
         let mut body = self.body_json(messages);
         body["stream"] = serde_json::Value::Bool(true);
+        // Ask for usage in the final frame; it is shown only if returned.
+        body["stream_options"] = serde_json::json!({ "include_usage": true });
         body
     }
 }
@@ -219,6 +251,7 @@ impl ChatTransport for SubqChatTransport {
                 let mut buffer = String::new();
                 let mut full = String::new();
                 let mut streamed = false;
+                let mut usage = crate::provider::Usage::default();
                 let mut bytes = [0u8; 4096];
                 loop {
                     if cancel.load(Ordering::SeqCst) {
@@ -248,9 +281,11 @@ impl ChatTransport for SubqChatTransport {
                                 return Ok(ChatReply {
                                     text: full,
                                     streamed,
+                                    usage,
                                 })
                             }
                             SseEvent::Truncated => return Err(ProviderError::Truncated),
+                            SseEvent::Usage(reported) => usage = reported,
                             SseEvent::Ignore => {}
                         }
                     }
@@ -262,12 +297,19 @@ impl ChatTransport for SubqChatTransport {
                     Ok(ChatReply {
                         text: full,
                         streamed,
+                        usage,
                     })
                 } else {
                     // The provider answered with a plain JSON body.
+                    let plain_usage = serde_json::from_str::<serde_json::Value>(&buffer)
+                        .ok()
+                        .and_then(|value| value.get("usage").cloned())
+                        .and_then(|usage| serde_json::from_value(usage).ok())
+                        .unwrap_or_default();
                     parse_chat_reply(&buffer).map(|text| ChatReply {
                         text,
                         streamed: false,
+                        usage: plain_usage,
                     })
                 }
             }
@@ -347,6 +389,7 @@ impl ChatTransport for FakeChatTransport {
             .map(|text| ChatReply {
                 text,
                 streamed: false,
+                usage: crate::provider::Usage::default(),
             })
     }
 }
