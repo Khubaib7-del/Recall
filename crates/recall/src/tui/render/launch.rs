@@ -53,7 +53,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "coding agents with project memory",
+            "a coding agent with project memory",
             Style::default().fg(theme.muted),
         )))
         .alignment(Alignment::Center),
@@ -112,6 +112,6 @@ mod tests {
     #[test]
     fn caption_is_always_visible() {
         let state = AppState::new(false, 100, 30);
-        assert!(render(&state).contains("coding agents with project memory"));
+        assert!(render(&state).contains("a coding agent with project memory"));
     }
 }
