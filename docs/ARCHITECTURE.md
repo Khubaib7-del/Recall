@@ -13,13 +13,22 @@ crates/recall/
   src/fixture.rs  Orion cases A/B/C, sources, answer key, fixed intervals
   src/grader.rs   independent proposal grading
   src/demo.rs     offline demo report
-  src/main.rs     `recall demo` CLI
+  src/provider.rs neutral request, strict decision validation, sanitized receipts
+  src/transport.rs scripted fake transport and direct SubQ HTTP adapter
+  src/main.rs     `recall demo` and `recall decide` CLI
   tests/cli.rs    end-to-end binary checks
 ```
 
 The grader compares proposals against a separate answer key and the current
 source digest. It never derives the expected result by running the candidate
 under test, and the answer key never appears in a model packet.
+
+The provider layer keeps the same discipline: the model sees an opaque
+candidate map (`c1`, `c2`) instead of internal IDs, responses are validated
+locally against the request (known action, existing non-empty evidence, known
+candidate, real question for a clarification), and receipts are sanitized -
+no credentials, no raw response text, no reasoning. Network access is opt-in
+per call (`--live`); the default paths never open a socket.
 
 ## Principles
 

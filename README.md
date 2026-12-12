@@ -107,6 +107,18 @@ existing helpers), grades five scripted proposals with an independent grader
 and prints the fixed day-count intervals. It is clearly labeled **offline
 fixtures**: an offline score tests the evaluator, not a model.
 
+A single decision request can also be inspected without network access:
+
+```powershell
+cargo run --bin recall -- decide --case A --offline   # scripted transport
+cargo run --bin recall -- decide --case A --dry-run   # request manifest only
+cargo run --bin recall -- decide --case A --live      # SubQ API; needs SUBQ_API_KEY
+```
+
+`--live` is the only mode that opens a network connection, and it reads
+`SUBQ_API_KEY` from the environment at runtime. Offline and dry-run modes never
+send anything.
+
 ## Roadmap
 
 | Milestone | Deliverable | Exit condition |
