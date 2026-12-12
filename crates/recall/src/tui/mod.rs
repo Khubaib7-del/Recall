@@ -10,9 +10,10 @@ pub mod app;
 pub mod commands;
 pub mod input;
 pub mod layout;
-pub mod logo;
 pub mod masked;
 pub mod render;
+pub mod silk;
+pub mod silk_data;
 pub mod terminal;
 pub mod text;
 pub mod theme;
@@ -132,6 +133,12 @@ impl Worker {
                     request_id,
                     outcome: ChatOutcome::Completed,
                     usage: reply.usage_nonempty(),
+                    elapsed_ms,
+                },
+                Err(ProviderError::Cancelled) => AppEvent::ChatFinished {
+                    request_id,
+                    outcome: ChatOutcome::Cancelled(app::CancelReason::Superseded),
+                    usage: None,
                     elapsed_ms,
                 },
                 Err(ProviderError::InvalidDecision(_)) if cancel.load(Ordering::SeqCst) => {

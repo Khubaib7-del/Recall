@@ -194,7 +194,7 @@ fn delete_key_edits_the_composer_through_the_pipeline() {
     assert_eq!(harness.state.composer.text(), "a");
     let screen = harness.key(KeyCode::Char('c'), KeyModifiers::NONE);
     assert!(
-        screen.contains("› ac"),
+        screen.contains("ac") && !screen.contains("ab"),
         "composer renders with the edited text"
     );
 }

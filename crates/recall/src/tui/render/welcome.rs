@@ -5,8 +5,8 @@
 
 use crate::tui::app::{AppState, WELCOME_OPTIONS};
 use crate::tui::layout;
-use crate::tui::logo;
 use crate::tui::render::components;
+use crate::tui::silk::{self, GraphicsLevel};
 use crate::tui::theme::Theme;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
@@ -41,13 +41,15 @@ fn option_label(index: usize, connected: bool) -> &'static str {
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     let area = frame.area();
 
+    let level = GraphicsLevel::from_env(theme).unwrap_or(GraphicsLevel::Mono);
+    let mark = silk::large(level, 32, None);
     let logo_area = Rect {
-        x: area.width.saturating_sub(24) / 2,
+        x: area.width.saturating_sub(32) / 2,
         y: layout::welcome_logo_row(area.height),
-        width: 24.min(area.width),
-        height: layout::LOGO_ROWS,
+        width: 32.min(area.width),
+        height: mark.len() as u16,
     };
-    frame.render_widget(Paragraph::new(logo::rope_lines(theme)), logo_area);
+    frame.render_widget(Paragraph::new(mark), logo_area);
 
     let title_row = layout::welcome_title_row(area.height);
     let title_area = Rect {
@@ -173,7 +175,10 @@ mod tests {
         assert!(screen.contains("Explore offline demo"));
         assert!(screen.contains("Quit"));
         assert!(screen.contains("Enter select"));
-        assert!(screen.contains('╳'), "rope mark stays visible");
+        assert!(
+            screen.contains('▀') || screen.contains('█') || screen.contains('▄'),
+            "silk mark stays visible"
+        );
         assert!(screen.contains("connection: offline"));
     }
 
