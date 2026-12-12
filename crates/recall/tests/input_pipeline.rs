@@ -164,10 +164,15 @@ fn page_keys_scroll_by_a_page_and_home_end_are_absolute() {
     harness.key(KeyCode::PageDown, KeyModifiers::NONE);
     assert_eq!(harness.state.scroll_top, bottom);
     harness.key(KeyCode::PageUp, KeyModifiers::NONE);
+    // Home/End now edit the composer, so transcript navigation uses the
+    // dedicated Ctrl+L binding for jump-to-latest.
     harness.key(KeyCode::Home, KeyModifiers::NONE);
-    assert_eq!(harness.state.scroll_top, 0);
-    assert!(!harness.state.follow_tail);
-    harness.key(KeyCode::End, KeyModifiers::NONE);
+    assert_eq!(
+        harness.state.scroll_top,
+        bottom - 10,
+        "Home does not move the transcript"
+    );
+    harness.key(KeyCode::Char('l'), KeyModifiers::CONTROL);
     assert!(harness.state.follow_tail);
     assert_eq!(harness.state.scroll_top, bottom);
 }
@@ -220,7 +225,7 @@ fn ctrl_k_modifier_reaches_the_palette() {
     let mut harness = Harness::chat(100, 30);
     let screen = harness.key(KeyCode::Char('k'), KeyModifiers::CONTROL);
     assert!(harness.state.palette_open);
-    assert!(screen.contains("command palette"));
+    assert!(screen.contains(" commands"));
 }
 
 #[test]
