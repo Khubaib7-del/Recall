@@ -239,7 +239,7 @@ pub const COMPOSER_MAX_ROWS: u16 = 5;
 
 /// Rows available to the composer for `lines` lines of text.
 pub fn composer_rows(lines: u16) -> u16 {
-    lines.clamp(1, COMPOSER_MAX_ROWS)
+    lines.clamp(1, COMPOSER_MAX_ROWS) + 2
 }
 
 /// Transcript area: below the header, above the status, composer and footer.

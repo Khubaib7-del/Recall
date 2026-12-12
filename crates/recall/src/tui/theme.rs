@@ -1,39 +1,54 @@
 //! Design tokens for the terminal interface.
 //!
-//! The palette is fixed by the design sheet. Every component reads colors and
-//! spacing from here, so a limited-color or monochrome terminal is handled in
-//! one place instead of scattered conditionals.
+//! The palette follows the approved design guidance. Every component reads
+//! colors and spacing from here, so a limited-color or monochrome terminal is
+//! handled in one place. Role distinctions never depend on color alone.
 
 use ratatui::style::Color;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
+    /// Application background.
     pub ink: Color,
+    /// Raised surface: composer, buttons.
     pub slate: Color,
+    /// Brand primary and user accent.
     pub peach: Color,
+    /// Selection and secondary accent.
     pub iris: Color,
+    /// Success.
     pub mint: Color,
+    /// Error.
     pub rose: Color,
-    /// Primary readable text on the Ink background.
+    /// Primary readable text.
     pub text: Color,
-    /// Secondary text; still readable, unlike Slate which is a surface.
+    /// Secondary text.
     pub muted: Color,
+    /// Assistant accent.
+    pub assistant: Color,
+    /// User message background.
+    pub user_bg: Color,
+    /// Code block background.
+    pub code_bg: Color,
     /// True when colors were reduced for a limited or monochrome terminal.
     pub limited: bool,
 }
 
 impl Theme {
-    /// Full RGB palette from the design sheet.
+    /// Full RGB palette from the design guidance.
     pub fn graphite() -> Self {
         Self {
-            ink: Color::Rgb(0x14, 0x15, 0x1D),
-            slate: Color::Rgb(0x24, 0x27, 0x35),
+            ink: Color::Rgb(0x10, 0x10, 0x13),
+            slate: Color::Rgb(0x1B, 0x1B, 0x21),
             peach: Color::Rgb(0xFF, 0xA1, 0x7E),
             iris: Color::Rgb(0xB6, 0x9A, 0xFF),
             mint: Color::Rgb(0x66, 0xDF, 0xBB),
             rose: Color::Rgb(0xFF, 0x74, 0x8C),
-            text: Color::Rgb(0xE9, 0xE4, 0xF2),
-            muted: Color::Rgb(0x9A, 0x92, 0xA8),
+            text: Color::Rgb(0xED, 0xEC, 0xF2),
+            muted: Color::Rgb(0xA5, 0xA3, 0xB3),
+            assistant: Color::Rgb(0xF6, 0xA4, 0xB8),
+            user_bg: Color::Rgb(0x29, 0x21, 0x24),
+            code_bg: Color::Rgb(0x17, 0x18, 0x1E),
             limited: false,
         }
     }
@@ -49,6 +64,9 @@ impl Theme {
             rose: Color::Red,
             text: Color::White,
             muted: Color::Gray,
+            assistant: Color::LightMagenta,
+            user_bg: Color::DarkGray,
+            code_bg: Color::Black,
             limited: true,
         }
     }
@@ -65,6 +83,9 @@ impl Theme {
             rose: Color::Reset,
             text: Color::Reset,
             muted: Color::Reset,
+            assistant: Color::Reset,
+            user_bg: Color::Reset,
+            code_bg: Color::Reset,
             limited: true,
         }
     }
@@ -102,19 +123,27 @@ pub mod space {
 pub const MIN_WIDTH: u16 = 60;
 pub const MIN_HEIGHT: u16 = 18;
 
+/// Widest comfortable reading measure for prose.
+pub const MAX_READING_WIDTH: u16 = 90;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn palette_matches_the_design_sheet() {
+    fn palette_matches_the_design_guidance() {
         let theme = Theme::graphite();
-        assert_eq!(theme.ink, Color::Rgb(0x14, 0x15, 0x1D));
-        assert_eq!(theme.slate, Color::Rgb(0x24, 0x27, 0x35));
+        assert_eq!(theme.ink, Color::Rgb(0x10, 0x10, 0x13));
+        assert_eq!(theme.slate, Color::Rgb(0x1B, 0x1B, 0x21));
         assert_eq!(theme.peach, Color::Rgb(0xFF, 0xA1, 0x7E));
         assert_eq!(theme.iris, Color::Rgb(0xB6, 0x9A, 0xFF));
         assert_eq!(theme.mint, Color::Rgb(0x66, 0xDF, 0xBB));
         assert_eq!(theme.rose, Color::Rgb(0xFF, 0x74, 0x8C));
+        assert_eq!(theme.text, Color::Rgb(0xED, 0xEC, 0xF2));
+        assert_eq!(theme.muted, Color::Rgb(0xA5, 0xA3, 0xB3));
+        assert_eq!(theme.assistant, Color::Rgb(0xF6, 0xA4, 0xB8));
+        assert_eq!(theme.user_bg, Color::Rgb(0x29, 0x21, 0x24));
+        assert_eq!(theme.code_bg, Color::Rgb(0x17, 0x18, 0x1E));
     }
 
     #[test]
@@ -127,7 +156,7 @@ mod tests {
             _ => 0.0,
         };
         assert!(luminance(theme.text) > luminance(theme.ink) + 100.0);
-        assert!(luminance(theme.muted) > luminance(theme.slate) + 50.0);
+        assert!(luminance(theme.muted) > luminance(theme.ink) + 50.0);
     }
 
     #[test]

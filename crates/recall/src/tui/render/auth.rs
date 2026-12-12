@@ -6,8 +6,8 @@
 
 use crate::tui::app::{AppState, AuthFocus, AuthStage};
 use crate::tui::layout;
-use crate::tui::logo;
 use crate::tui::render::components::{self, FeedbackKind};
+use crate::tui::silk;
 use crate::tui::theme::Theme;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
@@ -26,7 +26,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         height: 2,
     };
     let brand = vec![Line::from(vec![
-        logo::inline_mark(theme),
+        silk::inline_mark(theme),
         Span::styled(
             " Recall",
             Style::default()

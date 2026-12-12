@@ -1,4 +1,5 @@
-//! Chat workspace: header, transcript, status, composer, footer and palette.
+//! Chat workspace: header, transcript or home composition, status, composer,
+//! footer, autocomplete and palette.
 //!
 //! Rendering is read-only. The only mutable part is [`TranscriptCache`],
 //! which keeps completed messages wrapped at the current width so streaming
@@ -7,8 +8,8 @@
 use crate::tui::app::{AppState, ChatPhase, ChatRole, TranscriptEntry};
 use crate::tui::commands;
 use crate::tui::layout;
-use crate::tui::logo;
-use crate::tui::theme::{space, Theme};
+use crate::tui::silk::{self, GraphicsLevel};
+use crate::tui::theme::{Theme, MAX_READING_WIDTH};
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -103,7 +104,7 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
 
 fn header_line(state: &AppState, theme: &Theme) -> Line<'static> {
     let mut spans = vec![
-        logo::inline_mark(theme),
+        silk::inline_mark(theme),
         Span::styled(
             " Recall",
             Style::default()
@@ -121,65 +122,54 @@ fn header_line(state: &AppState, theme: &Theme) -> Line<'static> {
         ));
     }
     spans.push(Span::styled(
-        format!("  ·  {}  ·  {}", "Savant 1.4", state.connection.label),
+        format!("  ·  Savant 1.4  ·  {}", state.connection.label),
         Style::default().fg(theme.muted),
     ));
     Line::from(spans)
 }
 
-fn entry_lines(
-    role: ChatRole,
-    wrapped: &[String],
-    cancelled: bool,
-    theme: &Theme,
-) -> Vec<Line<'static>> {
-    let (marker, color) = match role {
-        ChatRole::User => ("› ", theme.peach),
-        ChatRole::Assistant => ("∞ ", theme.mint),
+/// One row of the activity indicator: a shimmering infinity mark, the state
+/// label and measured elapsed time. Only real engine states are shown.
+pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
+    let label = match &state.chat_phase {
+        ChatPhase::Idle => return None,
+        ChatPhase::Connecting { .. } => "Connecting",
+        ChatPhase::Waiting { .. } => "Waiting for response",
+        ChatPhase::Generating { .. } => "Generating",
+        ChatPhase::Completed { .. } => "Completed",
+        ChatPhase::Cancelled { .. } => "Cancelled",
+        ChatPhase::Failed { .. } => "Failed",
     };
-    let mut lines = Vec::new();
-    for (index, row) in wrapped.iter().enumerate() {
-        let prefix = if index == 0 { marker } else { "  " };
-        lines.push(Line::from(vec![
-            Span::styled(prefix, Style::default().fg(color)),
-            Span::styled(row.clone(), Style::default().fg(theme.text)),
-        ]));
-    }
-    if cancelled {
-        lines.push(Line::from(Span::styled(
-            "  [cancelled]",
-            Style::default().fg(theme.rose),
-        )));
-    }
-    lines
-}
-
-fn status_line(state: &AppState, theme: &Theme) -> Line<'static> {
-    let (label, color) = match &state.chat_phase {
-        ChatPhase::Idle => ("idle", theme.muted),
-        ChatPhase::Connecting { .. } => ("connecting", theme.iris),
-        ChatPhase::Waiting { .. } => ("waiting for response", theme.iris),
-        ChatPhase::Generating { .. } => ("generating", theme.mint),
-        ChatPhase::Completed { .. } => ("completed", theme.mint),
-        ChatPhase::Cancelled { .. } => ("cancelled", theme.rose),
-        ChatPhase::Failed { .. } => ("failed", theme.rose),
+    // Travelling shimmer between brand colors; blue only in the text accent.
+    let step = (state.elapsed_ms / 160) % 6;
+    let mark_color = match step {
+        0 | 1 => theme.peach,
+        2 | 3 => theme.assistant,
+        _ => theme.mint,
     };
-    let mut spans = vec![Span::styled(
-        format!(" {label}"),
-        Style::default().fg(color),
-    )];
-    if let Some(started) = state.chat_phase.started_ms() {
-        let elapsed = state.elapsed_ms.saturating_sub(started);
-        spans.push(Span::styled(
-            format!("  {:.1}s", elapsed as f64 / 1000.0),
-            Style::default().fg(theme.muted),
-        ));
-    }
-    if let ChatPhase::Completed { elapsed_ms, .. } = &state.chat_phase {
-        spans.push(Span::styled(
-            format!("  {:.1}s", *elapsed_ms as f64 / 1000.0),
-            Style::default().fg(theme.muted),
-        ));
+    let text_color = match step {
+        0 | 1 => theme.text,
+        2 | 3 => theme.assistant,
+        _ => theme.iris,
+    };
+    let elapsed = match &state.chat_phase {
+        ChatPhase::Waiting { started_ms, .. } | ChatPhase::Generating { started_ms, .. } => {
+            Some(format!(
+                "  {:.1}s",
+                state.elapsed_ms.saturating_sub(*started_ms) as f64 / 1000.0
+            ))
+        }
+        ChatPhase::Completed { elapsed_ms, .. } => {
+            Some(format!("  {:.1}s", *elapsed_ms as f64 / 1000.0))
+        }
+        _ => None,
+    };
+    let mut spans = vec![
+        Span::styled(" ∞ ", Style::default().fg(mark_color)),
+        Span::styled(label, Style::default().fg(text_color)),
+    ];
+    if let Some(elapsed) = elapsed {
+        spans.push(Span::styled(elapsed, Style::default().fg(theme.muted)));
     }
     if let ChatPhase::Failed { message, .. } = &state.chat_phase {
         spans.push(Span::styled(
@@ -190,44 +180,100 @@ fn status_line(state: &AppState, theme: &Theme) -> Line<'static> {
     if let Some(usage) = &state.last_usage {
         let prompt = usage
             .prompt_tokens
-            .map(|value| value.to_string())
+            .map(|v| v.to_string())
             .unwrap_or_else(|| String::from("unmeasured"));
         let completion = usage
             .completion_tokens
-            .map(|value| value.to_string())
+            .map(|v| v.to_string())
             .unwrap_or_else(|| String::from("unmeasured"));
         spans.push(Span::styled(
             format!("  · tokens in {prompt} out {completion}"),
             Style::default().fg(theme.muted),
         ));
     }
-    Line::from(spans)
+    Some(Line::from(spans))
 }
 
-fn composer_lines(state: &AppState, rows: u16, theme: &Theme) -> Vec<Line<'static>> {
+fn user_message(entry: &TranscriptEntry, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let wrapped = wrap_text(&entry.text, width.saturating_sub(4));
+    let mut lines = vec![Line::from(Span::styled(
+        " You",
+        Style::default()
+            .fg(theme.peach)
+            .bg(theme.user_bg)
+            .add_modifier(Modifier::BOLD),
+    ))
+    .style(Style::default().bg(theme.user_bg))];
+    for row in wrapped {
+        lines.push(
+            Line::from(Span::styled(
+                format!("  {row}"),
+                Style::default().fg(theme.text).bg(theme.user_bg),
+            ))
+            .style(Style::default().bg(theme.user_bg)),
+        );
+    }
+    lines
+}
+
+fn assistant_message(entry: &TranscriptEntry, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let wrapped = wrap_text(&entry.text, width);
+    let mut lines = vec![Line::from(vec![
+        silk::inline_mark(theme),
+        Span::styled(
+            " Recall",
+            Style::default()
+                .fg(theme.assistant)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])];
+    for row in wrapped {
+        lines.push(Line::from(Span::styled(
+            row,
+            Style::default().fg(theme.text),
+        )));
+    }
+    if entry.cancelled {
+        lines.push(Line::from(Span::styled(
+            " [cancelled]",
+            Style::default().fg(theme.rose),
+        )));
+    }
+    lines
+}
+
+fn message_lines(
+    entry: &TranscriptEntry,
+    wrapped: &[String],
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut display = entry.clone();
+    display.text = wrapped.join("\n");
+    match entry.role {
+        ChatRole::User => user_message(&display, width, theme),
+        ChatRole::Assistant => assistant_message(&display, width, theme),
+    }
+}
+
+fn composer_content(state: &AppState, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
     let lines = state.composer.lines();
     let (cursor_line, cursor_column) = state.composer.cursor_position();
-    let rows = rows.max(1) as usize;
     let start = cursor_line.saturating_sub(rows.saturating_sub(1));
     let mut out = Vec::new();
     for (index, text) in lines.iter().enumerate().skip(start).take(rows) {
-        let mut spans = Vec::new();
-        if index == start {
-            spans.push(Span::styled(" › ", Style::default().fg(theme.peach)));
-        } else {
-            spans.push(Span::styled("   ", Style::default()));
-        }
         if index == cursor_line {
             let (before, after) = split_at_column(text, cursor_column);
-            spans.push(Span::styled(before, Style::default().fg(theme.text)));
-            if state.blink_on {
-                spans.push(Span::styled(" ", Style::default().bg(theme.iris)));
-            }
+            let mut spans = vec![Span::styled(before, Style::default().fg(theme.text))];
+            spans.push(Span::styled(" ", Style::default().bg(theme.peach)));
             spans.push(Span::styled(after, Style::default().fg(theme.text)));
+            out.push(Line::from(spans));
         } else {
-            spans.push(Span::styled(text.clone(), Style::default().fg(theme.text)));
+            out.push(Line::from(Span::styled(
+                text.clone(),
+                Style::default().fg(theme.text),
+            )));
         }
-        out.push(Line::from(spans));
     }
     out
 }
@@ -241,18 +287,213 @@ fn split_at_column(text: &str, column: usize) -> (String, String) {
     (text[..split].to_string(), text[split..].to_string())
 }
 
+fn draw_composer(frame: &mut Frame, state: &AppState, theme: &Theme, composer_rows: u16) {
+    let area = frame.area();
+    let rect = layout::chat_composer_rect(area.width, area.height, composer_rows - 2);
+    let border = if state.palette_open {
+        theme.iris
+    } else {
+        theme.peach
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border))
+        .style(Style::default().bg(theme.slate));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    frame.render_widget(
+        Paragraph::new(composer_content(state, inner.height as usize, theme)),
+        inner,
+    );
+}
+
 fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
     let hint = if state.palette_open {
         "type to filter · ↑/↓ choose · Enter run · Esc close"
     } else if state.chat_phase.is_active() {
         "Esc cancel · PgUp/PgDn scroll · End jump to latest"
     } else {
-        "Enter send · Alt+Enter newline · / commands · Ctrl+K palette · PgUp/PgDn scroll"
+        "Enter send · Alt+Enter newline · / commands · Ctrl+K palette"
     };
     Line::from(Span::styled(
         format!(" {hint}"),
         Style::default().fg(theme.muted),
     ))
+}
+
+/// Centered home composition: silk mark, wordmark, version, tagline and the
+/// composer directly beneath - one cohesive block, not a logo floating far
+/// above an input field.
+fn draw_home(frame: &mut Frame, state: &AppState, theme: &Theme, level: GraphicsLevel, area: Rect) {
+    let mark = silk::large(level, 30, None);
+    let mark_height = mark.len() as u16;
+    let composer_rows = layout::composer_rows(state.composer.lines().len() as u16);
+    let block_height = mark_height + 4 + composer_rows + 2;
+    let top = area.height.saturating_sub(block_height) / 2;
+
+    let mark_area = Rect {
+        x: area.width.saturating_sub(30) / 2,
+        y: top,
+        width: 30.min(area.width),
+        height: mark_height,
+    };
+    frame.render_widget(Paragraph::new(mark), mark_area);
+
+    let text_area = Rect {
+        x: area.x,
+        y: top + mark_height,
+        width: area.width,
+        height: 3,
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                "Recall",
+                Style::default()
+                    .fg(theme.peach)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                format!("v{}", env!("CARGO_PKG_VERSION")),
+                Style::default().fg(theme.muted),
+            )),
+            Line::from(Span::styled(
+                "A coding agent with project memory",
+                Style::default().fg(theme.text),
+            )),
+        ])
+        .alignment(Alignment::Center),
+        text_area,
+    );
+
+    draw_composer(frame, state, theme, composer_rows);
+    let hint_area = Rect {
+        x: area.x,
+        y: area.height.saturating_sub(1),
+        width: area.width,
+        height: 1,
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "/ commands · Ctrl+K palette · type to begin",
+            Style::default().fg(theme.muted),
+        )))
+        .alignment(Alignment::Center),
+        hint_area,
+    );
+}
+
+fn draw_conversation(
+    frame: &mut Frame,
+    state: &AppState,
+    theme: &Theme,
+    area: Rect,
+    cache: &mut TranscriptCache,
+    _level: GraphicsLevel,
+) {
+    let composer_rows = layout::composer_rows(state.composer.lines().len() as u16);
+    let transcript_rect = layout::chat_transcript_rect(area.width, area.height, composer_rows - 2);
+    let reading = (transcript_rect.width.saturating_sub(6)).min(MAX_READING_WIDTH) as usize;
+    let left = (transcript_rect.width - reading as u16) / 2;
+
+    let wrapped = cache.wrapped(&state.transcript, reading as u16);
+    let heights: Vec<usize> = wrapped.iter().map(|lines| lines.len() + 2).collect();
+    let total: usize = heights.iter().sum();
+    let view = transcript_rect.height as usize;
+    let max_offset = total.saturating_sub(view);
+    let offset = if state.follow_tail {
+        max_offset
+    } else {
+        state.scroll_top.min(max_offset)
+    };
+    cache.viewport = Some((total, view));
+
+    let mut rows: Vec<Line> = Vec::new();
+    let mut position = 0usize;
+    for (index, entry) in state.transcript.iter().enumerate() {
+        let height = heights[index];
+        if position + height <= offset {
+            position += height;
+            continue;
+        }
+        if position >= offset + view {
+            break;
+        }
+        let lines = message_lines(entry, &wrapped[index], reading, theme);
+        for (line_index, line) in lines.into_iter().enumerate() {
+            let global = position + line_index;
+            if global >= offset && global < offset + view {
+                rows.push(line);
+            }
+        }
+        if position + height > offset && position + height <= offset + view {
+            rows.push(Line::from(""));
+        }
+        position += height;
+    }
+    frame.render_widget(
+        Paragraph::new(rows),
+        Rect {
+            x: transcript_rect.x + left,
+            y: transcript_rect.y,
+            width: reading as u16,
+            height: transcript_rect.height,
+        },
+    );
+
+    // Restrained scrollbar: muted track, subdued thumb, accent while the user
+    // is navigating away from the tail.
+    if total > view && view > 0 {
+        let track_x = transcript_rect.x + transcript_rect.width.saturating_sub(1);
+        let thumb = (view * view / total).max(1);
+        let thumb_top = offset
+            .saturating_mul(view - thumb)
+            .checked_div(max_offset)
+            .unwrap_or(0);
+        let thumb_color = if state.follow_tail {
+            theme.muted
+        } else {
+            theme.iris
+        };
+        for row in 0..view {
+            let in_thumb = row >= thumb_top && row < thumb_top + thumb;
+            let (symbol, style) = if in_thumb {
+                ("┃", Style::default().fg(thumb_color))
+            } else {
+                ("│", Style::default().fg(theme.slate))
+            };
+            frame
+                .buffer_mut()
+                .set_string(track_x, transcript_rect.y + row as u16, symbol, style);
+        }
+    }
+
+    // Jump-to-latest appears only when the user scrolled away.
+    if !state.follow_tail {
+        let rect = layout::jump_button_rect(area.width, area.height, composer_rows - 2);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                " ↓ latest  ",
+                Style::default()
+                    .fg(theme.ink)
+                    .bg(theme.peach)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            rect,
+        );
+    }
+
+    if let Some(activity) = activity_line(state, theme) {
+        frame.render_widget(
+            Paragraph::new(activity),
+            layout::chat_status_rect(area.width, area.height, composer_rows - 2),
+        );
+    }
+    draw_composer(frame, state, theme, composer_rows);
+    frame.render_widget(
+        Paragraph::new(footer_line(state, theme)),
+        layout::chat_footer_rect(area.width, area.height),
+    );
 }
 
 fn draw_palette(frame: &mut Frame, state: &AppState, theme: &Theme) {
@@ -278,6 +519,7 @@ fn draw_palette(frame: &mut Frame, state: &AppState, theme: &Theme) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.iris))
+        .style(Style::default().bg(theme.slate))
         .title(Span::styled(
             " command palette ",
             Style::default().fg(theme.peach),
@@ -337,7 +579,9 @@ fn draw_autocomplete(frame: &mut Frame, state: &AppState, theme: &Theme, compose
 
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut TranscriptCache) {
     let area = frame.area();
+    let level = GraphicsLevel::from_env(theme).unwrap_or(GraphicsLevel::Mono);
     let composer_rows = layout::composer_rows(state.composer.lines().len() as u16);
+    let home = state.transcript.is_empty() && state.composer.is_empty();
 
     frame.render_widget(
         Paragraph::new(header_line(state, theme)),
@@ -349,139 +593,13 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut Tran
         },
     );
 
-    let transcript_rect = layout::chat_transcript_rect(area.width, area.height, composer_rows);
-    let width = transcript_rect.width.saturating_sub(4 * space::XS) as usize;
-
-    if state.transcript.is_empty() {
-        let art = logo::rope_lines(theme);
-        let art_height = art.len() as u16;
-        let start = transcript_rect.y + transcript_rect.height.saturating_sub(9) / 2;
-        let art_area = Rect {
-            x: transcript_rect.width.saturating_sub(22) / 2,
-            y: start,
-            width: 22,
-            height: art_height,
-        };
-        frame.render_widget(Paragraph::new(art), art_area);
-        let text_area = Rect {
-            x: transcript_rect.x,
-            y: start + art_height + 1,
-            width: transcript_rect.width,
-            height: 2,
-        };
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(Span::styled(
-                    "What are we building?",
-                    Style::default()
-                        .fg(theme.peach)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    "Ask anything, or type / for commands",
-                    Style::default().fg(theme.muted),
-                )),
-            ])
-            .alignment(Alignment::Center),
-            text_area,
-        );
+    if home {
+        draw_home(frame, state, theme, level, area);
     } else {
-        let wrapped = cache.wrapped(&state.transcript, width as u16);
-        let heights: Vec<usize> = wrapped.iter().map(|lines| lines.len() + 1).collect();
-        let total: usize = heights.iter().sum();
-        let view = transcript_rect.height as usize;
-        let max_offset = total.saturating_sub(view);
-        let offset = if state.follow_tail {
-            max_offset
-        } else {
-            state.scroll_top.min(max_offset)
-        };
-        cache.viewport = Some((total, view));
-        let mut rows: Vec<Line> = Vec::new();
-        let mut position = 0usize;
-        for (index, entry) in state.transcript.iter().enumerate() {
-            let height = heights[index];
-            if position + height <= offset {
-                position += height;
-                continue;
-            }
-            if position >= offset + view {
-                break;
-            }
-            let lines = entry_lines(entry.role, &wrapped[index], entry.cancelled, theme);
-            for (line_index, line) in lines.into_iter().enumerate() {
-                let global = position + line_index;
-                if global >= offset && global < offset + view {
-                    rows.push(line);
-                }
-            }
-            rows.push(Line::from(""));
-            position += height;
-        }
-        frame.render_widget(
-            Paragraph::new(rows),
-            Rect {
-                x: space::XS * 2,
-                y: transcript_rect.y,
-                width: transcript_rect.width.saturating_sub(space::XS * 4),
-                height: transcript_rect.height,
-            },
-        );
-
-        // Subtle scrollbar when the transcript overflows.
-        if total > view && view > 0 {
-            let track_x = transcript_rect.x + transcript_rect.width.saturating_sub(1);
-            let thumb = (view * view / total).max(1);
-            let thumb_top = offset
-                .saturating_mul(view - thumb)
-                .checked_div(max_offset)
-                .unwrap_or(0);
-            for row in 0..view {
-                let in_thumb = row >= thumb_top && row < thumb_top + thumb;
-                let (symbol, style) = if in_thumb {
-                    ("█", Style::default().fg(theme.iris))
-                } else {
-                    ("│", Style::default().fg(theme.slate))
-                };
-                frame.buffer_mut().set_string(
-                    track_x,
-                    transcript_rect.y + row as u16,
-                    symbol,
-                    style,
-                );
-            }
-        }
-
-        // Jump-to-latest appears only when the user scrolled away.
-        if !state.follow_tail {
-            let rect = layout::jump_button_rect(area.width, area.height, composer_rows);
-            frame.render_widget(
-                ratatui::widgets::Paragraph::new(Span::styled(
-                    " ↓ latest  ",
-                    Style::default()
-                        .fg(theme.ink)
-                        .bg(theme.peach)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                rect,
-            );
-        }
+        draw_conversation(frame, state, theme, area, cache, level);
     }
 
-    frame.render_widget(
-        Paragraph::new(status_line(state, theme)),
-        layout::chat_status_rect(area.width, area.height, composer_rows),
-    );
-    frame.render_widget(
-        Paragraph::new(composer_lines(state, composer_rows, theme)),
-        layout::chat_composer_rect(area.width, area.height, composer_rows),
-    );
-    frame.render_widget(
-        Paragraph::new(footer_line(state, theme)),
-        layout::chat_footer_rect(area.width, area.height),
-    );
-
-    draw_autocomplete(frame, state, theme, composer_rows);
+    draw_autocomplete(frame, state, theme, composer_rows - 2);
     if state.palette_open {
         draw_palette(frame, state, theme);
     }
@@ -518,27 +636,79 @@ mod tests {
     }
 
     #[test]
-    fn empty_state_prompts_and_composer_is_visible() {
+    fn home_shows_brand_version_tagline_and_composer_together() {
         let text = render_at(&chat_state(), 100, 30);
-        assert!(text.contains("What are we building?"));
-        assert!(text.contains("Ask anything"));
         assert!(text.contains("Recall"));
+        assert!(text.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(text.contains("A coding agent with project memory"));
+        assert!(
+            text.contains('▀') || text.contains('█'),
+            "silk mark present"
+        );
         assert!(text.contains("main"));
     }
 
     #[test]
-    fn messages_are_distinct_and_wrapped() {
+    fn home_collapses_once_a_draft_begins() {
+        let mut state = chat_state();
+        state.composer.insert("h");
+        let text = render_at(&state, 100, 30);
+        assert!(
+            !text.contains("A coding agent with project memory"),
+            "branding collapsed"
+        );
+        assert!(text.contains('h'), "the typed character is visible");
+    }
+
+    #[test]
+    fn home_returns_when_the_conversation_is_cleared() {
+        let mut state = chat_state();
+        state
+            .transcript
+            .push(TranscriptEntry::new(ChatRole::User, "hello"));
+        let conversation = render_at(&state, 100, 30);
+        assert!(!conversation.contains("A coding agent with project memory"));
+        state.transcript.clear();
+        assert!(render_at(&state, 100, 30).contains("A coding agent with project memory"));
+    }
+
+    #[test]
+    fn messages_have_distinct_roles() {
         let mut state = chat_state();
         state
             .transcript
             .push(TranscriptEntry::new(ChatRole::User, "hello there"));
+        state
+            .transcript
+            .push(TranscriptEntry::new(ChatRole::Assistant, "general answer"));
+        let text = render_at(&state, 80, 24);
+        assert!(text.contains("You"));
+        assert!(text.contains("Recall"));
+        assert!(text.contains("hello there"));
+        assert!(text.contains("general answer"));
+    }
+
+    #[test]
+    fn long_prose_respects_the_reading_measure() {
+        let mut state = chat_state();
         state.transcript.push(TranscriptEntry::new(
             ChatRole::Assistant,
-            &"word ".repeat(60),
+            &"word ".repeat(200),
         ));
-        let text = render_at(&state, 80, 24);
-        assert!(text.contains("› hello there"));
-        assert!(text.contains("∞ word"));
+        let text = render_at(&state, 140, 40);
+        assert!(text.contains("word"));
+        // Measure per rendered row: the buffer is flattened row by row, so a
+        // row is a fixed-width slice.
+        let row_width = 140usize;
+        let chars: Vec<char> = text.chars().collect();
+        for row in chars.chunks(row_width) {
+            let row: String = row.iter().collect();
+            let words = row.matches("word").count();
+            assert!(
+                words * 5 <= MAX_READING_WIDTH as usize + 5,
+                "a row shows {words} words, beyond the reading measure"
+            );
+        }
     }
 
     #[test]
@@ -550,7 +720,7 @@ mod tests {
         state
             .transcript
             .push(TranscriptEntry::new(ChatRole::Assistant, "hi"));
-        for (w, h) in [(80, 24), (100, 30), (140, 40), (61, 19)] {
+        for (w, h) in [(61, 19), (80, 24), (100, 30), (140, 40)] {
             let text = render_at(&state, w, h);
             assert!(text.contains("hello"), "{w}x{h}");
         }
@@ -606,5 +776,45 @@ mod tests {
         entry.cancelled = true;
         state.transcript.push(entry);
         assert!(render_at(&state, 100, 30).contains("[cancelled]"));
+    }
+
+    #[test]
+    fn activity_line_reports_only_real_states() {
+        let mut state = chat_state();
+        assert!(
+            activity_line(&state, &Theme::graphite()).is_none(),
+            "idle shows nothing"
+        );
+        state.chat_phase = ChatPhase::Waiting {
+            request_id: 1,
+            started_ms: 0,
+        };
+        state.elapsed_ms = 1500;
+        let line = activity_line(&state, &Theme::graphite()).expect("activity");
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(text.contains("Waiting for response"));
+        assert!(text.contains("1.5s"));
+    }
+
+    #[test]
+    fn monochrome_renders_without_color() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+        let mut cache = TranscriptCache::default();
+        let state = chat_state();
+        terminal
+            .draw(|frame| draw(frame, &state, &Theme::mono(), &mut cache))
+            .expect("draw");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Recall"));
     }
 }
