@@ -3,6 +3,15 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-12 · Sessions, sidebar and post-render scrolling fix (PR #18)
+
+- **Status:** PR open for owner review on `feat/sessions-sidebar`.
+- **Scrolling root cause (confirmed):** the production event loop drew the frame but never fed the renderer's measured viewport back to the reducer; only the test harness did. `max_scroll` stayed 0, so every scroll clamped to the top. Fixed by a shared `post_render_events` path used by both the loop and the tests.
+- **Done:** SQLite history store (engine-level, WAL, versioned schema, atomic writes, cascade delete); original Markdown, states and usage preserved; no credential columns; `RECALL_HISTORY=off` and `/history` for session-only mode, which uses an in-memory store; deterministic titles with rename; collapsible sidebar (docked >=100 columns, overlay otherwise) with search, resume, rename, delete-with-confirm, keyboard and mouse, own scrolling; `/chats /resume /rename /search /history` and Ctrl+B; session switching refused during streaming; cancelled partials excluded from provider history; wheel routed by pointer position; uniform user-message and code-block background rectangles; ADR 0010.
+- **Evidence:** fmt and Clippy `-D warnings` clean; 371 tests pass locally (338 unit, 16 transport, 4 CLI, 13 pipeline). Restart persistence, schema refusal, interrupted writes, project isolation, credential-column absence and uniform background cells are covered. Renders at 61x19, 80x24, 100x30, 140x40 via TestBackend; no real-terminal recording here.
+- **Known limitations:** search matches conversation titles (not message bodies); sidebar Settings/Account rows wait for those features; the composer has no horizontal scrolling; mouse hit-testing for code copy is disabled while a popup is open.
+- **Next:** PR #19 preferences and final polish, #20 README and demo, #21+ the coding engine.
+
 ## 2026-12-12 · Markdown, code blocks, popup and composer editing (PR #17)
 
 - **Status:** PR open for owner review on `feat/markdown-code-popup`.

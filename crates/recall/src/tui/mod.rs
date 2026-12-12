@@ -25,6 +25,7 @@ use crate::async_transport::{AsyncSubqTransport, StreamEvent, TimeoutPolicy};
 use crate::auth::{AuthState, CredentialStatus, SaveChoice};
 use crate::chat::Message;
 use crate::provider::ProviderError;
+use crate::session_store::{HistoryMode, SessionStore};
 use app::{AppEvent, AppState, ChatOutcome, Effect, FailureKind, Screen};
 use std::io;
 use std::time::Instant;
@@ -210,12 +211,25 @@ impl Drop for Worker {
     }
 }
 
+/// The one post-render feedback path. Both the production loop and the
+/// integration tests call this, so a missing feedback step fails the tests.
+pub fn post_render_events(cache: &mut render::chat::TranscriptCache) -> Option<AppEvent> {
+    cache
+        .viewport
+        .take()
+        .map(|(total_lines, view_height)| AppEvent::ViewportInfo {
+            total_lines,
+            view_height,
+        })
+}
+
 fn execute(
     effect: Effect,
     state: &mut AppState,
     auth: &mut AuthState,
     worker: &mut Worker,
     clipboard: &mut dyn crate::tui::clipboard::Clipboard,
+    store: &mut SessionStore,
 ) {
     match effect {
         Effect::Quit => state.should_quit = true,
@@ -282,6 +296,107 @@ fn execute(
                 Err(error) => state.notice = Some(error),
             }
         }
+        Effect::RefreshSessions { query } => {
+            let project = state.project.clone();
+            let result = if query.trim().is_empty() {
+                store.list_sessions(&project)
+            } else {
+                store.search_sessions(&project, query.trim())
+            };
+            match result {
+                Ok(sessions) => {
+                    // Queue the reload through the next reduce call.
+                    state.sessions = sessions;
+                }
+                Err(error) => state.notice = Some(format!("history error: {error}")),
+            }
+        }
+        Effect::OpenSession { id } => match store.load_messages(&id) {
+            Ok(messages) => match store.get_session(&id) {
+                Ok(Some(session)) => {
+                    state.sidebar_open = false;
+                    for effect in
+                        app::reduce(state, AppEvent::SessionRestored { session, messages })
+                    {
+                        execute(effect, state, auth, worker, clipboard, store);
+                    }
+                }
+                Ok(None) => {
+                    state.notice = Some(String::from("That conversation no longer exists."))
+                }
+                Err(error) => state.notice = Some(format!("history error: {error}")),
+            },
+            Err(error) => state.notice = Some(format!("history error: {error}")),
+        },
+        Effect::AppendHistory {
+            session_id,
+            title,
+            turn,
+            role,
+            content,
+            state: message_state,
+            usage_json,
+        } => {
+            // Create the session on first use, then append.
+            let session_id = match (session_id, &title) {
+                (Some(id), _) => Some(id),
+                (None, Some(title)) => {
+                    let project = state.project.clone();
+                    let model = state
+                        .last_model
+                        .clone()
+                        .unwrap_or_else(|| crate::provider::DEFAULT_MODEL.to_string());
+                    match store.create_session(&project, title, &model) {
+                        Ok(session) => {
+                            let id = session.id.clone();
+                            state.active_session = Some(session);
+                            Some(id)
+                        }
+                        Err(error) => {
+                            state.notice = Some(format!("history error: {error}"));
+                            None
+                        }
+                    }
+                }
+                (None, None) => None,
+            };
+            if let Some(session_id) = session_id {
+                if let Err(error) = store.append_message(
+                    &session_id,
+                    turn,
+                    role,
+                    &content,
+                    message_state,
+                    usage_json.as_deref(),
+                ) {
+                    state.notice = Some(format!("history error: {error}"));
+                }
+            }
+        }
+        Effect::RenameSession { id, title } => {
+            if let Err(error) = store.rename_session(&id, &title) {
+                state.notice = Some(format!("history error: {error}"));
+            } else {
+                if let Some(active) = &mut state.active_session {
+                    if active.id == id {
+                        active.title = title.clone();
+                    }
+                }
+                state.notice = Some(format!("Renamed to \u{201c}{title}\u{201d}."));
+            }
+        }
+        Effect::DeleteSession { id } => {
+            if let Err(error) = store.delete_session(&id) {
+                state.notice = Some(format!("history error: {error}"));
+            } else {
+                state.sessions.retain(|session| session.id != id);
+                if state.active_session.as_ref().map(|s| s.id.as_str()) == Some(id.as_str()) {
+                    state.active_session = None;
+                    state.transcript.clear();
+                }
+                state.notice = Some(String::from("Conversation deleted."));
+            }
+        }
         Effect::Logout => {
             if let Err(error) = auth.logout() {
                 state.notice = Some(format!("logout error: {error}"));
@@ -301,6 +416,7 @@ fn apply(
     auth: &mut AuthState,
     worker: &mut Worker,
     clipboard: &mut dyn crate::tui::clipboard::Clipboard,
+    store: &mut SessionStore,
 ) {
     // A real provider outcome is what verifies or rejects a credential; the
     // header must never keep saying "unverified" after a successful reply.
@@ -325,7 +441,7 @@ fn apply(
         state.connection = connection_from(auth);
     }
     for effect in app::reduce(state, event) {
-        execute(effect, state, auth, worker, clipboard);
+        execute(effect, state, auth, worker, clipboard, store);
     }
 }
 
@@ -348,6 +464,22 @@ pub fn run(theme: Theme) -> io::Result<()> {
     let mut worker = Worker::new(transport, ui_sender);
     let started = Instant::now();
     let mut clipboard = crate::tui::clipboard::SystemClipboard::new();
+    // History stays local. Session-only mode keeps an in-memory store so no
+    // conversation text touches disk.
+    let mut store = match state.history_mode {
+        HistoryMode::Local => {
+            let path = crate::platform::PlatformPaths::resolve()
+                .data_dir
+                .join("history.db");
+            SessionStore::open(&path).unwrap_or_else(|error| {
+                state.notice = Some(format!(
+                    "history unavailable ({error}); continuing session-only"
+                ));
+                SessionStore::in_memory().expect("in-memory store")
+            })
+        }
+        HistoryMode::SessionOnly => SessionStore::in_memory().expect("in-memory store"),
+    };
     let result = event_loop(
         &mut terminal,
         &mut state,
@@ -357,6 +489,7 @@ pub fn run(theme: Theme) -> io::Result<()> {
         &theme,
         started,
         &mut clipboard,
+        &mut store,
     );
     drop(worker);
     drop(guard);
@@ -373,17 +506,24 @@ fn event_loop(
     theme: &Theme,
     started: Instant,
     clipboard: &mut dyn crate::tui::clipboard::Clipboard,
+    store: &mut SessionStore,
 ) -> io::Result<()> {
     use ratatui::crossterm::event;
     let mut cache = render::chat::TranscriptCache::default();
     loop {
         terminal.draw(|frame| render::draw(frame, state, theme, &mut cache))?;
+        // Post-render feedback: the renderer measured the transcript, and
+        // the reducer needs it for exact scrolling. Shared with the tests so
+        // the harness cannot drift from production behavior.
+        if let Some(event) = post_render_events(&mut cache) {
+            apply(event, state, auth, worker, clipboard, store);
+        }
         if state.should_quit {
             return Ok(());
         }
         // Drain worker events first; batching happens here, once per frame.
         while let Ok(event) = receiver.try_recv() {
-            apply(event, state, auth, worker, clipboard);
+            apply(event, state, auth, worker, clipboard, store);
         }
         if let Some(interval) = state.animation_interval() {
             if !event::poll(interval)? {
@@ -394,7 +534,7 @@ fn event_loop(
                         elapsed_ms: started.elapsed().as_millis() as u64,
                     }
                 };
-                apply(tick, state, auth, worker, clipboard);
+                apply(tick, state, auth, worker, clipboard, store);
                 continue;
             }
         }
@@ -430,12 +570,13 @@ fn event_loop(
                             auth,
                             worker,
                             clipboard,
+                            store,
                         );
                         continue;
                     }
                 }
             }
-            apply(app_event, state, auth, worker, clipboard);
+            apply(app_event, state, auth, worker, clipboard, store);
         }
     }
 }
@@ -470,6 +611,7 @@ mod tests {
             &mut auth,
             &mut worker,
             &mut clipboard(),
+            &mut SessionStore::in_memory().expect("store"),
         );
         assert!(state.should_quit);
     }
@@ -490,6 +632,7 @@ mod tests {
             &mut auth,
             &mut worker,
             &mut clipboard(),
+            &mut SessionStore::in_memory().expect("store"),
         );
         assert_eq!(state.screen, Screen::Welcome);
         assert!(state.auth_input.is_empty(), "input is cleared after use");
@@ -512,6 +655,7 @@ mod tests {
             &mut auth,
             &mut worker,
             &mut clipboard(),
+            &mut SessionStore::in_memory().expect("store"),
         );
         assert_eq!(state.screen, Screen::Welcome);
         assert!(state.connection.has_credential);
@@ -540,6 +684,7 @@ mod tests {
             &mut auth,
             &mut worker,
             &mut clipboard(),
+            &mut SessionStore::in_memory().expect("store"),
         );
         assert_eq!(state.screen, Screen::Chat);
     }
@@ -555,6 +700,7 @@ mod tests {
             &mut auth,
             &mut worker,
             &mut clipboard(),
+            &mut SessionStore::in_memory().expect("store"),
         );
         assert_eq!(auth.key(), None);
         assert!(!state.connection.has_credential);

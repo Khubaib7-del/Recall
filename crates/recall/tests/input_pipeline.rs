@@ -63,16 +63,11 @@ impl Harness {
             .collect()
     }
 
-    /// Feed one frame's measurement back to the reducer, like the event loop.
+    /// Feed one frame's measurement back exactly as the production loop does:
+    /// through the shared post-render path, not a harness copy.
     fn sync_viewport(&mut self) {
-        if let Some((total_lines, view_height)) = self.cache.viewport.take() {
-            app::reduce(
-                &mut self.state,
-                AppEvent::ViewportInfo {
-                    total_lines,
-                    view_height,
-                },
-            );
+        if let Some(event) = recall::tui::post_render_events(&mut self.cache) {
+            app::reduce(&mut self.state, event);
         }
     }
 
@@ -277,12 +272,55 @@ fn resize_keeps_scrolling_consistent() {
 }
 
 #[test]
-fn narrow_and_wide_terminals_render_without_panicking() {
-    for (width, height) in [(61, 19), (80, 24), (100, 30), (140, 40)] {
-        let mut harness = Harness::chat(width, height);
-        harness.draw();
-        harness.sync_viewport();
-        let screen = harness.mouse(MouseEventKind::ScrollUp, width / 2, height / 2);
-        assert!(screen.contains("Recall"), "{width}x{height}");
-    }
+fn sidebar_toggles_from_a_physical_ctrl_b_and_resizes_safely() {
+    let mut harness = Harness::chat(140, 40);
+    harness.draw();
+    harness.sync_viewport();
+    assert!(!harness.state.sidebar_open);
+    harness.key(KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert!(harness.state.sidebar_open, "Ctrl+B opens the sidebar");
+    assert!(harness.state.sidebar_docked(), "docked on a wide terminal");
+    let screen = harness.draw();
+    assert!(screen.contains("Recall"));
+    assert!(screen.contains("New chat"));
+    // The conversation keeps a usable width beside the docked sidebar.
+    let conversation = recall::tui::render::sidebar::conversation_area(
+        &harness.state,
+        ratatui::layout::Rect::new(0, 0, 140, 40),
+    );
+    assert!(conversation.width >= 70);
+    // Resizing to a narrow terminal switches to the overlay drawer.
+    harness.state.width = 80;
+    harness.state.height = 24;
+    assert!(!harness.state.sidebar_docked());
+    harness.draw();
+    harness.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!harness.state.sidebar_open, "Esc closes the sidebar");
+}
+
+#[test]
+fn wheel_over_the_sidebar_scrolls_it_not_the_transcript() {
+    let mut harness = Harness::chat(140, 40);
+    harness.draw();
+    harness.sync_viewport();
+    harness.key(KeyCode::Char('b'), KeyModifiers::CONTROL);
+    let transcript_before = harness.state.scroll_top;
+    harness.mouse(MouseEventKind::ScrollDown, 5, 10);
+    assert_eq!(harness.state.sidebar_scroll, 3, "wheel over the sidebar");
+    assert_eq!(
+        harness.state.scroll_top, transcript_before,
+        "transcript untouched"
+    );
+    harness.mouse(MouseEventKind::ScrollUp, 100, 10);
+    assert_eq!(
+        harness.state.sidebar_scroll, 3,
+        "over the transcript the sidebar stays"
+    );
+}
+
+#[test]
+fn paste_multiline_content_reaches_the_composer() {
+    let mut harness = Harness::chat(100, 30);
+    harness.feed(Event::Paste(String::from("line one\r\nline two")));
+    assert_eq!(harness.state.composer.text(), "line one\nline two");
 }

@@ -154,6 +154,26 @@ pub fn auth_control_at(width: u16, height: u16, column: u16, row: u16) -> Option
             && row < rect.y + rect.height
     })
 }
+/// Sidebar geometry, shared by the renderer and wheel routing.
+pub const SIDEBAR_WIDTH: u16 = 30;
+pub const MIN_CONVERSATION_WIDTH: u16 = 70;
+
+/// The sidebar occupies the left edge: docked it takes a column, as an
+/// overlay it floats over the conversation at the same position.
+pub fn sidebar_rect_for(width: u16, height: u16, docked: bool) -> Rect {
+    let sidebar = if docked {
+        SIDEBAR_WIDTH.min(width.saturating_sub(MIN_CONVERSATION_WIDTH))
+    } else {
+        SIDEBAR_WIDTH.min(width.saturating_sub(10))
+    };
+    Rect {
+        x: 0,
+        y: 0,
+        width: sidebar,
+        height,
+    }
+}
+
 /// Clickable controls on the offline screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfflineControl {

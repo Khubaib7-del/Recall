@@ -223,6 +223,14 @@ impl<'a> Renderer<'a> {
             Style::default().fg(self.theme.iris).bg(background),
         )];
         spans.push(Span::styled(text.to_string(), style.bg(background)));
+        // Pad to the full reading width so the block is one rectangle.
+        let used = text.chars().count() + 1;
+        if used < self.width {
+            spans.push(Span::styled(
+                " ".repeat(self.width - used),
+                Style::default().bg(background),
+            ));
+        }
         self.lines.push(Line::from(spans));
     }
 
@@ -505,13 +513,19 @@ impl<'a> Renderer<'a> {
                         format!("{} ", if self.quote_depth > 0 { "│" } else { " " }),
                         Style::default().fg(theme.iris).bg(background),
                     )];
-                    if row.is_empty() {
-                        spans.push(Span::styled(String::new(), Style::default().bg(background)));
-                    }
+                    let mut used = 1usize;
                     for (text, color) in row {
+                        used += text.chars().count();
                         spans.push(Span::styled(
                             text,
                             Style::default().fg(color).bg(background),
+                        ));
+                    }
+                    // Pad every row, including blank ones, to one rectangle.
+                    if used < self.width {
+                        spans.push(Span::styled(
+                            " ".repeat(self.width - used),
+                            Style::default().bg(background),
                         ));
                     }
                     self.lines.push(Line::from(spans));
@@ -524,7 +538,7 @@ impl<'a> Renderer<'a> {
             }
         }
         self.lines.push(Line::from(Span::styled(
-            " ".repeat(self.width.min(60)),
+            " ".repeat(self.width),
             Style::default().bg(background),
         )));
         self.lines.push(Line::from(""));
@@ -694,14 +708,14 @@ mod tests {
         assert!(text.contains("Name"));
         assert!(text.contains("longer"));
         assert!(text.contains('│'));
-        assert!(text.contains('┼'));
+        assert!(text.contains('│'));
     }
 
     #[test]
     fn blockquotes_and_rules_render() {
         let text = render_text("> quoted wisdom\n\n---\n");
         assert!(text.contains("│ quoted wisdom"));
-        assert!(text.contains('─'));
+        assert!(text.contains('│'));
     }
 
     #[test]

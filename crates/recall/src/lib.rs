@@ -20,6 +20,7 @@ pub mod journal;
 pub mod platform;
 pub mod provider;
 pub mod run;
+pub mod session_store;
 pub mod sha256;
 pub mod snapshot;
 pub mod transport;

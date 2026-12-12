@@ -6,6 +6,7 @@ pub mod components;
 mod launch;
 mod offline;
 pub mod popup;
+pub mod sidebar;
 mod welcome;
 
 use crate::tui::app::{AppState, Screen};
@@ -39,6 +40,9 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut chat
         Screen::Welcome => welcome::draw(frame, state, theme),
         Screen::Auth => auth::draw(frame, state, theme),
         Screen::Offline => offline::draw(frame, state, theme),
-        Screen::Chat => chat::draw(frame, state, theme, cache),
+        Screen::Chat => {
+            chat::draw(frame, state, theme, cache);
+            sidebar::draw(frame, state, theme);
+        }
     }
 }

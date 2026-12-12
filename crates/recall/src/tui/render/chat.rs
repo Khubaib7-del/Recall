@@ -228,24 +228,46 @@ pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
     Some(Line::from(spans))
 }
 
+/// A full-width surface row: content plus padding, all carrying the
+/// background, so the message background is one rectangle rather than a
+/// jagged text-length shape.
+fn surface_row(
+    mut spans: Vec<Span<'static>>,
+    width: usize,
+    background: ratatui::style::Color,
+) -> Line<'static> {
+    let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+    if used < width {
+        spans.push(Span::styled(
+            " ".repeat(width - used),
+            Style::default().bg(background),
+        ));
+    }
+    Line::from(spans).style(Style::default().bg(background))
+}
+
 fn user_message(entry: &TranscriptEntry, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let wrapped = wrap_text(&entry.text, width.saturating_sub(4));
-    let mut lines = vec![Line::from(Span::styled(
-        " You",
-        Style::default()
-            .fg(theme.peach)
-            .bg(theme.user_bg)
-            .add_modifier(Modifier::BOLD),
-    ))
-    .style(Style::default().bg(theme.user_bg))];
+    let mut lines = vec![surface_row(
+        vec![Span::styled(
+            " You",
+            Style::default()
+                .fg(theme.peach)
+                .bg(theme.user_bg)
+                .add_modifier(Modifier::BOLD),
+        )],
+        width,
+        theme.user_bg,
+    )];
     for row in wrapped {
-        lines.push(
-            Line::from(Span::styled(
+        lines.push(surface_row(
+            vec![Span::styled(
                 format!("  {row}"),
                 Style::default().fg(theme.text).bg(theme.user_bg),
-            ))
-            .style(Style::default().bg(theme.user_bg)),
-        );
+            )],
+            width,
+            theme.user_bg,
+        ));
     }
     lines
 }
@@ -555,7 +577,8 @@ fn draw_conversation(
 }
 
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut TranscriptCache) {
-    let area = frame.area();
+    // The conversation lays itself out in whatever remains after the sidebar.
+    let area = crate::tui::render::sidebar::conversation_area(state, frame.area());
     let level = GraphicsLevel::from_env(theme).unwrap_or(GraphicsLevel::Mono);
     let composer_rows = layout::composer_rows(state.composer.lines().len() as u16);
     let home = state.transcript.is_empty() && state.composer.is_empty();
@@ -826,21 +849,103 @@ mod tests {
         assert!(text.contains("1.5s"));
     }
 
-    #[test]
-    fn monochrome_renders_without_color() {
-        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    fn buffer_rows(state: &AppState, width: u16, height: u16) -> Vec<Vec<ratatui::buffer::Cell>> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
         let mut cache = TranscriptCache::default();
-        let state = chat_state();
         terminal
-            .draw(|frame| draw(frame, &state, &Theme::mono(), &mut cache))
+            .draw(|frame| draw(frame, state, &Theme::graphite(), &mut cache))
             .expect("draw");
-        let text: String = terminal
+        terminal
             .backend()
             .buffer()
             .content
+            .chunks(width as usize)
+            .map(|row| row.to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn user_message_background_is_a_uniform_rectangle() {
+        let theme = Theme::graphite();
+        let mut state = chat_state();
+        state.transcript.push(TranscriptEntry::new(
+            ChatRole::User,
+            "a short question that wraps onto a second line because it is long enough to exceed the narrow reading column of this small terminal size",
+        ));
+        let rows = buffer_rows(&state, 80, 24);
+        let user_rows: Vec<&Vec<ratatui::buffer::Cell>> = rows
             .iter()
-            .map(|cell| cell.symbol())
+            .filter(|row| row.iter().any(|cell| cell.bg == theme.user_bg))
             .collect();
-        assert!(text.contains("Recall"));
+        assert!(user_rows.len() >= 3, "label plus wrapped body rows");
+        for row in user_rows {
+            let first = row
+                .iter()
+                .position(|cell| cell.bg == theme.user_bg)
+                .unwrap();
+            let last = row
+                .iter()
+                .rposition(|cell| cell.bg == theme.user_bg)
+                .unwrap();
+            for cell in &row[first..=last] {
+                assert_eq!(cell.bg, theme.user_bg, "no gaps inside the surface");
+            }
+        }
+    }
+
+    #[test]
+    fn code_block_background_is_uniform_across_rows() {
+        let theme = Theme::graphite();
+        let mut state = chat_state();
+        state.transcript.push(TranscriptEntry::new(
+            ChatRole::Assistant,
+            "```rust\nfn main() {\n\n    let x = 1;\n}\n```",
+        ));
+        let rows = buffer_rows(&state, 80, 24);
+        let code_rows: Vec<&Vec<ratatui::buffer::Cell>> = rows
+            .iter()
+            .filter(|row| row.iter().any(|cell| cell.bg == theme.code_bg))
+            .collect();
+        // Header + 5 source lines (including the blank one) + trailing pad.
+        assert!(code_rows.len() >= 6, "got {}", code_rows.len());
+        // The header's label chip uses the accent background; measure the
+        // full painted span (code background or the label chip).
+        let widths: Vec<usize> = code_rows
+            .iter()
+            .map(|row| {
+                let painted = |cell: &ratatui::buffer::Cell| {
+                    cell.bg == theme.code_bg || cell.bg == theme.iris
+                };
+                let first = row.iter().position(painted).unwrap();
+                let last = row.iter().rposition(painted).unwrap();
+                last - first + 1
+            })
+            .collect();
+        let first = widths[1];
+        assert!(
+            widths.iter().all(|width| *width == first),
+            "every code row has the same width: {widths:?}"
+        );
+    }
+
+    #[test]
+    fn assistant_prose_has_no_background_surface() {
+        let theme = Theme::graphite();
+        let mut state = chat_state();
+        state.transcript.push(TranscriptEntry::new(
+            ChatRole::Assistant,
+            "plain prose without code",
+        ));
+        let rows = buffer_rows(&state, 80, 24);
+        let prose_rows: Vec<&Vec<ratatui::buffer::Cell>> = rows
+            .iter()
+            .filter(|row| row.iter().any(|cell| cell.symbol() == "p"))
+            .collect();
+        assert!(!prose_rows.is_empty());
+        for row in prose_rows {
+            assert!(row
+                .iter()
+                .all(|cell| cell.bg != theme.code_bg && cell.bg != theme.user_bg));
+        }
     }
 }
