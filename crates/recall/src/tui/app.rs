@@ -94,16 +94,14 @@ pub enum AuthFocus {
     Field,
     SaveToggle,
     Connect,
-    UseOnce,
     Back,
 }
 
 impl AuthFocus {
-    pub const ORDER: [AuthFocus; 5] = [
+    pub const ORDER: [AuthFocus; 4] = [
         AuthFocus::Field,
         AuthFocus::SaveToggle,
         AuthFocus::Connect,
-        AuthFocus::UseOnce,
         AuthFocus::Back,
     ];
 
@@ -122,6 +120,13 @@ impl AuthFocus {
             .unwrap_or(0);
         Self::ORDER[(index + Self::ORDER.len() - 1) % Self::ORDER.len()]
     }
+}
+
+/// Two-step confirmation before a stored credential is replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthStage {
+    Editing,
+    ConfirmReplace,
 }
 
 /// Connection state shown in headers. Never claims more than is known.
@@ -178,6 +183,7 @@ pub struct AppState {
     pub offline_details: bool,
     pub auth_input: MaskedInput,
     pub auth_focus: AuthFocus,
+    pub auth_stage: AuthStage,
     pub auth_hover: Option<AuthFocus>,
     pub auth_save: bool,
     pub auth_error: Option<String>,
@@ -211,6 +217,7 @@ impl AppState {
             offline_details: false,
             auth_input: MaskedInput::new(),
             auth_focus: AuthFocus::Field,
+            auth_stage: AuthStage::Editing,
             auth_hover: None,
             auth_save: true,
             auth_error: None,
@@ -270,6 +277,7 @@ fn enter_offline(state: &mut AppState) {
 fn enter_auth(state: &mut AppState) {
     state.screen = Screen::Auth;
     state.auth_focus = AuthFocus::Field;
+    state.auth_stage = AuthStage::Editing;
     state.auth_error = None;
     state.auth_existing = state.connection.has_credential;
     state.blink_on = true;
@@ -281,23 +289,32 @@ fn leave_auth(state: &mut AppState) {
     state.auth_input.clear();
     state.auth_error = None;
     state.auth_focus = AuthFocus::Field;
+    state.auth_stage = AuthStage::Editing;
 }
 
-fn submit_auth(state: &mut AppState, save: bool) -> Vec<Effect> {
+fn submit_auth(state: &mut AppState) -> Vec<Effect> {
     if state.auth_input.is_empty() {
         state.auth_error = Some(String::from("Enter a SubQ API key first."));
         return Vec::new();
     }
+    // Replacing a stored credential needs an explicit second step.
+    if state.auth_save && state.auth_existing && state.auth_stage == AuthStage::Editing {
+        state.auth_stage = AuthStage::ConfirmReplace;
+        return Vec::new();
+    }
     vec![Effect::Connect {
         key: Secret::new(state.auth_input.expose()),
-        save,
+        save: state.auth_save,
     }]
 }
 
 fn activate_auth(state: &mut AppState) -> Vec<Effect> {
+    if state.auth_stage == AuthStage::ConfirmReplace {
+        // Enter confirms the replacement; anything else is handled in reduce.
+        return submit_auth(state);
+    }
     match state.auth_focus {
-        AuthFocus::Field | AuthFocus::Connect => submit_auth(state, state.auth_save),
-        AuthFocus::UseOnce => submit_auth(state, false),
+        AuthFocus::Field | AuthFocus::Connect => submit_auth(state),
         AuthFocus::SaveToggle => {
             state.auth_save = !state.auth_save;
             Vec::new()
@@ -331,7 +348,10 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             Vec::new()
         }
         AppEvent::Paste(text) => {
-            if state.screen == Screen::Auth && state.auth_focus == AuthFocus::Field {
+            if state.screen == Screen::Auth
+                && state.auth_focus == AuthFocus::Field
+                && state.auth_stage == AuthStage::Editing
+            {
                 state.auth_input.insert(&text);
                 state.auth_error = None;
             }
@@ -384,9 +404,13 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     }
                 }
                 Screen::Offline => {
-                    if let Some(control) =
-                        layout::offline_control_at(state.width, state.height, column, row)
-                    {
+                    if let Some(control) = layout::offline_control_at(
+                        state.width,
+                        state.height,
+                        state.offline_details,
+                        column,
+                        row,
+                    ) {
                         return activate_offline(state, control);
                     }
                     Vec::new()
@@ -403,7 +427,11 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             Screen::Welcome => activate_welcome_key(state, key),
             Screen::Auth => match key {
                 Key::Esc => {
-                    leave_auth(state);
+                    if state.auth_stage == AuthStage::ConfirmReplace {
+                        state.auth_stage = AuthStage::Editing;
+                    } else {
+                        leave_auth(state);
+                    }
                     Vec::new()
                 }
                 Key::CtrlC => vec![Effect::Quit],
@@ -424,7 +452,9 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     Vec::new()
                 }
                 Key::Enter => activate_auth(state),
-                _ if state.auth_focus == AuthFocus::Field => {
+                _ if state.auth_focus == AuthFocus::Field
+                    && state.auth_stage == AuthStage::Editing =>
+                {
                     edit_auth_field(state, key);
                     Vec::new()
                 }
@@ -738,13 +768,52 @@ mod tests {
     }
 
     #[test]
-    fn auth_use_once_ignores_the_save_toggle() {
+    fn unchecked_save_is_session_only_without_confirmation() {
+        let mut app = auth_screen();
+        app.auth_existing = true;
+        app.auth_save = false;
+        reduce(&mut app, AppEvent::Paste(String::from("key-123")));
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(matches!(effects[0], Effect::Connect { save: false, .. }));
+        assert_eq!(app.auth_stage, AuthStage::Editing);
+    }
+
+    #[test]
+    fn replacing_a_stored_credential_requires_confirmation() {
+        let mut app = auth_screen();
+        app.auth_existing = true;
+        app.auth_save = true;
+        reduce(&mut app, AppEvent::Paste(String::from("new-key")));
+        let first = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(first.is_empty(), "no effect before confirmation");
+        assert_eq!(app.auth_stage, AuthStage::ConfirmReplace);
+        // Typing is ignored while confirming.
+        reduce(&mut app, AppEvent::Paste(String::from("-ignored")));
+        assert_eq!(app.auth_input.expose(), "new-key");
+        let confirmed = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(matches!(confirmed[0], Effect::Connect { save: true, .. }));
+    }
+
+    #[test]
+    fn confirmation_can_be_cancelled_with_escape() {
+        let mut app = auth_screen();
+        app.auth_existing = true;
+        app.auth_save = true;
+        reduce(&mut app, AppEvent::Paste(String::from("new-key")));
+        reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert_eq!(app.auth_stage, AuthStage::ConfirmReplace);
+        reduce(&mut app, AppEvent::Key(Key::Esc));
+        assert_eq!(app.auth_stage, AuthStage::Editing);
+        assert_eq!(app.screen, Screen::Auth);
+    }
+
+    #[test]
+    fn first_time_sign_in_has_no_confirmation_step() {
         let mut app = auth_screen();
         app.auth_save = true;
         reduce(&mut app, AppEvent::Paste(String::from("key-123")));
-        app.auth_focus = AuthFocus::UseOnce;
         let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
-        assert!(matches!(effects[0], Effect::Connect { save: false, .. }));
+        assert!(matches!(effects[0], Effect::Connect { save: true, .. }));
     }
 
     #[test]
@@ -754,7 +823,6 @@ mod tests {
         for expected in [
             AuthFocus::SaveToggle,
             AuthFocus::Connect,
-            AuthFocus::UseOnce,
             AuthFocus::Back,
             AuthFocus::Field,
         ] {

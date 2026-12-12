@@ -62,8 +62,8 @@ pub struct AuthLayout {
     pub field: Rect,
     pub save: Rect,
     pub connect: Rect,
-    pub use_once: Rect,
     pub back: Rect,
+    pub feedback: Rect,
 }
 
 impl AuthLayout {
@@ -72,7 +72,6 @@ impl AuthLayout {
             AuthFocus::Field => self.field,
             AuthFocus::SaveToggle => self.save,
             AuthFocus::Connect => self.connect,
-            AuthFocus::UseOnce => self.use_once,
             AuthFocus::Back => self.back,
         }
     }
@@ -81,26 +80,25 @@ impl AuthLayout {
 pub fn auth_control_rects(width: u16, height: u16) -> AuthLayout {
     let panel = AUTH_PANEL_WIDTH.min(width.saturating_sub(4));
     let x = width.saturating_sub(panel) / 2;
-    let field_row = height / 2;
     // Wide panels place the buttons on one row; narrow ones stack them.
-    let (connect, use_once, back) = if panel >= 45 {
+    let stacked = panel < 45;
+    let button_rows = if stacked { 3 } else { 1 };
+    // field, gap, save, gap, buttons, gap, at least two feedback rows
+    let block = 1 + 1 + 1 + 1 + button_rows + 1 + 2;
+    let top = height.saturating_sub(block) / 2;
+    let buttons_y = top + 4;
+    let (connect, back) = if stacked {
         (
             Rect {
                 x,
-                y: field_row + 4,
-                width: 12,
+                y: buttons_y,
+                width: panel.min(12),
                 height: 1,
             },
             Rect {
-                x: x + 14,
-                y: field_row + 4,
-                width: 13,
-                height: 1,
-            },
-            Rect {
-                x: x + 29,
-                y: field_row + 4,
-                width: 9,
+                x,
+                y: buttons_y + 1,
+                width: panel.min(9),
                 height: 1,
             },
         )
@@ -108,40 +106,41 @@ pub fn auth_control_rects(width: u16, height: u16) -> AuthLayout {
         (
             Rect {
                 x,
-                y: field_row + 4,
-                width: panel.min(12),
+                y: buttons_y,
+                width: 12,
                 height: 1,
             },
             Rect {
-                x,
-                y: field_row + 5,
-                width: panel.min(13),
-                height: 1,
-            },
-            Rect {
-                x,
-                y: field_row + 6,
-                width: panel.min(9),
+                x: x + 14,
+                y: buttons_y,
+                width: 9,
                 height: 1,
             },
         )
     };
+    let feedback_y = buttons_y + button_rows + 1;
     AuthLayout {
         field: Rect {
             x,
-            y: field_row,
+            y: top,
             width: panel,
             height: 1,
         },
         save: Rect {
             x,
-            y: field_row + 2,
+            y: top + 2,
             width: panel,
             height: 1,
         },
         connect,
-        use_once,
         back,
+        // The feedback gets every remaining row so wrapped text is never clipped.
+        feedback: Rect {
+            x,
+            y: feedback_y,
+            width: width.saturating_sub(x * 2).max(panel),
+            height: height.saturating_sub(feedback_y + 2).max(1),
+        },
     }
 }
 
@@ -155,7 +154,6 @@ pub fn auth_control_at(width: u16, height: u16, column: u16, row: u16) -> Option
             && row < rect.y + rect.height
     })
 }
-
 /// Clickable controls on the offline screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfflineControl {
@@ -163,33 +161,68 @@ pub enum OfflineControl {
     Back,
 }
 
-pub fn offline_control_rects(width: u16, height: u16) -> (Rect, Rect) {
-    let row = height.saturating_sub(3);
+/// One geometry for the offline screen, shared by drawing and hit-testing.
+/// When details are hidden the controls sit right under the summary instead
+/// of floating at the bottom of an empty screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfflineLayout {
+    pub summary: Rect,
+    pub details: Rect,
+    pub details_button: Rect,
+    pub back_button: Rect,
+}
+
+pub fn offline_layout(width: u16, height: u16, details_open: bool) -> OfflineLayout {
+    let summary = Rect {
+        x: width / 6,
+        y: 5,
+        width: width.saturating_sub(width / 3),
+        height: 4,
+    };
+    let controls_y = if details_open {
+        height.saturating_sub(3)
+    } else {
+        // Right under the summary and its one-line details hint.
+        summary.y + summary.height + 3
+    };
+    let details_top = summary.y + summary.height + 1;
+    let details = Rect {
+        x: summary.x,
+        y: details_top,
+        width: summary.width,
+        height: controls_y.saturating_sub(details_top + 1),
+    };
     let left = Rect {
         x: width.saturating_sub(30) / 2,
-        y: row,
+        y: controls_y,
         width: 16,
         height: 1,
     };
     let right = Rect {
         x: left.x + 18,
-        y: row,
+        y: controls_y,
         width: 10,
         height: 1,
     };
-    (left, right)
+    OfflineLayout {
+        summary,
+        details,
+        details_button: left,
+        back_button: right,
+    }
 }
 
 pub fn offline_control_at(
     width: u16,
     height: u16,
+    details_open: bool,
     column: u16,
     row: u16,
 ) -> Option<OfflineControl> {
-    let (details, back) = offline_control_rects(width, height);
+    let layout = offline_layout(width, height, details_open);
     for (rect, control) in [
-        (details, OfflineControl::Details),
-        (back, OfflineControl::Back),
+        (layout.details_button, OfflineControl::Details),
+        (layout.back_button, OfflineControl::Back),
     ] {
         if column >= rect.x
             && column < rect.x + rect.width
@@ -201,7 +234,6 @@ pub fn offline_control_at(
     }
     None
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,15 +302,33 @@ mod tests {
 
     #[test]
     fn offline_controls_are_hit_testable() {
-        let (details, back) = offline_control_rects(100, 30);
+        let layout = offline_layout(100, 30, false);
         assert_eq!(
-            offline_control_at(100, 30, details.x, details.y),
+            offline_control_at(
+                100,
+                30,
+                false,
+                layout.details_button.x,
+                layout.details_button.y
+            ),
             Some(OfflineControl::Details)
         );
         assert_eq!(
-            offline_control_at(100, 30, back.x, back.y),
+            offline_control_at(100, 30, false, layout.back_button.x, layout.back_button.y),
             Some(OfflineControl::Back)
         );
-        assert_eq!(offline_control_at(100, 30, 0, 0), None);
+        assert_eq!(offline_control_at(100, 30, false, 0, 0), None);
+    }
+
+    #[test]
+    fn offline_controls_sit_under_the_summary_until_details_open() {
+        let closed = offline_layout(100, 30, false);
+        assert_eq!(
+            closed.details_button.y,
+            closed.summary.y + closed.summary.height + 3
+        );
+        let open = offline_layout(100, 30, true);
+        assert_eq!(open.details_button.y, 27);
+        assert!(open.details.height > closed.details.height);
     }
 }

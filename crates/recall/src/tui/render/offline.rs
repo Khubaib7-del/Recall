@@ -15,10 +15,11 @@ use ratatui::Frame;
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     let area = frame.area();
     let summary = demo::summary();
+    let offline = layout::offline_layout(area.width, area.height, state.offline_details);
 
     let header_area = Rect {
         x: area.x,
-        y: area.y + 2,
+        y: 2,
         width: area.width,
         height: 2,
     };
@@ -34,12 +35,6 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         header_area,
     );
 
-    let summary_area = Rect {
-        x: area.x + area.width / 6,
-        y: header_area.y + 3,
-        width: area.width.saturating_sub(area.width / 3),
-        height: 4,
-    };
     let summary_lines = vec![
         Line::from(format!(
             "{} scripted proposals graded: {} accepted, {} rejected",
@@ -59,17 +54,9 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         Paragraph::new(summary_lines)
             .wrap(Wrap { trim: false })
             .style(Style::default().fg(theme.text)),
-        summary_area,
+        offline.summary,
     );
 
-    let details_area = Rect {
-        x: area.x + area.width / 6,
-        y: summary_area.y + summary_area.height + 1,
-        width: area.width.saturating_sub(area.width / 3),
-        height: area
-            .height
-            .saturating_sub(summary_area.y + summary_area.height + 5),
-    };
     if state.offline_details {
         if let Some(report) = &state.offline_report {
             let lines: Vec<Line> = report
@@ -80,7 +67,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: false })
                     .style(Style::default().fg(theme.muted)),
-                details_area,
+                offline.details,
             );
         }
     } else {
@@ -89,11 +76,10 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
                 "Technical details are hidden. Press Enter or click Show details.",
                 theme,
             )),
-            details_area,
+            offline.details,
         );
     }
 
-    let (details_rect, back_rect) = layout::offline_control_rects(area.width, area.height);
     frame.render_widget(
         Paragraph::new(components::button(
             if state.offline_details {
@@ -105,11 +91,11 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
             false,
             theme,
         )),
-        details_rect,
+        offline.details_button,
     );
     frame.render_widget(
         Paragraph::new(components::button("Back", false, false, theme)),
-        back_rect,
+        offline.back_button,
     );
 
     let hint_area = Rect {
@@ -127,7 +113,6 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         hint_area,
     );
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

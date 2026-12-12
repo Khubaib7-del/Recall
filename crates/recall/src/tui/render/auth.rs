@@ -1,27 +1,32 @@
-//! Authentication screen: masked SubQ key entry with save or use-once.
+//! Authentication screen: masked SubQ key entry with one primary action.
+//!
+//! Checked storage means the key is saved in the OS credential store;
+//! unchecked means it is kept for this session only. Replacing an already
+//! stored credential needs an explicit confirmation step.
 
-use crate::tui::app::{AppState, AuthFocus};
+use crate::tui::app::{AppState, AuthFocus, AuthStage};
 use crate::tui::layout;
+use crate::tui::logo;
 use crate::tui::render::components::{self, FeedbackKind};
 use crate::tui::theme::Theme;
-use ratatui::layout::Alignment;
+use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     let area = frame.area();
     let controls = layout::auth_control_rects(area.width, area.height);
 
-    let brand_area = ratatui::layout::Rect {
+    let brand_area = Rect {
         x: area.x,
         y: controls.field.y.saturating_sub(5),
         width: area.width,
         height: 2,
     };
     let brand = vec![Line::from(vec![
-        crate::tui::logo::inline_mark(theme),
+        logo::inline_mark(theme),
         Span::styled(
             " Recall",
             Style::default()
@@ -32,7 +37,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     .alignment(Alignment::Center)];
     frame.render_widget(Paragraph::new(brand), brand_area);
 
-    let heading_area = ratatui::layout::Rect {
+    let heading_area = Rect {
         x: area.x,
         y: controls.field.y.saturating_sub(2),
         width: area.width,
@@ -78,15 +83,6 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     );
     frame.render_widget(
         Paragraph::new(components::button(
-            "Use once",
-            state.auth_focus == AuthFocus::UseOnce,
-            hovered(AuthFocus::UseOnce),
-            theme,
-        )),
-        controls.use_once,
-    );
-    frame.render_widget(
-        Paragraph::new(components::button(
             "Back",
             state.auth_focus == AuthFocus::Back,
             hovered(AuthFocus::Back),
@@ -95,28 +91,41 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         controls.back,
     );
 
-    let feedback_area = ratatui::layout::Rect {
-        x: controls.field.x,
-        y: controls.back.y + 2,
-        width: area.width.saturating_sub(controls.field.x * 2),
-        height: 4,
-    };
+    // Feedback gets every remaining row and always wraps, so long messages
+    // are never truncated.
     let mut lines = Vec::new();
-    if state.auth_existing {
+    if state.auth_stage == AuthStage::ConfirmReplace {
         lines.push(components::feedback(
-            FeedbackKind::Info,
-            "A credential is already stored. Enter a new key to replace it, or go Back.",
+            FeedbackKind::Warning,
+            "A credential is already stored. Press Enter to replace it, or Esc to cancel.",
             theme,
         ));
+    } else {
+        if state.auth_existing {
+            lines.push(components::feedback(
+                FeedbackKind::Info,
+                "A credential is already stored. Enter a new key to replace it, or go Back.",
+                theme,
+            ));
+        }
+        if let Some(error) = &state.auth_error {
+            lines.push(components::feedback(FeedbackKind::Error, error, theme));
+        } else if let Some(notice) = &state.auth_notice {
+            lines.push(components::feedback(FeedbackKind::Success, notice, theme));
+        } else if !state.auth_save {
+            lines.push(components::feedback(
+                FeedbackKind::Info,
+                "Storage unchecked: the key will be kept for this session only.",
+                theme,
+            ));
+        }
     }
-    if let Some(error) = &state.auth_error {
-        lines.push(components::feedback(FeedbackKind::Error, error, theme));
-    } else if let Some(notice) = &state.auth_notice {
-        lines.push(components::feedback(FeedbackKind::Success, notice, theme));
-    }
-    frame.render_widget(Paragraph::new(lines), feedback_area);
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }),
+        controls.feedback,
+    );
 
-    let hint_area = ratatui::layout::Rect {
+    let hint_area = Rect {
         x: area.x,
         y: area.y + area.height.saturating_sub(1),
         width: area.width,
@@ -146,8 +155,8 @@ mod tests {
 
     const SENTINEL: &str = "sentinel-secret-9f2a";
 
-    fn screen(state: &AppState) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    fn screen_size(state: &AppState, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
         terminal
             .draw(|frame| draw(frame, state, &Theme::graphite()))
             .expect("draw");
@@ -158,6 +167,10 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    fn screen(state: &AppState) -> String {
+        screen_size(state, 100, 30)
     }
 
     fn auth_state() -> AppState {
@@ -173,9 +186,9 @@ mod tests {
         assert!(text.contains("Connect to SubQ"));
         assert!(text.contains("Save in"));
         assert!(text.contains("Connect"));
-        assert!(text.contains("Use once"));
         assert!(text.contains("Back"));
         assert!(text.contains("Tab next"));
+        assert!(!text.contains("Use once"), "the second action was removed");
     }
 
     #[test]
@@ -198,26 +211,49 @@ mod tests {
     }
 
     #[test]
-    fn errors_are_shown_and_cleared_text_is_absent() {
+    fn replacement_confirmation_replaces_the_ordinary_help() {
+        let mut state = auth_state();
+        state.auth_stage = AuthStage::ConfirmReplace;
+        let text = screen(&state);
+        assert!(text.contains("Press Enter"));
+        assert!(text.contains("Esc to cancel"));
+        assert!(!text.contains("Enter a new key to replace"));
+    }
+
+    #[test]
+    fn long_feedback_wraps_instead_of_truncating() {
+        let mut state = auth_state();
+        state.auth_error = Some(String::from(
+            "This is a deliberately long error message that would previously have been cut off at the fixed four-row feedback area boundary because no wrapping was applied to the paragraph",
+        ));
+        let text = screen(&state);
+        assert!(
+            text.contains("boundary"),
+            "the tail of the message is visible"
+        );
+        assert!(text.contains("previously"));
+    }
+
+    #[test]
+    fn errors_are_shown() {
         let mut state = auth_state();
         state.auth_error = Some(String::from("Enter a SubQ API key first."));
         assert!(screen(&state).contains("Enter a SubQ API key first."));
     }
 
     #[test]
-    fn narrow_terminal_still_renders_minimum_content() {
-        let mut terminal = Terminal::new(TestBackend::new(61, 19)).expect("test terminal");
+    fn unchecked_storage_is_explained() {
+        let mut state = auth_state();
+        state.auth_save = false;
+        assert!(screen(&state).contains("session only"));
+    }
+
+    #[test]
+    fn renders_at_all_preview_sizes() {
         let state = auth_state();
-        terminal
-            .draw(|frame| draw(frame, &state, &Theme::graphite()))
-            .expect("draw");
-        let text: String = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        assert!(text.contains("Connect to SubQ"));
+        for (width, height) in [(80, 24), (100, 30), (140, 40), (61, 19)] {
+            let text = screen_size(&state, width, height);
+            assert!(text.contains("Connect to SubQ"), "{width}x{height}");
+        }
     }
 }

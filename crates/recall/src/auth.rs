@@ -377,6 +377,31 @@ mod tests {
     }
 
     #[test]
+    fn temporary_key_does_not_overwrite_or_delete_a_saved_credential() {
+        let mut state = AuthState::with_fake(FakeStore::with("saved-key"), None);
+        state
+            .login("temporary-key", SaveChoice::Once)
+            .expect("login");
+        assert_eq!(
+            state.key(),
+            Some("temporary-key"),
+            "session uses the temporary key"
+        );
+        assert_eq!(
+            state
+                .store
+                .get()
+                .expect("readable")
+                .map(|s| s.expose().to_string()),
+            Some(String::from("saved-key")),
+            "the stored credential is untouched"
+        );
+        // A fresh session loads the saved key again.
+        let reopened = AuthState::with_fake(FakeStore::with("saved-key"), None);
+        assert_eq!(reopened.key(), Some("saved-key"));
+    }
+
+    #[test]
     fn empty_key_is_refused() {
         let mut state = AuthState::with_fake(FakeStore::default(), None);
         assert!(state.login("   ", SaveChoice::Once).is_err());
