@@ -278,6 +278,11 @@ pub fn intervals() -> Vec<Interval> {
     ]
 }
 
+/// The (start, end) pair of an interval, for evaluating a call site.
+pub fn interval_span(interval: &Interval) -> (LocalStamp, LocalStamp) {
+    (interval.start, interval.end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

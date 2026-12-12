@@ -15,7 +15,11 @@ crates/recall/
   src/demo.rs     offline demo report
   src/provider.rs neutral request, strict decision validation, sanitized receipts
   src/transport.rs scripted fake transport and direct SubQ HTTP adapter
-  src/main.rs     `recall demo` and `recall decide` CLI
+  src/workspace.rs disposable workspace snapshot, bounded typed edits, unified diff
+  src/harness.rs trusted test harness over the fixed interval table
+  src/atlas.rs    evidence record with citation-to-span resolution
+  src/run.rs      observe/decide/edit/verify/repair loop and saved run records
+  src/main.rs     `recall demo|decide|run|replay` CLI
   tests/cli.rs    end-to-end binary checks
 ```
 
@@ -29,6 +33,16 @@ locally against the request (known action, existing non-empty evidence, known
 candidate, real question for a clarification), and receipts are sanitized -
 no credentials, no raw response text, no reasoning. Network access is opt-in
 per call (`--live`); the default paths never open a socket.
+
+The working loop applies only bounded, typed edits (an approved helper plus
+the caller's own parameters) to a fresh disposable copy. The host rejects
+unknown or non-editable targets, foreign arguments, and any edit whose claimed
+base digest does not match the current caller. Verification runs the trusted
+harness - ordinary interval, two clock-change intervals and an unaffected
+caller - with expected values from the documented table, never from the
+candidate under test. One repair is allowed after a behavioral failure; a
+stale digest or authorization problem stops the run. The user's checkout is
+never modified, and every run is saved as a sanitized record for replay.
 
 ## Principles
 

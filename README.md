@@ -119,6 +119,14 @@ cargo run --bin recall -- decide --case A --live      # SubQ API; needs SUBQ_API
 `SUBQ_API_KEY` from the environment at runtime. Offline and dry-run modes never
 send anything.
 
+The full working loop (observe, decide, edit, verify, repair once) runs on a
+disposable copy and saves its record locally:
+
+```powershell
+cargo run --bin recall -- run --case A --offline   # edit loop, saved under runs/
+cargo run --bin recall -- replay offline-A-ef0e98eb # inspect without a key
+```
+
 ## Roadmap
 
 | Milestone | Deliverable | Exit condition |
