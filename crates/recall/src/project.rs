@@ -186,7 +186,9 @@ impl<'a> AuthorizedProject<'a> {
 /// A location too broad to authorize automatically.
 ///
 /// The check is intentionally conservative: a project is a subdirectory of
-/// a home or system location, never the location itself.
+/// a home or system location, never the location itself. Container
+/// directories (`/tmp`, `/opt`, `/var`) are broad only exactly - projects
+/// live inside them.
 pub fn broad_location_reason(path: &Path) -> Option<&'static str> {
     let normalized = platform::normalize_workspace_root(path);
     // Drive or filesystem root: nothing left after the volume.
@@ -206,6 +208,7 @@ pub fn broad_location_reason(path: &Path) -> Option<&'static str> {
         return Some("it is the temporary directory root");
     }
 
+    // Anything below these is still system territory.
     for candidate in system_roots() {
         let candidate = platform::normalize_workspace_root(&candidate);
         if candidate.is_empty() {
@@ -215,9 +218,19 @@ pub fn broad_location_reason(path: &Path) -> Option<&'static str> {
             return Some("it is a system directory");
         }
     }
+    // Scratch and installation containers are broad only at their root.
+    for candidate in container_roots() {
+        let candidate = platform::normalize_workspace_root(&candidate);
+        if !candidate.is_empty() && normalized == candidate {
+            return Some("it is a shared system container directory");
+        }
+    }
     // Direct children of the user-profile root are whole user homes.
     if let Some(users_root) = users_root() {
         let users_root = platform::normalize_workspace_root(&users_root);
+        if normalized == users_root {
+            return Some("it is the user-profile root");
+        }
         let parent = Path::new(&normalized)
             .parent()
             .map(|parent| parent.to_string_lossy().replace('\\', "/"));
@@ -261,21 +274,35 @@ fn system_roots() -> Vec<PathBuf> {
             }
         }
     } else {
-        roots.push(PathBuf::from("/"));
         for dir in [
-            "/usr", "/etc", "/var", "/tmp", "/bin", "/sbin", "/lib", "/boot", "/dev", "/proc",
-            "/sys", "/opt",
+            "/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys",
         ] {
             roots.push(PathBuf::from(dir));
         }
         if cfg!(target_os = "macos") {
-            for dir in ["/System", "/Library", "/Applications", "/private"] {
+            for dir in ["/System", "/Library", "/Applications"] {
                 roots.push(PathBuf::from(dir));
             }
         }
     }
-    // "/" would match everything; the root case is handled separately.
-    roots.retain(|root| root.parent().is_some());
+    roots
+}
+
+/// Shared containers where projects do live (`/tmp`, `/opt`, `/var`), broad
+/// only at the root itself.
+fn container_roots() -> Vec<PathBuf> {
+    if cfg!(windows) {
+        return Vec::new();
+    }
+    let mut roots = vec![
+        PathBuf::from("/tmp"),
+        PathBuf::from("/var"),
+        PathBuf::from("/opt"),
+        PathBuf::from("/private"),
+    ];
+    if !cfg!(target_os = "macos") {
+        roots.retain(|root| root != Path::new("/private"));
+    }
     roots
 }
 
@@ -651,10 +678,14 @@ mod tests {
     #[test]
     fn exclusion_matching_is_separator_and_case_correct() {
         let policy = ExclusionPolicy::default();
-        assert!(policy.is_excluded(Path::new(r"sub\target\file.txt")));
         assert!(policy.is_excluded(Path::new("sub/target/file.txt")));
         if cfg!(windows) {
+            assert!(policy.is_excluded(Path::new(r"sub\target\file.txt")));
             assert!(policy.is_excluded(Path::new("TARGET/file.txt")));
+        } else {
+            // On Unix a backslash is an ordinary filename character, not a
+            // separator: the path is not a build directory.
+            assert!(!policy.is_excluded(Path::new(r"sub\target\file.txt")));
         }
         assert!(!policy.is_excluded(Path::new("src/targeting.rs")));
         assert!(!policy.is_excluded(Path::new("environment.rs")));
