@@ -291,6 +291,46 @@ impl PatchReviewAnswer {
     }
 }
 
+/// Why an approved patch was refused by the engine itself.
+///
+/// The owner can only approve what they were shown. A preview that was
+/// truncated never showed the complete change, so the engine refuses to
+/// apply it no matter what a client answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchRefusal {
+    /// The diff preview was truncated: the change could not be fully
+    /// reviewed, so it is never authorized.
+    IncompleteReview,
+}
+
+impl PatchRefusal {
+    pub fn label(self) -> &'static str {
+        match self {
+            PatchRefusal::IncompleteReview => {
+                "the diff preview is truncated, so the change was not fully reviewed"
+            }
+        }
+    }
+
+    /// The structured failure a client can show next to the patch.
+    pub fn failure(self, path: &str) -> ToolFailure {
+        match self {
+            PatchRefusal::IncompleteReview => ToolFailure::Unauthorized {
+                reason: format!(
+                    "{path}: the diff preview is truncated, so the complete change was never reviewed and cannot be applied"
+                ),
+            },
+        }
+    }
+}
+
+/// One approved patch that the engine refused to write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedPatch {
+    pub path: String,
+    pub reason: PatchRefusal,
+}
+
 /// One patch that was written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedPatch {
@@ -306,6 +346,8 @@ pub struct ApplyReport {
     pub proposal_id: String,
     pub applied: Vec<AppliedPatch>,
     pub rejected: Vec<String>,
+    /// Approved patches the engine refused, with the structured reason.
+    pub refused: Vec<RefusedPatch>,
     /// First failure; patches applied before it were rolled back.
     pub failure: Option<ToolFailure>,
     pub rolled_back: Vec<String>,
@@ -319,6 +361,7 @@ impl ApplyReport {
             proposal_id: proposal_id.to_string(),
             applied: Vec::new(),
             rejected: Vec::new(),
+            refused: Vec::new(),
             failure: None,
             rolled_back: Vec::new(),
             rollback_failed: Vec::new(),
@@ -335,6 +378,10 @@ impl ApplyReport {
     }
 
     /// Nothing failed and the run was not cancelled.
+    ///
+    /// A refused patch does not make the report unsuccessful: refusing an
+    /// unreviewable change is the safe outcome. Inspect `refused` (and
+    /// `applied`) to see what actually happened.
     pub fn is_success(&self) -> bool {
         self.failure.is_none() && !self.cancelled && self.rollback_failed.is_empty()
     }
@@ -344,6 +391,9 @@ impl ApplyReport {
         parts.push(format!("{} applied", self.applied.len()));
         if !self.rejected.is_empty() {
             parts.push(format!("{} rejected", self.rejected.len()));
+        }
+        if !self.refused.is_empty() {
+            parts.push(format!("{} refused", self.refused.len()));
         }
         if !self.rolled_back.is_empty() {
             parts.push(format!("{} rolled back", self.rolled_back.len()));
@@ -372,6 +422,13 @@ impl ApplyReport {
         }
         for path in &self.rejected {
             out.push(format!("rejected {path} by user"));
+        }
+        for refused in &self.refused {
+            out.push(format!(
+                "refused {}: {}",
+                refused.path,
+                refused.reason.label()
+            ));
         }
         for path in &self.rolled_back {
             out.push(format!("rolled back {path}"));
@@ -1038,6 +1095,16 @@ pub fn apply(
             report.rejected.push(patch.path.clone());
             continue;
         }
+        // The engine owns this invariant, not a frontend: a patch whose
+        // preview was truncated was never fully reviewed, so an Apply
+        // decision cannot authorize it. Other patches keep their decisions.
+        if patch.diff_truncated {
+            report.refused.push(RefusedPatch {
+                path: patch.path.clone(),
+                reason: PatchRefusal::IncompleteReview,
+            });
+            continue;
+        }
         if cancel.is_cancelled() {
             report.cancelled = true;
             break;
@@ -1635,6 +1702,90 @@ mod tests {
         assert_eq!(report.rolled_back, vec![String::from("a.txt")]);
         assert!(!dir.join("a.txt").exists(), "the create was rolled back");
         assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"concurrent b\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Prepare a two-patch proposal (update + create) whose update preview is
+    /// truncated by a tiny diff-line cap. Keeps the workspace alive so the
+    /// engine-level apply can be exercised.
+    fn truncated_proposal(dir: &Path) -> EditProposal {
+        write_file(dir, "a.txt", b"old a\n");
+        let long: String = (0..20)
+            .map(|index| format!("long proposed line {index}\n"))
+            .collect();
+        let limits = EditLimits {
+            max_diff_lines: 4,
+            ..EditLimits::defaults()
+        };
+        let scope = scope_for(dir);
+        let proposal = prepare(
+            &scope,
+            &args(vec![
+                ("a.txt", &long, Some(&content_digest(b"old a\n"))),
+                ("b.txt", "new b\n", None),
+            ]),
+            &limits,
+            &Cancellation::new(),
+        )
+        .unwrap();
+        assert!(proposal.patches[0].diff_truncated);
+        assert!(!proposal.patches[1].diff_truncated);
+        proposal
+    }
+
+    #[test]
+    fn a_truncated_preview_is_never_applied_by_the_engine() {
+        // Direct engine call: no terminal, no gate. A frontend that answered
+        // "apply" for the truncated patch must still not get it written.
+        let (dir, _workspace) = workspace("edit-truncated-engine");
+        let proposal = truncated_proposal(&dir);
+        let scope = scope_for(&dir);
+        let report = apply(
+            &scope,
+            &proposal,
+            &all_apply(&proposal),
+            &Cancellation::new(),
+        );
+        assert!(report.is_success(), "{report:?}");
+        assert_eq!(
+            report.refused,
+            vec![RefusedPatch {
+                path: String::from("a.txt"),
+                reason: PatchRefusal::IncompleteReview,
+            }]
+        );
+        assert_eq!(report.applied.len(), 1, "the complete create still applies");
+        assert_eq!(report.applied[0].path, "b.txt");
+        assert_eq!(
+            std::fs::read(dir.join("a.txt")).unwrap(),
+            b"old a\n",
+            "the unreviewable update is untouched"
+        );
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"new b\n");
+        // The refusal carries a structured explanation, not just a label.
+        assert!(matches!(
+            report.refused[0].reason.failure("a.txt"),
+            ToolFailure::Unauthorized { .. }
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_truncated_patch_alone_writes_nothing_and_keeps_other_decisions() {
+        let (dir, _workspace) = workspace("edit-truncated-only");
+        let proposal = truncated_proposal(&dir);
+        let scope = scope_for(&dir);
+        let answer = PatchReviewAnswer {
+            proposal_id: proposal.proposal_id.clone(),
+            decisions: vec![PatchDecision::Apply, PatchDecision::Reject],
+        };
+        let report = apply(&scope, &proposal, &answer, &Cancellation::new());
+        assert!(report.is_success(), "{report:?}");
+        assert!(report.applied.is_empty());
+        assert_eq!(report.refused.len(), 1);
+        assert_eq!(report.rejected, vec![String::from("b.txt")]);
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"old a\n");
+        assert!(!dir.join("b.txt").exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 
