@@ -24,6 +24,12 @@ impl DigestScope {
 }
 
 /// Structured read result.
+///
+/// Byte semantics: `bytes_returned` counts the canonical returned content -
+/// the returned line texts joined with `\n`, no trailing newline - which is
+/// also what a partial-content digest covers. A whole-file digest instead
+/// covers the exact file bytes (including CRLF line endings). The outcome
+/// statistics report the same canonical count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadResult {
     pub path: String,
@@ -37,6 +43,8 @@ pub struct ReadResult {
     pub truncated: bool,
     /// Lines shortened for width protection.
     pub long_lines_truncated: usize,
+    /// Canonical bytes of the returned lines (joined with `\n`).
+    pub bytes_returned: u64,
     pub digest: String,
     pub digest_scope: DigestScope,
     pub evidence: EvidenceRef,
@@ -57,7 +65,7 @@ impl ReadResult {
         out.push(format!(
             "{} · lines {span}{total} · {} · digest {} ({})",
             self.path,
-            human_bytes(self.evidence_digest_bytes()),
+            human_bytes(self.bytes_returned),
             short_digest(&self.digest),
             self.digest_scope.label()
         ));
@@ -85,13 +93,6 @@ impl ReadResult {
             out.push(String::from("… partial read; more content exists"));
         }
         out
-    }
-
-    fn evidence_digest_bytes(&self) -> u64 {
-        self.lines
-            .iter()
-            .map(|line| line.text.len() as u64 + 1)
-            .sum()
     }
 }
 
@@ -179,7 +180,6 @@ pub(crate) fn execute(
     let mut lines = Vec::new();
     let mut long_lines_truncated = 0;
     let mut total_lines = 0usize;
-    let mut bytes_returned = 0u64;
     for (index, line) in text.lines().enumerate() {
         let number = index + 1;
         total_lines = number;
@@ -194,7 +194,6 @@ pub(crate) fn execute(
         if shortened {
             long_lines_truncated += 1;
         }
-        bytes_returned += text.len() as u64;
         lines.push(NumberedLine { number, text });
     }
 
@@ -212,17 +211,19 @@ pub(crate) fn execute(
         && long_lines_truncated == 0
         && returned.map(|span| span.end).unwrap_or(0) == total_lines
         && requested.end >= total_lines;
+    // Canonical returned content: line texts joined with '\n'. Both the
+    // reported byte count and a partial-content digest cover exactly this.
+    let canonical = lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let bytes_returned = canonical.len() as u64;
     let digest = if complete {
+        // Whole-file scope binds to the exact file bytes, CRLF included.
         content_digest(bytes)
     } else {
-        content_digest(
-            lines
-                .iter()
-                .map(|line| line.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-                .as_bytes(),
-        )
+        content_digest(canonical.as_bytes())
     };
     let digest_scope = if complete {
         DigestScope::WholeFile
@@ -252,6 +253,7 @@ pub(crate) fn execute(
         total_lines: if more { None } else { Some(total_lines) },
         truncated,
         long_lines_truncated,
+        bytes_returned,
         digest,
         digest_scope,
         evidence,
@@ -462,6 +464,51 @@ mod tests {
             execute(&scope, &args("a.txt"), &ToolLimits::reading(), &cancel),
             Err(ToolFailure::Cancelled)
         ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn byte_accounting_is_canonical_and_consistent() {
+        let (dir, _workspace) = super::super::scope::tests::workspace("read-bytes-semantics");
+        write(&dir, "lf.txt", b"alpha\nbeta\n");
+        write(&dir, "crlf.txt", b"alpha\r\nbeta\r\n");
+        let scope = scope_for(&dir);
+        let run = |path: &str, start: Option<usize>, end: Option<usize>| {
+            let executed = execute(
+                &scope,
+                &ReadArgs {
+                    path: path.to_string(),
+                    start_line: start,
+                    end_line: end,
+                },
+                &ToolLimits::reading(),
+                &Cancellation::new(),
+            )
+            .unwrap();
+            let stats = executed.stats.clone();
+            (executed.read.unwrap(), stats)
+        };
+        let (lf, lf_stats) = run("lf.txt", None, None);
+        let (crlf, crlf_stats) = run("crlf.txt", None, None);
+        assert_eq!(lf.lines, crlf.lines, "CRLF is stripped for display");
+        assert_eq!(lf.bytes_returned, crlf.bytes_returned, "canonical count");
+        assert_eq!(lf.bytes_returned, "alpha\nbeta".len() as u64);
+        assert_eq!(lf_stats.bytes_returned, lf.bytes_returned, "stats agree");
+        assert_eq!(crlf_stats.bytes_returned, crlf.bytes_returned);
+        assert_ne!(lf.digest, crlf.digest, "whole-file digests bind raw bytes");
+
+        let (partial, partial_stats) = run("crlf.txt", Some(2), Some(2));
+        assert_eq!(partial.bytes_returned, "beta".len() as u64);
+        assert_eq!(partial.digest, content_digest(b"beta"));
+        assert_eq!(partial.digest_scope, DigestScope::ReturnedContent);
+        assert_eq!(partial_stats.bytes_returned, partial.bytes_returned);
+
+        write(&dir, "unicode.txt", "héllo\n".as_bytes());
+        let (unicode, unicode_stats) = run("unicode.txt", None, None);
+        assert_eq!(unicode.bytes_returned, "héllo".len() as u64);
+        assert!(unicode.bytes_returned > "héllo".chars().count() as u64);
+        assert_eq!(unicode_stats.bytes_returned, unicode.bytes_returned);
+        assert!(unicode.lines()[0].contains(&human_bytes(unicode.bytes_returned)));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
