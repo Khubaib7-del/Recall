@@ -61,6 +61,8 @@ Statuses are explicit: **implemented** (in the code, tested), **experimental** (
 
 Recall builds from source today. There is no published package on crates.io, Homebrew or npm, and releases carry no prebuilt binaries.
 
+Three installation channels are planned for the first packaged preview - a Windows PowerShell installer, npm and Cargo/crates.io - all delivering the same native `recall` executable. The packaging infrastructure exists in the repository, but nothing is published: no install command for those channels works yet. [docs/RELEASING.md](docs/RELEASING.md) records the design, the package-name research and the maintainer checklist.
+
 Requirements:
 
 - Rust 1.85 or newer ([rustup](https://rustup.rs)).

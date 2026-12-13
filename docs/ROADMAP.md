@@ -10,8 +10,11 @@ testable and useful.
 
 `v0.2.0-alpha.1` is the latest published preview. The development branch
 through PR #28 also includes project tools, reviewed edits, a host-only
-process runner and offline Rust graph queries. The agent cannot yet run
-verification programs or query Atlas in chat. Public live evidence is pending.
+process runner and offline Rust graph queries. PR #29 (open for review)
+corrects incremental Atlas resolution and prepares local packages for the
+three planned channels; nothing is published from it. The agent cannot yet
+run verification programs or query Atlas in chat. Public live evidence is
+pending.
 
 | # | Milestone | Status | Exit condition |
 |---|---|---|---|

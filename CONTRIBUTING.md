@@ -45,6 +45,11 @@ and the demo stay fully offline.
 For documentation-only changes, verify that every relative link resolves,
 images render, and Markdown still displays correctly.
 
+Packaging changes also run the local rehearsals listed in
+[docs/RELEASING.md](docs/RELEASING.md) (`cargo package`, the npm pack/install
+test and the PowerShell installer test). Release workflows are manual,
+read-only and never publish from a pull request, a commit or a fork.
+
 Never report a check as passing unless you ran it. If something could not be
 run, say why in the pull request.
 

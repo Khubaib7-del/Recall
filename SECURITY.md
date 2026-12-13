@@ -126,6 +126,19 @@ evidence only: they never authorize, reject or change code. Report any case
 where Atlas indexes excluded content, escapes the workspace, or includes file
 content in a diagnostic or statistic.
 
+### Release artifacts and installation channels
+
+Nothing is published yet; the first packaged preview is planned after the
+Atlas-in-chat milestone. When it exists, the same `recall` executable will be
+delivered through GitHub Releases (Windows PowerShell installer), npm
+(launcher plus per-platform binary packages) and crates.io (source build). The
+PowerShell installer accepts HTTPS sources only and verifies SHA-256 against
+the release's `SHA256SUMS` before executing anything; npm binaries arrive
+inside registry tarballs with no runtime download. Binaries are currently
+unsigned, so Windows SmartScreen and macOS Gatekeeper will warn about them.
+Report a checksum mismatch, a non-HTTPS download, an artifact with unexpected
+files, or a launcher that runs a different executable than the one installed.
+
 ## Handling secrets
 
 Never include API keys, tokens or personal data in an issue, pull request,

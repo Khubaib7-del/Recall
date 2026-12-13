@@ -330,6 +330,24 @@ transcripts.
 Start local and single-user. Hosted collaboration is a separate release with
 its own isolation, identity and retention design.
 
+## Distribution
+
+One engine, three thin channels ([ADR 0021](adr/0021-distribution-channels-and-native-packaging.md)):
+Cargo ships the Rust source from `crates/recall`; npm ships a minimal launcher
+plus one optional package per platform that carries the native executable; the
+Windows PowerShell installer downloads a verified GitHub release archive. No
+agent logic is duplicated in JavaScript or PowerShell - every channel runs the
+same `recall` binary built from the same commit.
+
+Versioned native artifacts (`recall-<version>-<target>.zip|tar.gz`) and
+`SHA256SUMS` are attached to GitHub Releases by the owner. The manual release
+workflow only builds and uploads workflow artifacts with read-only repository
+permission; it never tags, creates a release or publishes a package. The
+workspace version in `Cargo.toml` is the single version source: in-app surfaces
+read `CARGO_PKG_VERSION`, npm metadata is generated from it and the installer
+takes an explicit version. Nothing is published yet; see
+[docs/RELEASING.md](RELEASING.md).
+
 ## Interactive session
 
 A bare `recall` on a terminal, `recall chat` and `recall tui` open the same
