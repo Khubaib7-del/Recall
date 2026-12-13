@@ -17,3 +17,4 @@ not rewritten later: a superseding decision gets a new number.
 | [0009](0009-markdown-popup-composer.md) | Markdown rendering, popup component and composer editing | Accepted |
 | [0010](0010-session-persistence-and-sidebar.md) | Local session persistence and the conversation sidebar | Accepted |
 | [0011](0011-workspace-identity-and-preferences.md) | Workspace identity, render-cache identity and preferences | Accepted |
+| [0012](0012-conversation-lifecycle-and-notifications.md) | Conversation lifecycle, notifications and sidebar interaction | Accepted |

@@ -115,6 +115,12 @@ impl Preferences {
             history: env_history().unwrap_or(saved.history),
         }
     }
+
+    /// Which saved values an environment variable overrides:
+    /// `(history, reduced motion)`.
+    pub fn env_overridden() -> (bool, bool) {
+        (env_history().is_some(), env_reduced_motion().is_some())
+    }
 }
 
 #[cfg(test)]

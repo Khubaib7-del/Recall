@@ -343,3 +343,30 @@ fn paste_multiline_content_reaches_the_composer() {
     harness.feed(Event::Paste(String::from("line one\r\nline two")));
     assert_eq!(harness.state.composer.text(), "line one\nline two");
 }
+
+#[test]
+fn conversation_switch_invalidates_equal_length_renders() {
+    let mut harness = Harness::chat(100, 30);
+    harness.state.transcript = vec![app::TranscriptEntry::new(
+        app::ChatRole::Assistant,
+        "answer alpha",
+    )];
+    harness.draw();
+    let before = harness.draw();
+    assert!(before.contains("answer alpha"));
+    // A different conversation whose message has the same byte length.
+    harness.state.transcript = vec![app::TranscriptEntry::new(
+        app::ChatRole::Assistant,
+        "answer bravo",
+    )];
+    assert_eq!(before.len(), harness.draw().len(), "same geometry");
+    let mut generation = harness.state.conversation_generation;
+    harness.state.conversation_generation += 1;
+    recall::tui::sync_render_cache(&mut harness.cache, &mut generation, &harness.state);
+    let after = harness.draw();
+    assert!(
+        after.contains("answer bravo"),
+        "the new conversation renders"
+    );
+    assert!(!after.contains("answer alpha"), "the old render is gone");
+}

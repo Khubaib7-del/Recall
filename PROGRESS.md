@@ -3,6 +3,15 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-13 · Conversation isolation, notifications and sidebar reliability (PR #20)
+
+- **Status:** PR open for owner review on `fix/session-isolation-and-notices`.
+- **Root causes:** `/new` cleared the transcript but kept `active_session`, so the next message was appended to the previous conversation and `/rename` renamed it; `state.notice` was rendered only on the welcome screen, so `/history` looked like a no-op; `/history` swapped the live store without emitting `SavePreferences`; the sidebar "+ New chat" row was decorative; scroll state (`scroll_top`, `max_scroll`, `follow_tail`) was global; rename targeted the active rather than the selected session and filtered the list with the title being edited.
+- **Done:** one `start_new_conversation` transition (shared by `/new`, the sidebar entry, `n`, `Ctrl+N` and Up+Enter) that detaches the session, resets conversation state and preserves monotonic request IDs and credentials; per-conversation viewports; late events dropped by request identity; clickable and keyboard-accessible New chat entry with a selected temporary state that is persisted on the first message; immediate sidebar refresh after create, rename and delete; distinct active/selected/hovered styles; adaptive footer at narrow widths; typed notice component (success, info, warning, error) rendered above the composer with 3 s auto-dismiss for confirmations, persistent errors and Escape dismissal; `/history` opens the sidebar with mode, location and environment override, and `/history on|off` swaps the store and persists exactly like `/settings`; every slash command audited for a visible outcome and invalid-argument errors. ADR 0012.
+- **Evidence:** fmt clean; Clippy `-D warnings` clean; 433 tests pass locally (399 unit, 16 transport, 4 CLI, 14 pipeline). The reported bug was reproduced by temporarily disabling the detach line and confirmed failing, then restored. Pipeline tests drive `apply` (reducer plus effect execution) against real SQLite: A → /new → B → A → B with exact per-session message lists, reopen after restart, immediate rename refusal, repeated /new, cancellation with late events, viewport switching and identity-scoped refresh. Rendered-output tests cover notice placement and truncation, sidebar selection states and the `/history` notice on screen. No real-terminal recording; renders are TestBackend at 61x19 through 140x40.
+- **Known limitations:** search still matches titles; legacy adoption remains prefix-based; a session-only conversation cannot be re-homed into the local store (the storage switch starts a new conversation).
+- **Next:** PR #21 README and demonstration; then the coding-engine work.
+
 ## 2026-12-13 · TUI stabilization, preferences and final polish (PR #19)
 
 - **Status:** PR open for owner review on `fix/tui-stabilization`.

@@ -109,11 +109,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         ),
     ])];
     if let Some(notice) = &state.notice {
-        lines.push(components::feedback(
-            components::FeedbackKind::Info,
-            notice,
-            theme,
-        ));
+        lines.push(crate::tui::render::notice::line(notice, theme, panel.width));
     }
     if let Some(notice) = &state.auth_notice {
         lines.push(components::feedback(

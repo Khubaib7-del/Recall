@@ -215,6 +215,20 @@ pub fn post_render_events(cache: &mut render::chat::TranscriptCache) -> Option<A
         })
 }
 
+/// Reset the render cache when the conversation identity changed. Shared by
+/// the event loop and the tests so cache invalidation cannot drift from
+/// production behavior.
+pub fn sync_render_cache(
+    cache: &mut render::chat::TranscriptCache,
+    generation: &mut u64,
+    state: &AppState,
+) {
+    if state.conversation_generation != *generation {
+        *generation = state.conversation_generation;
+        cache.reset();
+    }
+}
+
 fn execute(
     effect: Effect,
     state: &mut AppState,
@@ -278,31 +292,20 @@ fn execute(
                 state.composer.insert(&text);
                 state.suggestions_dismissed = false;
             }
-            Ok(_) => state.notice = Some(String::from("Clipboard is empty.")),
-            Err(error) => state.notice = Some(error),
+            Ok(_) => state.notify(app::NoticeKind::Warning, "Clipboard is empty."),
+            Err(error) => state.notify(app::NoticeKind::Error, error),
         },
         Effect::ClipboardWrite { text, label } => {
             let shown = text.chars().count();
             match clipboard.set_text(&text) {
-                Ok(()) => state.notice = Some(format!("Copied {label} ({shown} characters).")),
-                Err(error) => state.notice = Some(error),
+                Ok(()) => state.notify(
+                    app::NoticeKind::Success,
+                    format!("Copied {label} ({shown} characters)."),
+                ),
+                Err(error) => state.notify(app::NoticeKind::Error, error),
             }
         }
-        Effect::RefreshSessions { query } => {
-            let project_id = state.project_id.clone();
-            let result = if query.trim().is_empty() {
-                store.list_sessions(&project_id)
-            } else {
-                store.search_sessions(&project_id, query.trim())
-            };
-            match result {
-                Ok(sessions) => {
-                    // Queue the reload through the next reduce call.
-                    state.sessions = sessions;
-                }
-                Err(error) => state.notice = Some(format!("history error: {error}")),
-            }
-        }
+        Effect::RefreshSessions { query } => refresh_sessions(state, store, &query),
         Effect::OpenSession { id } => match store.load_messages(&id) {
             Ok(messages) => match store.get_session(&id) {
                 Ok(Some(session)) => {
@@ -314,12 +317,15 @@ fn execute(
                         execute(effect, state, auth, worker, clipboard, store);
                     }
                 }
-                Ok(None) => {
-                    state.notice = Some(String::from("That conversation no longer exists."))
+                Ok(None) => state.notify(
+                    app::NoticeKind::Error,
+                    "That conversation no longer exists.",
+                ),
+                Err(error) => {
+                    state.notify(app::NoticeKind::Error, format!("history error: {error}"))
                 }
-                Err(error) => state.notice = Some(format!("history error: {error}")),
             },
-            Err(error) => state.notice = Some(format!("history error: {error}")),
+            Err(error) => state.notify(app::NoticeKind::Error, format!("history error: {error}")),
         },
         Effect::AppendHistory {
             session_id,
@@ -342,11 +348,17 @@ fn execute(
                     match store.create_session(&state.project_id, &project, title, &model) {
                         Ok(session) => {
                             let id = session.id.clone();
-                            state.active_session = Some(session);
+                            // Through the reducer, so lifecycle rules apply.
+                            for effect in app::reduce(state, AppEvent::SessionAssigned(session)) {
+                                execute(effect, state, auth, worker, clipboard, store);
+                            }
+                            // The sidebar reflects the new conversation at once.
+                            let query = state.sidebar_search.trimmed();
+                            refresh_sessions(state, store, &query);
                             Some(id)
                         }
                         Err(error) => {
-                            state.notice = Some(format!("history error: {error}"));
+                            state.notify(app::NoticeKind::Error, format!("history error: {error}"));
                             None
                         }
                     }
@@ -362,66 +374,96 @@ fn execute(
                     message_state,
                     usage_json.as_deref(),
                 ) {
-                    state.notice = Some(format!("history error: {error}"));
+                    state.notify(app::NoticeKind::Error, format!("history error: {error}"));
                 }
             }
         }
         Effect::RenameSession { id, title } => {
             if let Err(error) = store.rename_session(&id, &title) {
-                state.notice = Some(format!("history error: {error}"));
+                state.notify(app::NoticeKind::Error, format!("history error: {error}"));
             } else {
                 if let Some(active) = &mut state.active_session {
                     if active.id == id {
                         active.title = title.clone();
                     }
                 }
-                state.notice = Some(format!("Renamed to \u{201c}{title}\u{201d}."));
+                let query = state.sidebar_search.trimmed();
+                refresh_sessions(state, store, &query);
+                state.notify(
+                    app::NoticeKind::Success,
+                    format!("Renamed to \u{201c}{title}\u{201d}."),
+                );
             }
         }
         Effect::DeleteSession { id } => {
             if let Err(error) = store.delete_session(&id) {
-                state.notice = Some(format!("history error: {error}"));
+                state.notify(app::NoticeKind::Error, format!("history error: {error}"));
             } else {
-                state.sessions.retain(|session| session.id != id);
                 if state.active_session.as_ref().map(|s| s.id.as_str()) == Some(id.as_str()) {
                     state.active_session = None;
-                    state.transcript.clear();
+                    // Deleting the open conversation leaves a clean workspace.
+                    app::start_new_conversation(state);
                 }
-                state.notice = Some(String::from("Conversation deleted."));
+                let query = state.sidebar_search.trimmed();
+                refresh_sessions(state, store, &query);
+                state.notify(app::NoticeKind::Success, "Conversation deleted.");
             }
         }
         Effect::ListLegacy { name } => match store.list_legacy(&name) {
             Ok(sessions) if sessions.is_empty() => {
-                state.notice = Some(format!("No legacy history saved under {name:?}."));
+                state.notify(
+                    app::NoticeKind::Info,
+                    format!("No legacy history saved under {name:?}."),
+                );
             }
             Ok(sessions) => {
                 let ids: Vec<String> = sessions
                     .iter()
                     .map(|session| session.id.chars().take(8).collect())
                     .collect();
-                state.notice = Some(format!(
-                    "{} legacy conversation(s) from before project identity: {}. Use /legacy adopt <id-prefix> to bring one here.",
-                    sessions.len(),
-                    ids.join(", ")
-                ));
+                state.notify(
+                    app::NoticeKind::Info,
+                    format!(
+                        "{} legacy conversation(s) from before project identity: {}. Use /legacy adopt <id-prefix> to bring one here.",
+                        sessions.len(),
+                        ids.join(", ")
+                    ),
+                );
             }
-            Err(error) => state.notice = Some(format!("history error: {error}")),
+            Err(error) => state.notify(app::NoticeKind::Error, format!("history error: {error}")),
         },
         Effect::AdoptLegacy { prefix, project_id } => {
             match store.adopt_legacy(&prefix, &project_id) {
-                Ok(0) => {
-                    state.notice = Some(String::from("No legacy conversation matched that prefix."))
-                }
+                Ok(0) => state.notify(
+                    app::NoticeKind::Warning,
+                    "No legacy conversation matched that prefix.",
+                ),
                 Ok(count) => {
-                    state.notice = Some(format!(
-                        "Adopted {count} conversation(s) into this project."
-                    ));
+                    state.notify(
+                        app::NoticeKind::Success,
+                        format!("Adopted {count} conversation(s) into this project."),
+                    );
+                    let query = state.sidebar_search.trimmed();
+                    refresh_sessions(state, store, &query);
                 }
-                Err(error) => state.notice = Some(format!("history error: {error}")),
+                Err(error) => {
+                    state.notify(app::NoticeKind::Error, format!("history error: {error}"))
+                }
             }
         }
         Effect::SetHistoryMode(mode) => {
+            if state.chat_phase.is_active() {
+                state.notify(
+                    app::NoticeKind::Warning,
+                    "Cancel the active request before changing history storage.",
+                );
+                return;
+            }
             if mode == state.history_mode {
+                state.notify(
+                    app::NoticeKind::Info,
+                    format!("History is already {}.", state.history_mode.label()),
+                );
                 return;
             }
             let opened = match mode {
@@ -435,43 +477,53 @@ fn execute(
                 Ok(new_store) => {
                     *store = new_store;
                     state.history_mode = mode;
+                    // The active conversation belonged to the old store; a
+                    // fresh one keeps identities honest in both directions.
+                    app::start_new_conversation(state);
                     state.sessions.clear();
                     state.sidebar_selected = 0;
                     state.sidebar_scroll = 0;
                     state.sidebar_hover = None;
                     register_current_project(state, store);
-                    state.notice = Some(match mode {
-                        HistoryMode::Local => {
-                            String::from("History: saved locally on this machine.")
-                        }
-                        HistoryMode::SessionOnly => String::from(
-                            "History: session only. Nothing new is written to disk; saved conversations remain on disk.",
-                        ),
-                    });
+                    state.notify(
+                        app::NoticeKind::Info,
+                        match mode {
+                            HistoryMode::Local => String::from(
+                                "History: saved locally on this machine. A new conversation was started; the previous one stays on disk if it was saved.",
+                            ),
+                            HistoryMode::SessionOnly => String::from(
+                                "History: session only. Nothing new is written to disk; saved conversations remain on disk.",
+                            ),
+                        },
+                    );
                 }
                 Err(error) => {
-                    state.notice = Some(format!(
-                        "history unavailable ({error}); keeping {}",
-                        state.history_mode.label()
-                    ));
+                    state.notify(
+                        app::NoticeKind::Warning,
+                        format!(
+                            "history unavailable ({error}); keeping {}",
+                            state.history_mode.label()
+                        ),
+                    );
                 }
             }
         }
         Effect::SetReducedMotion(enabled) => {
             state.reduced_motion = enabled;
-            state.notice = Some(format!(
-                "Reduced motion {}.",
-                if enabled { "on" } else { "off" }
-            ));
+            state.notify(
+                app::NoticeKind::Info,
+                format!("Reduced motion {}.", if enabled { "on" } else { "off" }),
+            );
         }
         Effect::SavePreferences => persist_preferences(state),
         Effect::Logout => {
             if let Err(error) = auth.logout() {
-                state.notice = Some(format!("logout error: {error}"));
+                state.notify(app::NoticeKind::Error, format!("logout error: {error}"));
             } else {
-                state.notice = Some(String::from(
+                state.notify(
+                    app::NoticeKind::Info,
                     "local credential forgotten; no remote revocation attempted",
-                ));
+                );
             }
             state.connection = connection_from(auth);
         }
@@ -487,6 +539,22 @@ fn register_current_project(state: &AppState, store: &SessionStore) {
     let _ = store.register_project(&state.project_id, &state.project, &state.project_root);
 }
 
+/// Reload the sidebar list for this project identity (optionally filtered).
+fn refresh_sessions(state: &mut AppState, store: &SessionStore, query: &str) {
+    let result = if query.trim().is_empty() {
+        store.list_sessions(&state.project_id)
+    } else {
+        store.search_sessions(&state.project_id, query.trim())
+    };
+    match result {
+        Ok(sessions) => {
+            state.sessions = sessions;
+            app::normalize_sidebar(state);
+        }
+        Err(error) => state.notify(app::NoticeKind::Error, format!("history error: {error}")),
+    }
+}
+
 /// Save the current preferences. A failure is reported, never fatal: a
 /// read-only config directory must not end the session.
 fn persist_preferences(state: &mut AppState) {
@@ -498,11 +566,11 @@ fn persist_preferences(state: &mut AppState) {
         let note = format!("preference not saved: {error}");
         match &mut state.notice {
             Some(notice) => {
-                notice.push_str(" (");
-                notice.push_str(&note);
-                notice.push(')');
+                notice.text.push_str(" (");
+                notice.text.push_str(&note);
+                notice.text.push(')');
             }
-            None => state.notice = Some(note),
+            None => state.notify(app::NoticeKind::Warning, note),
         }
     }
 }
@@ -578,9 +646,10 @@ pub fn run(theme: Theme) -> io::Result<()> {
             SessionStore::open(&path).unwrap_or_else(|error| {
                 // Never claim local persistence when the disk store failed.
                 state.history_mode = HistoryMode::SessionOnly;
-                state.notice = Some(format!(
-                    "history unavailable ({error}); continuing session-only"
-                ));
+                state.notify(
+                    app::NoticeKind::Warning,
+                    format!("history unavailable ({error}); continuing session-only"),
+                );
                 SessionStore::in_memory().expect("in-memory store")
             })
         }
@@ -621,10 +690,7 @@ fn event_loop(
     loop {
         // Identity changed (session switch, /new, /clear): the old renders no
         // longer belong to the displayed conversation.
-        if state.conversation_generation != generation {
-            generation = state.conversation_generation;
-            cache.reset();
-        }
+        sync_render_cache(&mut cache, &mut generation, state);
         terminal.draw(|frame| render::draw(frame, state, theme, &mut cache))?;
         // Post-render feedback: the renderer measured the transcript, and
         // the reducer needs it for exact scrolling. Shared with the tests so
@@ -780,11 +846,7 @@ mod tests {
             &mut store,
         );
         assert_eq!(state.history_mode, HistoryMode::SessionOnly);
-        assert!(state
-            .notice
-            .as_deref()
-            .unwrap_or("")
-            .contains("session only"));
+        assert!(state.notice_text().unwrap_or("").contains("session only"));
     }
 
     #[test]
@@ -995,5 +1057,308 @@ mod tests {
         let (second_tx, second_rx) = watch::channel(false);
         worker.cancel = Some(second_tx);
         assert!(!*second_rx.borrow(), "a new generation starts uncancelled");
+    }
+
+    // ---- Conversation lifecycle through the production pipeline ----
+
+    /// Drives real `AppEvent`s through [`apply`] (the reducer plus effect
+    /// execution) against a real `SessionStore`, optionally backed by a
+    /// SQLite file.
+    struct Pipeline {
+        state: AppState,
+        auth: AuthState,
+        worker: Worker,
+        clipboard: FakeClipboard,
+        store: SessionStore,
+        path: Option<std::path::PathBuf>,
+        _receiver: AsyncReceiver<AppEvent>,
+    }
+
+    impl Pipeline {
+        fn new(path: Option<std::path::PathBuf>) -> Self {
+            let mut state = AppState::new(true, 120, 32);
+            state.project = String::from("myapp");
+            state.project_id = String::from("p-pipeline");
+            state.connection = app::ConnectionView::stored();
+            state.history_mode = crate::session_store::HistoryMode::Local;
+            app::enter_chat(&mut state);
+            let auth = AuthState::with_fake(FakeStore::with("k"), None);
+            let (worker, receiver) = worker_with("http://127.0.0.1:1/v1/chat/completions");
+            let store = match &path {
+                Some(path) => SessionStore::open(path),
+                None => SessionStore::in_memory(),
+            }
+            .expect("store");
+            Self {
+                state,
+                auth,
+                worker,
+                clipboard: clipboard(),
+                store,
+                path,
+                _receiver: receiver,
+            }
+        }
+
+        /// The production event/effect pipeline.
+        fn feed(&mut self, event: AppEvent) {
+            apply(
+                event,
+                &mut self.state,
+                &mut self.auth,
+                &mut self.worker,
+                &mut self.clipboard,
+                &mut self.store,
+            );
+        }
+
+        fn send(&mut self, text: &str) {
+            for character in text.chars() {
+                self.feed(AppEvent::Key(app::Key::Char(character)));
+            }
+            self.feed(AppEvent::Key(app::Key::Enter));
+        }
+
+        /// A streamed reply followed by its terminal event.
+        fn reply(&mut self, request_id: u64, text: &str) {
+            self.feed(AppEvent::ChatDelta {
+                request_id,
+                text: text.to_string(),
+            });
+            self.finish(request_id, app::ChatOutcome::Completed);
+        }
+
+        fn finish(&mut self, request_id: u64, outcome: app::ChatOutcome) {
+            self.feed(AppEvent::ChatFinished {
+                request_id,
+                outcome,
+                usage: None,
+                elapsed_ms: 5,
+            });
+        }
+
+        fn active_id(&self) -> String {
+            self.state
+                .active_session
+                .as_ref()
+                .expect("an active session")
+                .id
+                .clone()
+        }
+
+        /// Open a stored conversation through the sidebar, as a user would.
+        fn open_session(&mut self, id: &str) {
+            if !self.state.sidebar_open {
+                self.feed(AppEvent::Key(app::Key::CtrlB));
+            }
+            let index = self
+                .state
+                .filtered_sessions()
+                .iter()
+                .position(|session| session.id == id)
+                .expect("session listed in the sidebar");
+            // Focus the list row (Down from the New chat entry does this too).
+            self.state.sidebar_selected = index;
+            self.state.sidebar_new_selected = false;
+            self.feed(AppEvent::Key(app::Key::Enter));
+            assert_eq!(self.active_id(), id);
+        }
+
+        fn messages(&self, id: &str) -> Vec<(String, String)> {
+            self.store
+                .load_messages(id)
+                .expect("messages")
+                .into_iter()
+                .map(|message| (message.role, message.content))
+                .collect()
+        }
+    }
+
+    fn unique_db_path() -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("recall-pipeline-{}-{nanos}.db", std::process::id()))
+    }
+
+    fn remove_database(path: &std::path::Path) {
+        std::fs::remove_file(path).ok();
+        std::fs::remove_file(format!("{}-wal", path.display())).ok();
+        std::fs::remove_file(format!("{}-shm", path.display())).ok();
+    }
+
+    #[test]
+    fn a_new_b_a_b_keeps_exact_message_isolation_with_real_sqlite() {
+        let path = unique_db_path();
+        {
+            let mut pipeline = Pipeline::new(Some(path.clone()));
+            // Conversation A.
+            pipeline.send("A question");
+            pipeline.reply(1, "A answer");
+            let a_id = pipeline.active_id();
+
+            // /new detaches A; an immediate rename must not touch it.
+            pipeline.send("/new");
+            assert!(pipeline.state.active_session.is_none(), "detached");
+            pipeline.send("/rename AfterNew");
+            assert!(pipeline
+                .state
+                .notice_text()
+                .unwrap_or("")
+                .contains("No active conversation"));
+            assert_eq!(
+                pipeline.store.get_session(&a_id).unwrap().unwrap().title,
+                "A question",
+                "the previous conversation was not renamed"
+            );
+
+            // Conversation B.
+            pipeline.send("B question");
+            pipeline.reply(2, "B answer");
+            let b_id = pipeline.active_id();
+            assert_ne!(a_id, b_id, "a new session, not the old one");
+
+            // Back to A through the sidebar, add a turn, then do the same in B.
+            pipeline.open_session(&a_id);
+            pipeline.send("A follow-up");
+            pipeline.reply(3, "A answer 2");
+            pipeline.open_session(&b_id);
+            pipeline.send("B follow-up");
+            pipeline.reply(4, "B answer 2");
+
+            assert_eq!(
+                pipeline.messages(&a_id),
+                vec![
+                    (String::from("user"), String::from("A question")),
+                    (String::from("assistant"), String::from("A answer")),
+                    (String::from("user"), String::from("A follow-up")),
+                    (String::from("assistant"), String::from("A answer 2")),
+                ]
+            );
+            assert_eq!(
+                pipeline.messages(&b_id),
+                vec![
+                    (String::from("user"), String::from("B question")),
+                    (String::from("assistant"), String::from("B answer")),
+                    (String::from("user"), String::from("B follow-up")),
+                    (String::from("assistant"), String::from("B answer 2")),
+                ]
+            );
+
+            // Restart: the SQLite file, not just memory, holds both.
+            pipeline.store = SessionStore::open(&path).expect("reopen");
+            assert_eq!(pipeline.messages(&a_id).len(), 4);
+            assert_eq!(pipeline.messages(&b_id).len(), 4);
+            assert_eq!(pipeline.path.as_deref(), Some(path.as_path()));
+        }
+        remove_database(&path);
+    }
+
+    #[test]
+    fn repeated_new_leaves_one_clean_conversation_and_no_empty_sessions() {
+        let mut pipeline = Pipeline::new(None);
+        pipeline.send("first");
+        pipeline.reply(1, "one");
+        assert_eq!(pipeline.store.list_sessions("p-pipeline").unwrap().len(), 1);
+        for _ in 0..3 {
+            pipeline.send("/new");
+        }
+        assert!(pipeline.state.active_session.is_none());
+        assert!(pipeline.state.transcript.is_empty());
+        assert_eq!(pipeline.state.chat_phase, app::ChatPhase::Idle);
+        assert_eq!(
+            pipeline.store.list_sessions("p-pipeline").unwrap().len(),
+            1,
+            "empty conversations are never persisted"
+        );
+        // The first real message persists the temporary conversation and the
+        // sidebar is refreshed in the same step.
+        let before = pipeline.state.next_request_id;
+        pipeline.send("second");
+        assert!(
+            pipeline.state.next_request_id > before,
+            "IDs stay monotonic"
+        );
+        let active = pipeline.active_id();
+        assert!(pipeline
+            .state
+            .sessions
+            .iter()
+            .any(|session| session.id == active));
+    }
+
+    #[test]
+    fn late_events_never_cross_into_a_new_conversation() {
+        let mut pipeline = Pipeline::new(None);
+        pipeline.send("A question");
+        pipeline.feed(AppEvent::Key(app::Key::Esc));
+        assert!(!pipeline.state.chat_phase.is_active());
+        // Late delta and terminal event for the cancelled request are dropped.
+        pipeline.feed(AppEvent::ChatDelta {
+            request_id: 1,
+            text: String::from("late"),
+        });
+        pipeline.finish(1, app::ChatOutcome::Completed);
+        pipeline.send("/new");
+        pipeline.feed(AppEvent::ChatDelta {
+            request_id: 1,
+            text: String::from("later"),
+        });
+        pipeline.finish(1, app::ChatOutcome::Completed);
+        assert!(
+            pipeline.state.transcript.is_empty(),
+            "nothing crossed the boundary"
+        );
+    }
+
+    #[test]
+    fn switching_conversations_never_inherits_scroll_or_jump_state() {
+        let mut pipeline = Pipeline::new(None);
+        pipeline.send("A question");
+        pipeline.reply(1, "A answer");
+        let a_id = pipeline.active_id();
+        // A has been scrolled up.
+        pipeline.feed(AppEvent::ViewportInfo {
+            total_lines: 100,
+            view_height: 10,
+        });
+        pipeline.state.scroll_top = 40;
+        pipeline.state.follow_tail = false;
+        // New chat starts completely clean.
+        pipeline.send("/new");
+        assert_eq!(pipeline.state.scroll_top, 0);
+        assert!(pipeline.state.follow_tail);
+        assert_eq!(pipeline.state.max_scroll, 0);
+        // Opening A restores A's own viewport, never the new chat's.
+        pipeline.open_session(&a_id);
+        assert_eq!(pipeline.state.scroll_top, 40);
+        assert!(!pipeline.state.follow_tail);
+    }
+
+    #[test]
+    fn history_command_is_visible_in_the_rendered_chat() {
+        use crate::tui::theme::Theme;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut pipeline = Pipeline::new(None);
+        pipeline.send("/history");
+        assert!(pipeline.state.sidebar_open, "history opens the sidebar");
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).expect("terminal");
+        let mut cache = render::chat::TranscriptCache::default();
+        let theme = Theme::graphite();
+        terminal
+            .draw(|frame| render::draw(frame, &pipeline.state, &theme, &mut cache))
+            .expect("draw");
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("History:"), "storage status is visible");
+        assert!(screen.contains("history:"), "sidebar footer is visible");
     }
 }
