@@ -8,9 +8,10 @@ testable and useful.
 
 ## Where we are
 
-`v0.2.0-alpha.1` is the current preview: offline foundations, the interactive
-terminal workspace and the read-only project tools are merged or in review;
-live provider evidence is not yet published.
+`v0.2.0-alpha.1` is the latest published preview. The development branch
+through PR #28 also includes project tools, reviewed edits, a host-only
+process runner and offline Rust graph queries. The agent cannot yet run
+verification programs or query Atlas in chat. Public live evidence is pending.
 
 | # | Milestone | Status | Exit condition |
 |---|---|---|---|
@@ -21,7 +22,7 @@ live provider evidence is not yet published.
 | 4 | Long-context comparison | Done (live pending) | Three matched arms, tie detection, ablation |
 | 5 | Interactive session and sign-in | Done (live pending) | Chat with saved or session-only credentials; no prompt when redirected |
 | 6 | Project tools | In progress | A natural-language request drives scoped list, search and read tools in a trusted project and closes with a cited answer; provider content needs separate consent |
-| 7 | Edit and verify on real code | Planned | Compiler and real tests on a disposable copy; owner applies the diff |
+| 7 | Edit and verify on real code | In progress | Compile and test a disposable snapshot before the owner applies the reviewed diff |
 | 8 | Memory and recovery | Planned | Rename and exception survive restart; stale rules revalidate |
 | 9 | Production execution and sandboxing | Planned | Disconnected client, killed worker, forbidden access, unknown outcome |
 | 10 | Atlas graph memory and decision export | In progress | Source-graph foundation landed; an exported decision must still resolve to original evidence |
@@ -69,15 +70,27 @@ machine by default (and can be turned off); they are never used as training
 data, and no analytics is sent. Any future learning
 system must pass privacy and consent gates first and can never override
 permissions, sandboxing, credential boundaries or user approval.
+
 ## Near-term order
 
-1. Atlas source graph foundation: engine-owned Rust symbol graph, incremental
-   updates, duplicate candidates and `recall atlas` inspection (PR #28).
-2. Verified coding loop: wire the agent runtime to the process runtime so an
-   edit is compiled and tested in a disposable snapshot before application
-   (design in ADR 0020).
-3. Competition evidence: the same loop with matched context arms and a replay.
-4. Memory, recovery and sandboxing slices pulled forward as capacity allows.
+These PR numbers are planning targets. Use the acceptance checks if the
+numbers change. The capability table above has its own numbering.
+
+| Target PR | Work | Acceptance |
+|---|---|---|
+| 29 | Atlas correction and local packaging | Restore a renamed definition and compare incremental callers with a fresh scan. Rehearse installation without publishing. |
+| 30 | Containment and permissions | Check process descendants, resource limits and access policies on each supported platform. |
+| 31 | Agent verification | Run authorized checks on a disposable project and bind results to the exact proposed changes. |
+| 32 | Bounded repair | Use diagnostics to retry within budget and verify the new snapshot. |
+| 33 | End-to-end acceptance | Demonstrate a failed check, repair, passing tests and owner-approved application on a real project. |
+| 34 | Checkpoints | Resume after interruption without repeating a write. |
+| 35 | Atlas in chat | Ask for callers and dependencies in natural language and inspect them with the planned `/atlas` command. Cite current source spans, disclose ambiguity and test refusal when trust or sharing is absent. |
+| 36–40 | Reliability | Durable jobs, reconciliation, rewind, resource accounting and fault injection. |
+| 41–43 | Project memory | Persistent Atlas, reuse before writing and change-impact analysis, respectively. |
+
+The first packaged preview is targeted after the Atlas chat milestone.
+See [release conditions](RELEASING.md). The long-context comparison still
+needs matched runs and replay evidence.
 
 ## Outstanding after the process runtime
 

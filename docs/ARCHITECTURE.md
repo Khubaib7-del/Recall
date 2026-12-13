@@ -1,9 +1,14 @@
 # Recall architecture
 
-**Status:** implemented slice of a long-term design. The engine, the terminal
-workspace, the offline evidence pipeline and the read-only project tools exist
-in `crates/recall`; the full coding agent (compiler-verified edits,
-sandboxing, graph memory, model-driven tool loop) is not implemented yet.
+The terminal workspace uses a model-driven tool loop for project inspection
+and owner-reviewed edits. The offline Atlas CLI and host-only process runner
+are separate from chat. Agent-driven verification, process containment and
+persistent graph memory remain planned.
+
+The proposed PR #35 integration will expose read-only Atlas queries to the
+agent and a local `/atlas` command. Both must check workspace trust and
+source freshness. Sending evidence to a provider requires separate consent.
+Display source locations and distinguish uncertain matches from resolved ones.
 [docs/ROADMAP.md](ROADMAP.md) tracks what is done and what is planned.
 
 ## Implemented today

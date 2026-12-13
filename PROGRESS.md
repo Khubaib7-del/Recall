@@ -3,6 +3,19 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-14 · Post-merge acceptance and release planning
+
+At `b5372eb`, 722 Windows tests passed, including the five real-toolchain
+checks. An additional two-file test found a missing incremental call edge
+after renaming and restoring the callee while leaving its caller unchanged.
+A fresh scan restored the edge. Two release scans showed 260 duplicate
+candidates, compared with 345 in the handoff. Reconcile the inputs before
+using either count as a baseline.
+
+The [roadmap](docs/ROADMAP.md) targets the correction and packaging rehearsal
+for #29 and live Atlas chat for #35. The [release plan](docs/RELEASING.md)
+keeps publication conditional on acceptance and maintainer approval.
+
 ## 2026-12-14 · Atlas source graph foundation and PR #27 follow-ups (PR #28)
 
 - **Status:** PR open for owner review on `feat/atlas-foundation` (base `466b7de`, PR #27 merge).

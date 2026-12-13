@@ -36,6 +36,31 @@ After each merged PR the maintainer assesses readiness:
 5. No unsupported benchmark or capability claims appear in the notes.
 6. The maintainer gave explicit approval for the version and the commit.
 
+## First packaged preview
+
+The proposed preview is `0.3.0-beta.1`. The version and commit require
+maintainer approval. Follow the milestones in the [roadmap](ROADMAP.md).
+Prepare packages locally in PR #29, rehearse the full coding workflow
+after #33 and exercise recovery in #34. Target publication after #35
+once Atlas chat passes a real-project test, including stale evidence,
+ambiguous results and denied sharing.
+
+1. Confirm registry names and ownership, inspect package contents and
+   match the CLI, Cargo and npm versions. Test clean install, upgrade,
+   rollback and removal in disposable environments. Preserve user data.
+2. If a release preparation PR is needed, repeat checks on its merged
+   commit. Tag only that approved commit, using an unused annotated tag.
+3. Publish the GitHub prerelease with tested Windows artifacts and
+   checksums. Verify a clean PowerShell install from those assets.
+4. Publish the matching npm preview under the beta channel and the
+   crates.io prerelease. Test each explicit version in a clean environment
+   and verify the executable path, version and offline Atlas smoke test.
+5. Record working install commands and links only for verified channels.
+   If a channel fails, stop promotion. Never replace the tag or silently
+   substitute a different build.
+
+This preview does not determine the stable release date.
+
 ## Procedure (maintainer)
 
 ```powershell
