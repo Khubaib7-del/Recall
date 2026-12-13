@@ -60,6 +60,23 @@ Report any way to read outside the trusted workspace, to reach an excluded
 file, or to make a tool result enter the model context or conversation
 history.
 
+### Agent runs and provider content
+
+A trusted project is not consent to send its content to a model. Selected
+project excerpts reach a provider only after an explicit approval (once or for
+the session) that shows the workspace, provider and receiving host. Approval
+can be revoked at any time and a running agent stops before its next transfer.
+Answers carry host-assigned evidence ids (`[E1]`); a valid citation means the
+source was observed in this run, not that the model's interpretation is
+correct. Activity lines and tool payloads are never persisted into
+conversation history.
+
+Exclusions and scope are defense in depth, not secret detection: a secret
+written inside an ordinary allowed source file can still be returned by a read
+the owner approved. Treat a workspace as data you are willing to share before
+approving, and report any case where excluded content, credentials or content
+from outside the workspace reaches an outgoing request.
+
 ## Handling secrets
 
 Never include API keys, tokens or personal data in an issue, pull request,

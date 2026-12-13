@@ -29,6 +29,8 @@ crates/recall/
   src/platform.rs       per-OS directories, workspace identity, support matrix
   src/project.rs        project workspace discovery, trust and exclusion policy
   src/tools/            authorized fs scope plus typed list, search and read tools
+  src/agent/            provider-neutral agent runtime: capabilities, consent,
+                        context assembly, decision contracts and evidence
   src/auth.rs           credential store interface, OS keyring, session fallback
   src/chat.rs           free-form multi-turn conversation and the line session
   src/session_store.rs  SQLite conversation history with a versioned schema
@@ -100,6 +102,51 @@ engine (ADR 0013). They are deliberately offline and independent of the model.
 The terminal exposes them as `/project`, `/files`, `/search-code` and `/read`
 with a scrollable output panel, and the CLI as `recall project
 list|read|search`. Nothing is sent to a provider by these paths.
+
+## Agent runtime
+
+The model-driven loop (`agent::run_agent`, ADR 0014) is engine-owned and
+provider-neutral. Clients receive `AgentEvent`s; the terminal only renders
+them.
+
+- **Lifecycle** - `Idle`, `Preparing`, `WaitingForProvider`,
+  `ReceivingDecision`, `AwaitingAuthorization`, `ExecutingTool`,
+  `ReceivingObservation`, `GeneratingAnswer`, `Completed`, `Cancelled`,
+  `Failed`, `BudgetExhausted`.
+- **Capabilities** - `ProviderCapabilities` declares context window, streaming,
+  native tools, structured output, reasoning control, caching and usage
+  reporting. `ProviderProfile` adds the name and receiving host. The decision
+  protocol (native tools, structured JSON or plain JSON) and the request budget
+  are derived from them; no window size is hardcoded in the runtime.
+- **Decisions** - one fixed tool catalog (list, search, read, clarify,
+  insufficient evidence). Raw calls are parsed strictly (`deny_unknown_fields`),
+  bounded and validated all-or-nothing. Streamed tool-call fragments are
+  accumulated by index and never executed partially. The `protocol` codec
+  normalizes JSON decisions for providers without native tools.
+- **Authorization** - local workspace trust (PR #23) is separate from
+  provider-data consent. `ProviderConsent` is shared and revocable; a run checks
+  it before every tool and every transfer. The approval prompt names the
+  workspace, provider, host, first operation, what may be sent and what never
+  is.
+- **Observations** - each executed tool gets a host-assigned evidence id and a
+  bounded model representation: reference, status, digest scope, revision,
+  truncation markers and consolidated search context. Repository text is
+  untrusted data.
+- **Answers** - `[E1]`-style citations are resolved against this run's
+  observations; unknown ids and ungrounded answers are reported, never hidden.
+  A citation proves observation, not interpretation.
+- **Budgets** - bounded requests (repairs included), tool calls, observation
+  bytes, context bytes with reserved answer space, and a run deadline; repeated
+  calls, unchanged observations and repeated failures stop the run with an
+  explicit reason and keep the evidence.
+- **Cancellation** - one watch channel per generation reaches the provider
+  future, SSE reader, approval wait and filesystem tool token. A blocked OS call
+  in progress is not claimed to be interrupted.
+- **Adapter boundary** - `AgentTransport::complete` is the only provider-facing
+  method: it translates neutral messages and JSON-Schema tools and normalizes
+  the reply (`content`, `RawToolCall`s, finish reason, usage). SubQ
+  serialization lives in `async_transport`; another provider needs an adapter
+  and a capability profile, not an engine change.
 
 ## Principles
 
