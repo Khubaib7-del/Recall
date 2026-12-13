@@ -1,10 +1,10 @@
 # Recall architecture
 
 **Status:** implemented slice of a long-term design. The engine, the terminal
-workspace and the offline evidence pipeline exist in `crates/recall`; the full
-coding agent (real project tools, compiler-verified edits, sandboxing, graph
-memory) is not implemented yet. [docs/ROADMAP.md](ROADMAP.md) tracks what is
-done and what is planned.
+workspace, the offline evidence pipeline and the read-only project tools exist
+in `crates/recall`; the full coding agent (compiler-verified edits,
+sandboxing, graph memory, model-driven tool loop) is not implemented yet.
+[docs/ROADMAP.md](ROADMAP.md) tracks what is done and what is planned.
 
 ## Implemented today
 
@@ -27,6 +27,8 @@ crates/recall/
   src/comparison.rs     three-arm scoring, tie detection, ablation and scorecard
   src/journal.rs        durable operation journal, recovery and evidence invalidation
   src/platform.rs       per-OS directories, workspace identity, support matrix
+  src/project.rs        project workspace discovery, trust and exclusion policy
+  src/tools/            authorized fs scope plus typed list, search and read tools
   src/auth.rs           credential store interface, OS keyring, session fallback
   src/chat.rs           free-form multi-turn conversation and the line session
   src/session_store.rs  SQLite conversation history with a versioned schema
@@ -56,6 +58,48 @@ caller - with expected values from the documented table, never from the
 candidate under test. One repair is allowed after a behavioral failure; a
 stale digest or authorization problem stops the run. The user's checkout is
 never modified, and every run is saved as a sanitized record for replay.
+
+## Project tools
+
+The read-only project tools are the first real filesystem capability of the
+engine (ADR 0013). They are deliberately offline and independent of the model.
+
+- **Workspace** - `project::ProjectWorkspace` discovers the project root from
+  the working directory (Git checkout root when inside a repository, the
+  directory itself otherwise), keeps the canonical root and reuses the existing
+  `ProjectIdentity` for the displayed name, normalized root and stable ID.
+- **Trust** - a workspace starts untrusted. Tools can only be built from an
+  authorized project (`/project trust` for the session, or an explicit
+  `--root` in the scriptable CLI), and broad locations - drive root, home,
+  user profile, temp root, system directories - are refused outright.
+- **Scope** - `tools::AuthorizedScope` is one capability handle
+  (`cap_std::fs::Dir`) on the canonical root. Relative paths are validated
+  (no absolute paths, prefixes, UNC/device paths, `..` or Windows stream
+  components) and then resolved by the handle, so symlinks, junctions, reparse
+  points and races cannot escape. File types come from the opened handle.
+- **Exclusions** - `ExclusionPolicy` refuses VCS internals, build and
+  dependency output, credential stores, `.env` files, private keys, Recall's
+  runtime data and internal research material. Ignore files are honored by the
+  walker but are not the boundary.
+- **Contracts** - `tools::ToolRequest` binds an operation ID, typed arguments
+  (`ListArgs`, `ReadArgs`, `SearchArgs`) and explicit `ToolLimits`.
+  `tools::ToolOutcome` reports workspace ID, tool kind, status
+  (`succeeded`/`partial`/`failed`/`cancelled`), a structured `ToolFailure`,
+  bounded statistics and evidence references. A provider tool schema is a
+  future projection of these types.
+- **Limits** - deadlines, cooperative cancellation, byte/scan/file/result/depth
+  caps, long-line protection and deterministic ordering. Listing and search
+  use `ignore`-aware sorted walks; search matches literal or bounded regex
+  patterns; read handles CRLF/LF, UTF-8 refusal, binary detection and honest
+  partial reads.
+- **Evidence** - results are workspace-relative with SHA-256 digests of the
+  returned bytes, line spans, completeness flags and source revisions for
+  staleness detection. Raw content is never persisted into conversation
+  history.
+
+The terminal exposes them as `/project`, `/files`, `/search-code` and `/read`
+with a scrollable output panel, and the CLI as `recall project
+list|read|search`. Nothing is sent to a provider by these paths.
 
 ## Principles
 
@@ -211,6 +255,7 @@ model context (ADR 0012).
 | Async and HTTP | Tokio, reqwest with rustls, serde |
 | Storage | SQLite (bundled) with a versioned schema and explicit migrations |
 | Code analysis | Git CLI, ignore-aware walking, compiler or language-server evidence, tree-sitter for syntax |
+| Project filesystem | `cap-std` capability handle, `ignore` walking and globs, `regex` matching |
 | Terminal | Ratatui and Crossterm (in use) |
 | Desktop | Tauri 2 with TypeScript and React (deferred) |
 

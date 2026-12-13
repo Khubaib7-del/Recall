@@ -1,0 +1,34 @@
+# ADR 0013 · Project workspace, filesystem authorization and read-only tool contracts
+
+- **Status:** Accepted (2026-12-13)
+- **Context:** Phase 6 needs real project tools, but Recall had no engine-level notion of a project directory, no filesystem authorization, and no typed tool contract. The existing "workspace" (`workspace.rs`) is a disposable in-memory caller snapshot for the edit-loop fixture - it never touches the user's disk. Opening Recall in a directory must not silently authorize reading it, and a read-only tool must not become a path-traversal or secret-disclosure primitive.
+
+## Decision
+
+1. **One workspace model, one identity algorithm.** `project::ProjectWorkspace` holds the canonical absolute root, the project kind (Git checkout or plain directory) and the existing `platform::ProjectIdentity` (name label, normalized root, `p-<digest>` ID). Discovery from a nested working directory resolves to the Git checkout root when inside a repository and to the directory itself otherwise. No second identity scheme was introduced; the session store keeps using the same identity.
+2. **Trust is explicit, session-scoped and fail-closed.** A workspace starts `Untrusted`. Tools accept only an `AuthorizedProject`, which exists only after `ProjectAccess::Trusted` is granted (`/project trust`, or naming an explicit `--root` for the scriptable CLI). Opening Recall never grants it. Overly broad locations - drive or filesystem root, the home directory, a user profile, the temporary root and system directories (Windows, `/usr`, `/etc`, `/Library`, …) - cannot be trusted at all.
+3. **Capability-scoped filesystem access.** Every operation goes through one `cap_std::fs::Dir` opened on the canonical root. User paths are validated first (relative only; no root, prefix, UNC or device path, no `..`, and on Windows no `:` stream components), then resolved by the handle with `canonicalize`, which follows symlinks but cannot leave the scope. Files are opened through the same handle and their type is checked from the *opened handle's* metadata, not from the path. This covers symlinks, junctions, reparse points, broken links, loops, case/separator differences and Windows device paths without relying on string prefixes or an unchecked canonicalize-then-open sequence.
+4. **Exclusions are the boundary; ignore files are not.** `ExclusionPolicy` refuses VCS internals, build and dependency directories, credential stores, environment files, private keys and certificates, Recall's own runtime data and internal research material, at every depth. `.gitignore`/`.gitignore`-style rules are honored by the walker for convenience, but a file excluded only by policy is still refused when named directly, including through a symlink alias (the resolved path is re-checked).
+5. **Typed engine-owned tool contracts.** `ToolRequest` binds an operation ID, validated arguments (`ListArgs`, `ReadArgs`, `SearchArgs`) and explicit `ToolLimits`. `ToolOutcome` carries the workspace ID, tool kind, lifecycle status (`succeeded`, `partial`, `failed`, `cancelled`), a structured `ToolFailure`, bounded `ToolStats` and per-result evidence. Provider tool schemas are a future projection of these types; nothing here depends on a model response format.
+6. **Bounded, cancellable execution.** Listing uses an ignore-aware, deterministically sorted walk with depth, file and result caps. Search matches literal or safely-bounded regex patterns line by line with line/column (1-based, column in characters), bounded context and output bytes. Read returns whole small text files or bounded line ranges with stable numbering, long-line protection, CRLF/LF handling, explicit UTF-8 refusal, binary detection, byte limits and honest partial reporting. All three check a deadline and a cooperative cancellation token between bounded units of work; a blocking OS call already in progress is not claimed to be interruptible.
+7. **Evidence, not raw content, in records.** Results carry workspace-relative paths, a SHA-256 of exactly the returned bytes (whole-file scope only when the file was fully returned), 1-based line spans, a completeness flag and a cheap source revision (length, modification time) for staleness detection. Search matches carry the revision and a later read provides the authoritative digest. Raw file contents are not persisted into conversation history; the terminal panel is presentation only.
+8. **Dependencies.** `cap-std` (capability filesystem), `ignore` (gitignore-aware walking and glob overrides) and `regex` (bounded pattern matching). All are maintained, cross-platform, permissively licensed (MIT/Apache-2.0 family) and already bring small transitive trees; no external shell or process is invoked for filesystem work.
+
+## Alternatives considered
+
+- **String-prefix path checks, or canonicalize-then-open with `std::fs`:** rejected; both have TOCTOU and Windows reparse-point gaps. The capability handle enforces containment at open time.
+- **`walkdir` plus a hand-written gitignore parser:** rejected; `ignore` is the maintained library used by ripgrep and provides deterministic ordering, override globs and standard filters.
+- **Spawning `git ls-files` or `rg`:** rejected; it would make basic tools depend on locally installed executables.
+- **Auto-trusting the launch directory, or persisting trust across restarts:** rejected for this milestone; the owner must authorize inspection, and a restart is a fresh decision. `/project` shows the state at all times.
+- **Returning absolute paths in results:** rejected; they leak machine layout into records and are not needed to address a source.
+- **A dynamic plugin/tool registry:** deferred; explicit typed requests are enough for three tools and are straightforward to extend.
+
+## Consequences
+
+- Project tools are demonstrably offline: no provider request, no write, no upload. The panel and CLI output stay local.
+- `history.db`, `.env*`, keys and internal research files cannot be listed, searched or read even when requested by name.
+- Read-only scoping is not an execution sandbox. A future capability that executes code needs separate process isolation; this ADR only covers file access.
+- A cancelled blocking OS call may run to completion in the background; cancellation stops the next checkpoint and the result is discarded by operation identity.
+- File changes between evidence capture and later use are detectable through the revision pair and the content digest, not prevented.
+- `ignore` respects repository ignore files, which are user-controlled and therefore not a security boundary; exclusions are.
+- The contracts are the integration point for PR #24: a model-driven loop can propose a `ToolRequest`, the host authorizes and executes it, and the `ToolOutcome` becomes the observation - without changing the filesystem layer.

@@ -18,3 +18,4 @@ not rewritten later: a superseding decision gets a new number.
 | [0010](0010-session-persistence-and-sidebar.md) | Local session persistence and the conversation sidebar | Accepted |
 | [0011](0011-workspace-identity-and-preferences.md) | Workspace identity, render-cache identity and preferences | Accepted |
 | [0012](0012-conversation-lifecycle-and-notifications.md) | Conversation lifecycle, notifications and sidebar interaction | Accepted |
+| [0013](0013-project-workspace-and-filesystem-authorization.md) | Project workspace, filesystem authorization and read-only tool contracts | Accepted |

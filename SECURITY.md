@@ -2,13 +2,15 @@
 
 ## Supported versions
 
-Recall has one published preview (`v0.1.0-alpha.1`) and no stable release yet.
-Security fixes are applied to `main` and to the latest preview.
+Recall has two published previews (`v0.1.0-alpha.1`, `v0.2.0-alpha.1`) and no
+stable release yet. Security fixes are applied to `main` and to the latest
+preview.
 
 | Version | Supported |
 |---|---|
 | `main` (pre-release) | Yes, best effort |
-| `v0.1.0-alpha.1` | Yes, until a newer preview supersedes it |
+| `v0.2.0-alpha.1` | Yes, until a newer preview supersedes it |
+| `v0.1.0-alpha.1` | Superseded |
 
 ## Reporting a vulnerability
 
@@ -40,6 +42,23 @@ prompt-injection paths that grant capabilities, and data sent to the wrong
 provider. Out of scope for now: vulnerabilities in third-party models or
 providers themselves (report those to the provider), and issues that require
 an already-compromised machine account.
+
+### Project tools
+
+The read-only project tools (`/files`, `/search-code`, `/read`, `recall
+project`) access files only after explicit trust of the workspace for the
+session, and broad locations (home directory, drive roots, system
+directories) cannot be trusted. Access goes through a capability-scoped
+directory handle, so paths that escape the workspace - including through
+symlinks, junctions or Windows device paths - are refused. Credential stores,
+environment files, private keys, Recall runtime data and internal research
+material are excluded even when requested by name. This scoping is a
+filesystem boundary, not a process sandbox: it does not execute code and makes
+no containment claim for code execution, which remains a later milestone.
+
+Report any way to read outside the trusted workspace, to reach an excluded
+file, or to make a tool result enter the model context or conversation
+history.
 
 ## Handling secrets
 
