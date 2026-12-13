@@ -6,10 +6,55 @@
 use crate::session_store::HistoryMode;
 use std::path::{Path, PathBuf};
 
+/// Where the interactive workspace starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupPreference {
+    /// The workspace home screen (default).
+    Home,
+    /// Straight into the current directory.
+    CurrentDirectory,
+    /// The most recently used project.
+    PreviousWorkspace,
+}
+
+impl StartupPreference {
+    pub fn label(self) -> &'static str {
+        match self {
+            StartupPreference::Home => "workspace home",
+            StartupPreference::CurrentDirectory => "current directory",
+            StartupPreference::PreviousWorkspace => "previous workspace",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            StartupPreference::Home => StartupPreference::CurrentDirectory,
+            StartupPreference::CurrentDirectory => StartupPreference::PreviousWorkspace,
+            StartupPreference::PreviousWorkspace => StartupPreference::Home,
+        }
+    }
+}
+
+fn parse_startup(value: &str) -> Option<StartupPreference> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "home" => Some(StartupPreference::Home),
+        "current" | "current-directory" | "cwd" => Some(StartupPreference::CurrentDirectory),
+        "previous" | "previous-workspace" | "last" => Some(StartupPreference::PreviousWorkspace),
+        _ => None,
+    }
+}
+
+fn env_startup() -> Option<StartupPreference> {
+    std::env::var("RECALL_STARTUP")
+        .ok()
+        .and_then(|value| parse_startup(&value))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preferences {
     pub reduced_motion: bool,
     pub history: HistoryMode,
+    pub startup: StartupPreference,
 }
 
 impl Default for Preferences {
@@ -17,6 +62,7 @@ impl Default for Preferences {
         Self {
             reduced_motion: false,
             history: HistoryMode::Local,
+            startup: StartupPreference::Home,
         }
     }
 }
@@ -76,6 +122,11 @@ impl Preferences {
                         preferences.history = parsed;
                     }
                 }
+                "startup" => {
+                    if let Some(parsed) = parse_startup(value) {
+                        preferences.startup = parsed;
+                    }
+                }
                 _ => {}
             }
         }
@@ -84,11 +135,16 @@ impl Preferences {
 
     pub fn render(&self) -> String {
         format!(
-            "reduced_motion={}\nhistory={}\n",
+            "reduced_motion={}\nhistory={}\nstartup={}\n",
             self.reduced_motion,
             match self.history {
                 HistoryMode::Local => "local",
                 HistoryMode::SessionOnly => "session-only",
+            },
+            match self.startup {
+                StartupPreference::Home => "home",
+                StartupPreference::CurrentDirectory => "current",
+                StartupPreference::PreviousWorkspace => "previous",
             }
         )
     }
@@ -113,6 +169,7 @@ impl Preferences {
         Self {
             reduced_motion: env_reduced_motion().unwrap_or(saved.reduced_motion),
             history: env_history().unwrap_or(saved.history),
+            startup: env_startup().unwrap_or(saved.startup),
         }
     }
 
@@ -133,10 +190,12 @@ mod tests {
             Preferences {
                 reduced_motion: true,
                 history: HistoryMode::SessionOnly,
+                startup: StartupPreference::PreviousWorkspace,
             },
             Preferences {
                 reduced_motion: false,
                 history: HistoryMode::Local,
+                startup: StartupPreference::Home,
             },
         ] {
             assert_eq!(Preferences::parse(&preferences.render()), preferences);
@@ -165,6 +224,7 @@ mod tests {
         let preferences = Preferences {
             reduced_motion: true,
             history: HistoryMode::SessionOnly,
+            startup: StartupPreference::CurrentDirectory,
         };
         preferences.save(&path).unwrap();
         assert_eq!(Preferences::load(&path), preferences);
@@ -178,5 +238,30 @@ mod tests {
         assert_eq!(parse_history("0"), Some(HistoryMode::SessionOnly));
         assert_eq!(parse_history("true"), Some(HistoryMode::Local));
         assert_eq!(parse_history("sometimes"), None);
+    }
+
+    #[test]
+    fn startup_preference_round_trips_and_cycles() {
+        for startup in [
+            StartupPreference::Home,
+            StartupPreference::CurrentDirectory,
+            StartupPreference::PreviousWorkspace,
+        ] {
+            let preferences = Preferences {
+                startup,
+                ..Preferences::default()
+            };
+            assert_eq!(Preferences::parse(&preferences.render()).startup, startup);
+            assert_eq!(startup.next().next().next(), startup);
+        }
+        assert_eq!(
+            parse_startup("cwd"),
+            Some(StartupPreference::CurrentDirectory)
+        );
+        assert_eq!(
+            parse_startup("last"),
+            Some(StartupPreference::PreviousWorkspace)
+        );
+        assert_eq!(parse_startup("elsewhere"), None);
     }
 }

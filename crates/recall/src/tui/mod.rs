@@ -57,23 +57,6 @@ pub fn connection_from(auth: &AuthState) -> app::ConnectionView {
     }
 }
 
-/// Current Git branch, when launched inside a repository. A local read only.
-pub fn current_branch() -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let name = String::from_utf8(output.stdout).ok()?.trim().to_string();
-    if name.is_empty() || name == "HEAD" {
-        None
-    } else {
-        Some(name)
-    }
-}
-
 fn failure_kind(error: &ProviderError) -> FailureKind {
     match error {
         ProviderError::Unauthorized => FailureKind::Unauthorized,
@@ -255,6 +238,61 @@ impl Worker {
                 let _ = sender.send(decision);
             }
         }
+    }
+
+    /// Enumerate one directory for the folder picker off the interface
+    /// thread. This is user-directed navigation, not project inspection.
+    fn dispatch_directory_listing(&mut self, request_id: u64, path: std::path::PathBuf) {
+        let ui = self.ui.clone();
+        self.runtime
+            .as_ref()
+            .expect("runtime lives until drop")
+            .spawn_blocking(move || {
+                let mut entries = Vec::new();
+                let mut error = None;
+                match std::fs::read_dir(&path) {
+                    Ok(reader) => {
+                        for entry in reader {
+                            match entry {
+                                Ok(entry) => {
+                                    let is_dir = entry
+                                        .file_type()
+                                        .map(|kind| kind.is_dir())
+                                        .unwrap_or(false);
+                                    entries.push((
+                                        entry.file_name().to_string_lossy().into_owned(),
+                                        is_dir,
+                                    ));
+                                }
+                                Err(entry_error) => {
+                                    error = Some(entry_error.to_string());
+                                }
+                            }
+                        }
+                    }
+                    Err(read_error) => error = Some(read_error.to_string()),
+                }
+                let _ = ui.blocking_send(AppEvent::DirectoryListed {
+                    request_id,
+                    path,
+                    entries,
+                    error,
+                });
+            });
+    }
+
+    /// Validate and open one workspace off the interface thread. No
+    /// process-wide current directory is changed.
+    fn dispatch_workspace_open(&mut self, request_id: u64, path: std::path::PathBuf) {
+        let ui = self.ui.clone();
+        self.runtime
+            .as_ref()
+            .expect("runtime lives until drop")
+            .spawn_blocking(move || {
+                let result =
+                    crate::project::WorkspaceHandle::open(&path).map_err(|error| error.to_string());
+                let _ = ui.blocking_send(AppEvent::WorkspaceOpened { request_id, result });
+            });
     }
 
     /// Run one agent turn off the interface thread on the shared runtime.
@@ -502,6 +540,7 @@ fn execute(
         Effect::RunTool {
             request_id,
             request,
+            ..
         } => {
             if state.project_access != crate::project::ProjectAccess::Trusted {
                 state.notify(
@@ -553,6 +592,62 @@ fn execute(
             request_id,
             decision,
         } => worker.resolve_approval(request_id, decision),
+        Effect::ListDirectory { request_id, path } => {
+            worker.dispatch_directory_listing(request_id, path)
+        }
+        Effect::OpenWorkspace { request_id, path } => {
+            worker.dispatch_workspace_open(request_id, path)
+        }
+        Effect::LoadRecentProjects => match store.list_projects() {
+            Ok(projects) => {
+                let entries = projects
+                    .into_iter()
+                    .map(|project| {
+                        let available = std::path::Path::new(&project.root).is_dir();
+                        let latest_chat = store
+                            .list_sessions(&project.id)
+                            .ok()
+                            .and_then(|sessions| sessions.first().map(|s| s.title.clone()));
+                        app::RecentProject {
+                            id: project.id,
+                            name: project.name,
+                            root: project.root,
+                            last_seen: project.last_seen,
+                            available,
+                            latest_chat,
+                        }
+                    })
+                    .collect();
+                for effect in app::reduce(state, AppEvent::RecentLoaded(entries)) {
+                    execute(effect, state, auth, worker, clipboard, store);
+                }
+            }
+            Err(error) => state.notify(app::NoticeKind::Error, format!("history error: {error}")),
+        },
+        Effect::RemoveRecentProject { id } => {
+            match store.remove_project(&id) {
+                Ok(_) => state.notify(
+                    app::NoticeKind::Info,
+                    "Reference removed. The project and its conversations are untouched.",
+                ),
+                Err(error) => {
+                    state.notify(app::NoticeKind::Error, format!("history error: {error}"))
+                }
+            }
+            execute(
+                Effect::LoadRecentProjects,
+                state,
+                auth,
+                worker,
+                clipboard,
+                store,
+            );
+        }
+        Effect::RegisterProject { id, name, root } => {
+            if let Err(error) = store.register_project(&id, &name, &root) {
+                state.notify(app::NoticeKind::Error, format!("history error: {error}"));
+            }
+        }
         Effect::ClipboardRead => match clipboard.get_text() {
             Ok(text) if !text.is_empty() => {
                 state.composer.insert(&text);
@@ -827,6 +922,7 @@ fn persist_preferences(state: &mut AppState) {
     let current = preferences::Preferences {
         reduced_motion: state.reduced_motion,
         history: state.history_mode,
+        startup: state.startup,
     };
     if let Err(error) = current.save(&preferences::Preferences::path()) {
         let note = format!("preference not saved: {error}");
@@ -876,9 +972,50 @@ fn apply(
     }
 }
 
+/// Launch options resolved from the command line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchOptions {
+    /// Explicit project path (positional argument or `--project`).
+    pub workspace: Option<std::path::PathBuf>,
+    /// Force the workspace home instead of the startup preference.
+    pub home: bool,
+    /// Resume the most recent conversation after opening the workspace.
+    pub resume: bool,
+}
+
+/// Resolve where the workspace opens: `(target directory, open chat
+/// directly)`. Explicit paths win, then `--home`/`--resume`, then the saved
+/// startup preference. A missing previous workspace falls back to home.
+pub fn resolve_startup(
+    preference: preferences::StartupPreference,
+    explicit: Option<&std::path::Path>,
+    home: bool,
+    resume: bool,
+    current: &std::path::Path,
+    previous: Option<std::path::PathBuf>,
+) -> (std::path::PathBuf, bool) {
+    if let Some(path) = explicit {
+        return (path.to_path_buf(), true);
+    }
+    if home {
+        return (current.to_path_buf(), false);
+    }
+    if resume {
+        return (current.to_path_buf(), true);
+    }
+    match preference {
+        preferences::StartupPreference::Home => (current.to_path_buf(), false),
+        preferences::StartupPreference::CurrentDirectory => (current.to_path_buf(), true),
+        preferences::StartupPreference::PreviousWorkspace => match previous {
+            Some(path) if path.is_dir() => (path, true),
+            _ => (current.to_path_buf(), false),
+        },
+    }
+}
+
 /// Run the terminal interface until the user quits. The terminal is restored
 /// on every exit path, including panics.
-pub fn run(theme: Theme) -> io::Result<()> {
+pub fn run(theme: Theme, options: LaunchOptions) -> io::Result<()> {
     let (guard, mut terminal) = terminal::enter_terminal()?;
     let size = terminal.size()?;
     let mut auth = AuthState::resolve();
@@ -886,37 +1023,10 @@ pub fn run(theme: Theme) -> io::Result<()> {
     let preferences = preferences::Preferences::resolve();
     let mut state = AppState::new(preferences.reduced_motion, size.width, size.height);
     state.history_mode = preferences.history;
+    state.startup = preferences.startup;
     state.connection = connection_from(&auth);
     state.credential_store_label = auth.store_label().to_string();
-    state.branch = current_branch();
-    let current_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let identity = crate::platform::project_identity(&current_dir);
-    state.project = identity.name;
-    state.project_id = identity.id;
-    state.project_root = identity.root;
-    state.project_dir = current_dir;
-    // Discovery only: nothing is authorized or read here. Broad locations
-    // (home, drive root, system directories) stay blocked.
-    match crate::project::ProjectWorkspace::discover(&state.project_dir) {
-        Ok(workspace) => {
-            state.project_dir = workspace.root.clone();
-            state.project_kind = Some(workspace.kind);
-            state.project_blocked = None;
-        }
-        Err(error) => {
-            state.project_kind = None;
-            state.project_blocked = Some(error.to_string());
-        }
-    }
-    // Workspace-first: an existing credential opens chat directly.
-    if auth.key().is_some() {
-        app::enter_chat(&mut state);
-    }
-    let (ui_sender, mut ui_receiver) = async_mpsc::channel::<AppEvent>(EVENT_QUEUE);
-    let transport = AsyncSubqTransport::new(TimeoutPolicy::defaults());
-    let mut worker = Worker::new(transport, ui_sender);
-    let started = Instant::now();
-    let mut clipboard = crate::tui::clipboard::SystemClipboard::new();
+
     // History stays local. Session-only mode keeps an in-memory store so no
     // conversation text touches disk.
     let mut store = match state.history_mode {
@@ -934,7 +1044,93 @@ pub fn run(theme: Theme) -> io::Result<()> {
         }
         HistoryMode::SessionOnly => SessionStore::in_memory().expect("in-memory store"),
     };
+
+    let current_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let explicit = options.workspace.is_some();
+    // The existing project registry is the only recent list.
+    let previous = store
+        .list_projects()
+        .ok()
+        .and_then(|projects| projects.into_iter().next())
+        .map(|project| std::path::PathBuf::from(project.root));
+    let (target, mut open_directly) = resolve_startup(
+        preferences.startup,
+        options.workspace.as_deref(),
+        options.home,
+        options.resume,
+        &current_dir,
+        previous,
+    );
+
+    // Discovery only: nothing is authorized or read here. Broad locations
+    // (home, drive root, system directories) stay blocked.
+    match crate::project::WorkspaceHandle::open(&target) {
+        Ok(handle) => {
+            state.project_dir = handle.root().to_path_buf();
+            state.project = handle.workspace.name().to_string();
+            state.project_id = handle.workspace.id().to_string();
+            state.project_root = handle.workspace.identity.root.clone();
+            state.project_kind = Some(handle.workspace.kind);
+            state.project_blocked = None;
+            state.branch = handle.branch.clone();
+        }
+        Err(error) => {
+            let identity = crate::platform::project_identity(&target);
+            state.project_dir = target.clone();
+            state.project = identity.name;
+            state.project_id = identity.id;
+            state.project_root = identity.root;
+            state.project_kind = None;
+            state.project_blocked = Some(error.to_string());
+            if explicit {
+                state.notify(
+                    app::NoticeKind::Error,
+                    format!("Could not open {}: {error}", target.display()),
+                );
+            }
+            open_directly = false;
+        }
+    }
+    if open_directly {
+        app::enter_chat(&mut state);
+    }
+
+    let (ui_sender, mut ui_receiver) = async_mpsc::channel::<AppEvent>(EVENT_QUEUE);
+    let transport = AsyncSubqTransport::new(TimeoutPolicy::defaults());
+    let mut worker = Worker::new(transport, ui_sender);
+    let started = Instant::now();
+    let mut clipboard = crate::tui::clipboard::SystemClipboard::new();
+
     register_current_project(&state, &store);
+    if options.resume && state.screen == app::Screen::Chat {
+        // Continue the most recent conversation of the opened workspace.
+        if let Some(session) = store
+            .list_sessions(&state.project_id)
+            .ok()
+            .and_then(|sessions| sessions.into_iter().next())
+        {
+            if let Ok(messages) = store.load_messages(&session.id) {
+                for effect in
+                    app::reduce(&mut state, AppEvent::SessionRestored { session, messages })
+                {
+                    execute(
+                        effect,
+                        &mut state,
+                        &mut auth,
+                        &mut worker,
+                        &mut clipboard,
+                        &mut store,
+                    );
+                }
+            }
+        } else {
+            state.notify(
+                app::NoticeKind::Info,
+                "No saved conversation in this workspace yet.",
+            );
+        }
+    }
+
     let result = event_loop(
         &mut terminal,
         &mut state,
@@ -1146,7 +1342,7 @@ mod tests {
             &mut clipboard(),
             &mut SessionStore::in_memory().expect("store"),
         );
-        assert_eq!(state.screen, Screen::Welcome);
+        assert_eq!(state.screen, Screen::Home);
         assert!(state.auth_input.is_empty(), "input is cleared after use");
         assert!(state.connection.has_credential);
         assert!(state.auth_notice.as_deref().unwrap_or("").contains("saved"));
@@ -1169,7 +1365,7 @@ mod tests {
             &mut clipboard(),
             &mut SessionStore::in_memory().expect("store"),
         );
-        assert_eq!(state.screen, Screen::Welcome);
+        assert_eq!(state.screen, Screen::Home);
         assert!(state.connection.has_credential);
         assert!(state
             .auth_notice
@@ -1800,5 +1996,81 @@ mod tests {
         ));
         assert_eq!(requests.load(Ordering::SeqCst), 2, "two provider requests");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn startup_resolution_honors_flags_then_preferences() {
+        use crate::tui::preferences::StartupPreference;
+        let current = std::path::Path::new("current");
+        let previous = std::env::temp_dir();
+        // An explicit path always wins and opens directly.
+        assert_eq!(
+            resolve_startup(
+                StartupPreference::Home,
+                Some(current),
+                false,
+                false,
+                current,
+                None
+            ),
+            (current.to_path_buf(), true)
+        );
+        // --home forces the home screen over any preference.
+        assert_eq!(
+            resolve_startup(
+                StartupPreference::CurrentDirectory,
+                None,
+                true,
+                false,
+                current,
+                Some(previous.clone())
+            ),
+            (current.to_path_buf(), false)
+        );
+        // --resume opens the current directory directly.
+        assert_eq!(
+            resolve_startup(StartupPreference::Home, None, false, true, current, None),
+            (current.to_path_buf(), true)
+        );
+        // Saved preferences.
+        assert_eq!(
+            resolve_startup(StartupPreference::Home, None, false, false, current, None),
+            (current.to_path_buf(), false)
+        );
+        assert_eq!(
+            resolve_startup(
+                StartupPreference::CurrentDirectory,
+                None,
+                false,
+                false,
+                current,
+                None
+            ),
+            (current.to_path_buf(), true)
+        );
+        assert_eq!(
+            resolve_startup(
+                StartupPreference::PreviousWorkspace,
+                None,
+                false,
+                false,
+                current,
+                Some(previous.clone())
+            ),
+            (previous, true)
+        );
+        // A deleted previous workspace falls back to home.
+        let missing = std::env::temp_dir().join("recall-missing-workspace-xyz");
+        assert_eq!(
+            resolve_startup(
+                StartupPreference::PreviousWorkspace,
+                None,
+                false,
+                false,
+                current,
+                Some(missing)
+            ),
+            (current.to_path_buf(), false)
+        );
     }
 }

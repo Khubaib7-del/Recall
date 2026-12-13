@@ -176,17 +176,39 @@ fn header_line(state: &AppState, theme: &Theme) -> Line<'static> {
     Line::from(spans)
 }
 
+/// User-facing label for the engine's agent state. Approval is its own state,
+/// never "waiting for response".
+pub fn agent_activity_label(state: crate::agent::AgentState) -> &'static str {
+    use crate::agent::AgentState;
+    match state {
+        AgentState::Idle => "Idle",
+        AgentState::Preparing => "Connecting",
+        AgentState::WaitingForProvider | AgentState::ReceivingDecision => "Waiting for model",
+        AgentState::AwaitingAuthorization => "Awaiting your approval",
+        AgentState::ExecutingTool | AgentState::ReceivingObservation => "Inspecting project",
+        AgentState::GeneratingAnswer => "Generating answer",
+        AgentState::Completed => "Completed",
+        AgentState::Cancelled => "Cancelled",
+        AgentState::Failed => "Failed",
+        AgentState::BudgetExhausted => "Budget exhausted",
+    }
+}
+
 /// One row of the activity indicator: a shimmering infinity mark, the state
 /// label and measured elapsed time. Only real engine states are shown.
 pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
-    let label = match &state.chat_phase {
-        ChatPhase::Idle => return None,
-        ChatPhase::Connecting { .. } => "Connecting",
-        ChatPhase::Waiting { .. } => "Waiting for response",
-        ChatPhase::Generating { .. } => "Generating",
-        ChatPhase::Completed { .. } => "Completed",
-        ChatPhase::Cancelled { .. } => "Cancelled",
-        ChatPhase::Failed { .. } => "Failed",
+    let agent_label = state.agent_state.map(agent_activity_label);
+    let label = match agent_label {
+        Some(label) => label,
+        None => match &state.chat_phase {
+            ChatPhase::Idle => return None,
+            ChatPhase::Connecting { .. } => "Connecting",
+            ChatPhase::Waiting { .. } => "Waiting for response",
+            ChatPhase::Generating { .. } => "Generating",
+            ChatPhase::Completed { .. } => "Completed",
+            ChatPhase::Cancelled { .. } => "Cancelled",
+            ChatPhase::Failed { .. } => "Failed",
+        },
     };
     // Travelling shimmer between brand colors; blue only in the text accent.
     let step = (state.elapsed_ms / 160) % 6;
@@ -200,14 +222,20 @@ pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
         2 | 3 => theme.assistant,
         _ => theme.iris,
     };
-    let elapsed = match &state.chat_phase {
-        ChatPhase::Waiting { started_ms, .. } | ChatPhase::Generating { started_ms, .. } => {
-            Some(format!(
-                "  {:.1}s",
-                state.elapsed_ms.saturating_sub(*started_ms) as f64 / 1000.0
-            ))
-        }
-        ChatPhase::Completed { elapsed_ms, .. } => {
+    let elapsed = match (&state.chat_phase, state.agent_started_ms) {
+        // A running agent is timed from its submission, across requests.
+        (_, Some(started)) => Some(format!(
+            "  {:.1}s",
+            state.elapsed_ms.saturating_sub(started) as f64 / 1000.0
+        )),
+        (
+            ChatPhase::Waiting { started_ms, .. } | ChatPhase::Generating { started_ms, .. },
+            None,
+        ) => Some(format!(
+            "  {:.1}s",
+            state.elapsed_ms.saturating_sub(*started_ms) as f64 / 1000.0
+        )),
+        (ChatPhase::Completed { elapsed_ms, .. }, None) => {
             Some(format!("  {:.1}s", *elapsed_ms as f64 / 1000.0))
         }
         _ => None,
@@ -225,17 +253,39 @@ pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
             Style::default().fg(theme.rose),
         ));
     }
-    if let Some(usage) = &state.last_usage {
-        let prompt = usage
-            .prompt_tokens
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| String::from("unmeasured"));
-        let completion = usage
-            .completion_tokens
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| String::from("unmeasured"));
+    // Cumulative usage when a provider actually reported it.
+    let usage_text = if state.agent_usage.reports > 0 {
+        Some(format!(
+            "in {} out {}",
+            state
+                .agent_usage
+                .prompt_tokens
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| String::from("?")),
+            state
+                .agent_usage
+                .completion_tokens
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| String::from("?"))
+        ))
+    } else {
+        state.last_usage.as_ref().map(|usage| {
+            format!(
+                "in {} out {}",
+                usage
+                    .prompt_tokens
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| String::from("unmeasured")),
+                usage
+                    .completion_tokens
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| String::from("unmeasured"))
+            )
+        })
+    };
+    if let Some(usage_text) = usage_text {
         spans.push(Span::styled(
-            format!("  · tokens in {prompt} out {completion}"),
+            format!("  · tokens {usage_text}"),
             Style::default().fg(theme.muted),
         ));
     }

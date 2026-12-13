@@ -201,6 +201,105 @@ pub fn footer_lines(state: &AppState, width: usize) -> Vec<String> {
     vec![fit(hint, width), fit(&history, width)]
 }
 
+/// Files view: a lazy, expandable project tree over the authorized scope.
+fn draw_files(frame: &mut Frame, state: &AppState, theme: &Theme, rect: Rect) {
+    use crate::tui::app::explorer_rows;
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("∞ ", Style::default().fg(theme.iris)),
+            Span::styled(
+                "Recall",
+                Style::default()
+                    .fg(theme.peach)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(" Chats ", Style::default().fg(theme.muted)),
+            Span::styled(" Files ", Style::default().fg(theme.ink).bg(theme.peach)),
+        ]),
+    ];
+    let context = match (&state.explorer.error, state.project_access) {
+        (Some(error), _) => (format!(" ! {error}"), Style::default().fg(theme.rose)),
+        (None, crate::project::ProjectAccess::Trusted) => (
+            format!(" {}", state.project),
+            Style::default().fg(theme.text),
+        ),
+        _ => (
+            String::from(" locked - /project trust"),
+            Style::default().fg(theme.peach),
+        ),
+    };
+    lines.push(Line::from(Span::styled(context.0, context.1)));
+    lines.push(Line::from(""));
+
+    let rows = explorer_rows(&state.explorer);
+    if rows.is_empty() {
+        let (text, style) = if state.explorer.pending.is_some() {
+            (" loading project files…", Style::default().fg(theme.muted))
+        } else if state.project_access != crate::project::ProjectAccess::Trusted {
+            (
+                " Project inspection is locked.",
+                Style::default().fg(theme.muted),
+            )
+        } else {
+            (" No files loaded yet.", Style::default().fg(theme.muted))
+        };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    let visible = list_rows(state);
+    for (offset, row) in rows
+        .iter()
+        .enumerate()
+        .skip(state.explorer.scroll)
+        .take(visible)
+    {
+        let selected = offset == state.explorer.selected;
+        let hovered = state.explorer.hover == Some(offset);
+        let style = if selected {
+            Style::default().fg(theme.ink).bg(theme.peach)
+        } else if hovered {
+            Style::default().fg(theme.ink).bg(theme.iris)
+        } else if row.is_dir {
+            Style::default().fg(theme.mint)
+        } else {
+            Style::default().fg(theme.text)
+        };
+        let marker = if row.is_dir {
+            if row.expanded {
+                "▾ "
+            } else {
+                "▸ "
+            }
+        } else {
+            "· "
+        };
+        let indent = "  ".repeat(row.depth);
+        let suffix = if row.is_dir { "/" } else { "" };
+        let width = rect.width.saturating_sub(1) as usize;
+        let text: String = format!(" {indent}{marker}{}{suffix}", row.name)
+            .chars()
+            .take(width)
+            .collect();
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    let footer = if state.tool_output.is_some() {
+        String::from(" Esc close preview · PgUp/PgDn")
+    } else {
+        String::from(" Enter open · ← collapse · Tab chats")
+    };
+    lines.push(Line::from(Span::styled(
+        footer,
+        Style::default().fg(theme.muted),
+    )));
+    let height = rect.height as usize;
+    lines.truncate(height);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme.ink)),
+        rect,
+    );
+}
+
 fn fit(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.to_string();
@@ -224,6 +323,11 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         .border_style(Style::default().fg(theme.slate))
         .style(Style::default().bg(theme.ink));
     frame.render_widget(block, rect);
+
+    if state.sidebar_view == crate::tui::app::SidebarView::Files {
+        draw_files(frame, state, theme, rect);
+        return;
+    }
 
     // The temporary New chat entry: clearly selected when focused, marked as
     // the current conversation while it is unsaved, plain otherwise.

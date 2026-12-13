@@ -7,54 +7,75 @@ use crate::agent::consent::ApprovalRequest;
 use crate::tui::app::AuthFocus;
 use ratatui::layout::Rect;
 
-pub const WELCOME_OPTION_WIDTH: u16 = 40;
-pub const WELCOME_OPTION_GAP: u16 = 1;
+pub const WORKSPACE_HOME_OPTION_WIDTH: u16 = 40;
+pub const WORKSPACE_HOME_OPTION_GAP: u16 = 2;
 pub const LOGO_ROWS: u16 = 5;
 pub const AUTH_PANEL_WIDTH: u16 = 50;
 
-/// Vertical space the welcome block needs: logo, blank, title, subtitle,
-/// blank, then the three options.
-pub fn welcome_block_height() -> u16 {
-    LOGO_ROWS + 1 + 3 + 3 + (2 * WELCOME_OPTION_GAP)
+/// Columns of home actions: two on wide terminals, one otherwise.
+pub fn workspace_home_columns(width: u16) -> usize {
+    if width >= 90 {
+        2
+    } else {
+        1
+    }
 }
 
-fn welcome_top(height: u16) -> u16 {
-    height.saturating_sub(welcome_block_height()) / 2
+/// The mark is dropped on short terminals so every action stays reachable.
+pub fn workspace_home_logo_rows(height: u16) -> u16 {
+    if height >= 26 {
+        LOGO_ROWS
+    } else {
+        0
+    }
 }
 
-/// First row of the rope mark.
-pub fn welcome_logo_row(height: u16) -> u16 {
-    welcome_top(height)
+/// Rows above the action list: optional mark, title, directory, status.
+pub fn workspace_home_header_height(height: u16) -> u16 {
+    workspace_home_logo_rows(height) + 3
 }
 
-/// Row of the "Welcome to Recall" heading.
-pub fn welcome_title_row(height: u16) -> u16 {
-    welcome_top(height) + LOGO_ROWS + 1
+fn workspace_home_option_width(width: u16, columns: usize) -> u16 {
+    let total = width.saturating_sub(4);
+    let per =
+        (total.saturating_sub(WORKSPACE_HOME_OPTION_GAP * (columns as u16 - 1))) / columns as u16;
+    per.min(WORKSPACE_HOME_OPTION_WIDTH)
 }
 
-/// One row per option, stacked with a one-row gap, centered horizontally.
-pub fn welcome_option_rects(width: u16, height: u16) -> Vec<Rect> {
-    let option_width = WELCOME_OPTION_WIDTH.min(width.saturating_sub(4));
-    let x = width.saturating_sub(option_width) / 2;
-    let options_top = welcome_title_row(height) + 3;
-    (0..3)
+/// One row per action (row-major across columns), centered as a block.
+pub fn workspace_home_option_rects(width: u16, height: u16, count: usize) -> Vec<Rect> {
+    let columns = workspace_home_columns(width);
+    let option_width = workspace_home_option_width(width, columns);
+    let total_width =
+        option_width * columns as u16 + WORKSPACE_HOME_OPTION_GAP * (columns as u16 - 1);
+    let x0 = width.saturating_sub(total_width) / 2;
+    let top = workspace_home_header_height(height);
+    (0..count)
         .map(|index| Rect {
-            x,
-            y: options_top + index * (1 + WELCOME_OPTION_GAP),
+            x: x0 + (index % columns) as u16 * (option_width + WORKSPACE_HOME_OPTION_GAP),
+            y: top + (index / columns) as u16,
             width: option_width,
             height: 1,
         })
         .collect()
 }
 
-/// Which welcome option, if any, is under the pointer.
-pub fn welcome_option_at(width: u16, height: u16, column: u16, row: u16) -> Option<usize> {
-    welcome_option_rects(width, height).iter().position(|rect| {
-        column >= rect.x
-            && column < rect.x + rect.width
-            && row >= rect.y
-            && row < rect.y + rect.height
-    })
+/// Which home action, if any, is under the pointer.
+pub fn workspace_home_option_at(
+    width: u16,
+    height: u16,
+    count: usize,
+    column: u16,
+    row: u16,
+) -> Option<usize> {
+    workspace_home_option_rects(width, height, count)
+        .iter()
+        .position(|rect| {
+            column >= rect.x
+                && column < rect.x + rect.width
+                && row >= rect.y
+                && row < rect.y + rect.height
+        })
 }
 
 /// Control rectangles on the authentication screen.
@@ -517,11 +538,53 @@ pub const APPROVAL_WIDTH: u16 = 76;
 /// Number of approval options.
 pub const APPROVAL_OPTIONS: u16 = 3;
 
-/// Centered consent panel sized to the request details plus the options.
+/// Wrap text to `width` display columns, breaking at spaces and preserving
+/// leading indentation. Always returns at least one line.
+pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if width == 0 {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > width {
+            if let Some(index) = current.rfind(' ') {
+                let rest: String = current[index + 1..].to_string();
+                current.truncate(index);
+                lines.push(std::mem::take(&mut current));
+                current = rest;
+                used = UnicodeWidthStr::width(current.as_str());
+            } else {
+                lines.push(std::mem::take(&mut current));
+                used = 0;
+            }
+        }
+        current.push(ch);
+        used += w;
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// The approval details wrapped for a content width.
+pub fn approval_content_lines(request: &ApprovalRequest, width: usize) -> Vec<String> {
+    request
+        .lines()
+        .iter()
+        .flat_map(|line| wrap_text(line, width))
+        .collect()
+}
+
+/// Centered consent panel sized to the wrapped details plus the options.
 pub fn approval_rect(area: Rect, request: &ApprovalRequest) -> Rect {
     let width = APPROVAL_WIDTH.min(area.width.saturating_sub(4)).max(24);
-    // One row per detail line, one gap, the options, and two borders.
-    let content = request.lines().len() as u16 + 1 + APPROVAL_OPTIONS;
+    let inner_width = width.saturating_sub(3) as usize;
+    let content = approval_content_lines(request, inner_width).len() as u16 + 1 + APPROVAL_OPTIONS;
     let height = (content + 2).min(area.height.saturating_sub(2)).max(6);
     Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
@@ -529,6 +592,122 @@ pub fn approval_rect(area: Rect, request: &ApprovalRequest) -> Rect {
         width,
         height,
     }
+}
+
+/// Rows of the panel available for wrapped details (options stay fixed).
+pub fn approval_detail_rows(area: Rect, request: &ApprovalRequest) -> usize {
+    approval_rect(area, request)
+        .height
+        .saturating_sub(2 + APPROVAL_OPTIONS + 1) as usize
+}
+
+// ---- Folder picker ----
+
+/// Nearly full-screen panel so long paths and listings fit.
+pub fn picker_rect(width: u16, height: u16) -> Rect {
+    Rect {
+        x: 2.min(width),
+        y: 1.min(height),
+        width: width.saturating_sub(4).max(1),
+        height: height.saturating_sub(2).max(1),
+    }
+}
+
+/// Listing rows inside the picker (border, path field, blank, footer).
+pub fn picker_list_rows(width: u16, height: u16) -> usize {
+    picker_rect(width, height).height.saturating_sub(2 + 3) as usize
+}
+
+/// Entry index under the pointer, accounting for scroll.
+pub fn picker_row_at(
+    width: u16,
+    height: u16,
+    entry_count: usize,
+    scroll: usize,
+    column: u16,
+    row: u16,
+) -> Option<usize> {
+    let rect = picker_rect(width, height);
+    if column < rect.x + 1 || column >= rect.x + rect.width.saturating_sub(1) {
+        return None;
+    }
+    let top = rect.y + 3;
+    if row < top {
+        return None;
+    }
+    let offset = (row - top) as usize;
+    if offset >= picker_list_rows(width, height) {
+        return None;
+    }
+    let index = scroll + offset;
+    (index < entry_count).then_some(index)
+}
+
+// ---- Recent projects ----
+
+pub const RECENT_WIDTH: u16 = 72;
+
+pub fn recent_rect(width: u16, height: u16, count: usize) -> Rect {
+    let box_width = RECENT_WIDTH.min(width.saturating_sub(4)).max(24);
+    let box_height = (count as u16 + 3).min(height.saturating_sub(4)).max(6);
+    Rect {
+        x: width.saturating_sub(box_width) / 2,
+        y: height.saturating_sub(box_height) / 2,
+        width: box_width,
+        height: box_height,
+    }
+}
+
+pub fn recent_row_at(
+    width: u16,
+    height: u16,
+    count: usize,
+    column: u16,
+    row: u16,
+) -> Option<usize> {
+    let rect = recent_rect(width, height, count);
+    if column < rect.x + 1 || column >= rect.x + rect.width.saturating_sub(1) {
+        return None;
+    }
+    if row < rect.y + 2
+        || row >= rect.y + 2 + count.min(rect.height.saturating_sub(3) as usize) as u16
+    {
+        return None;
+    }
+    Some((row - rect.y - 2) as usize)
+}
+
+// ---- Account ----
+
+pub const ACCOUNT_WIDTH: u16 = 72;
+
+pub fn account_rect(width: u16, height: u16, count: usize) -> Rect {
+    let box_width = ACCOUNT_WIDTH.min(width.saturating_sub(4)).max(24);
+    let box_height = (count as u16 + 4).min(height.saturating_sub(4)).max(6);
+    Rect {
+        x: width.saturating_sub(box_width) / 2,
+        y: height.saturating_sub(box_height) / 2,
+        width: box_width,
+        height: box_height,
+    }
+}
+
+pub fn account_row_at(
+    width: u16,
+    height: u16,
+    count: usize,
+    column: u16,
+    row: u16,
+) -> Option<usize> {
+    let rect = account_rect(width, height, count);
+    if column < rect.x + 1 || column >= rect.x + rect.width.saturating_sub(1) {
+        return None;
+    }
+    // Two status rows sit between the border and the actions.
+    if row < rect.y + 3 || row >= rect.y + 3 + count as u16 {
+        return None;
+    }
+    Some((row - rect.y - 3) as usize)
 }
 
 /// Option rows at the bottom of the panel, one full-width row each.
@@ -555,44 +734,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn welcome_rows_are_ordered_logo_then_title_then_options() {
-        let height = 40;
-        assert!(welcome_logo_row(height) < welcome_title_row(height));
-        for rect in welcome_option_rects(100, height) {
-            assert!(rect.y > welcome_title_row(height) + 1);
+    fn workspace_home_actions_fit_every_supported_size() {
+        for (width, height) in [(61u16, 19u16), (80, 24), (100, 30), (140, 40)] {
+            let rects = workspace_home_option_rects(width, height, 10);
+            assert_eq!(rects.len(), 10);
+            for rect in &rects {
+                assert!(rect.x + rect.width <= width, "{width}x{height}: {rect:?}");
+                assert!(rect.y + rect.height < height, "{width}x{height}: {rect:?}");
+            }
+            // No two actions share a cell.
+            for (index, first) in rects.iter().enumerate() {
+                for second in rects.iter().skip(index + 1) {
+                    assert!(
+                        first.y != second.y
+                            || first.x + first.width <= second.x
+                            || second.x + second.width <= first.x,
+                        "{width}x{height}: {first:?} overlaps {second:?}"
+                    );
+                }
+            }
         }
     }
 
     #[test]
-    fn option_rects_are_centered_and_stacked() {
-        let rects = welcome_option_rects(100, 30);
-        assert_eq!(rects.len(), 3);
-        assert_eq!(rects[0].x, 30);
-        assert!(rects.windows(2).all(|pair| pair[1].y == pair[0].y + 2));
-        for rect in &rects {
-            assert!(rect.y + rect.height <= 30);
-        }
+    fn wide_terminals_use_two_columns_and_short_ones_one() {
+        assert_eq!(workspace_home_columns(61), 1);
+        assert_eq!(workspace_home_columns(80), 1);
+        assert_eq!(workspace_home_columns(100), 2);
+        assert_eq!(workspace_home_columns(140), 2);
+        let narrow = workspace_home_option_rects(61, 19, 10);
+        assert!(narrow.windows(2).all(|pair| pair[0].x == pair[1].x));
+        let wide = workspace_home_option_rects(100, 30, 10);
+        assert_eq!(wide[0].y, wide[1].y, "two actions share the first row");
+        assert_eq!(wide[2].y, wide[0].y + 1);
     }
 
     #[test]
-    fn narrow_terminal_clamps_the_option_width() {
-        let rects = welcome_option_rects(20, 10);
-        assert!(rects
-            .iter()
-            .all(|rect| rect.width <= 16 && rect.x + rect.width <= 20));
+    fn the_mark_is_dropped_on_short_terminals() {
+        assert_eq!(workspace_home_logo_rows(19), 0);
+        assert_eq!(workspace_home_logo_rows(24), 0);
+        assert_eq!(workspace_home_logo_rows(30), LOGO_ROWS);
     }
 
     #[test]
     fn hit_testing_agrees_with_rects() {
-        let rects = welcome_option_rects(100, 30);
+        let rects = workspace_home_option_rects(100, 30, 10);
         for (index, rect) in rects.iter().enumerate() {
             assert_eq!(
-                welcome_option_at(100, 30, rect.x, rect.y),
+                workspace_home_option_at(100, 30, 10, rect.x, rect.y),
                 Some(index),
                 "row {index}"
             );
         }
-        assert_eq!(welcome_option_at(100, 30, 0, 0), None);
+        assert_eq!(workspace_home_option_at(100, 30, 10, 0, 0), None);
     }
 
     #[test]

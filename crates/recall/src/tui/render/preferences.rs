@@ -15,12 +15,13 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 /// Selectable preference rows.
-pub const ROWS: u16 = 2;
+pub const ROWS: u16 = 3;
 
 pub fn label(index: usize) -> &'static str {
     match index {
         0 => "History storage",
         1 => "Reduced motion",
+        2 => "Startup",
         _ => "",
     }
 }
@@ -32,6 +33,7 @@ pub fn value(state: &AppState, index: usize) -> String {
             HistoryMode::SessionOnly => String::from("session only"),
         },
         1 => String::from(if state.reduced_motion { "on" } else { "off" }),
+        2 => state.startup.label().to_string(),
         _ => String::new(),
     }
 }

@@ -429,6 +429,77 @@ pub struct Usage {
     pub total_tokens: Option<u64>,
 }
 
+/// Sums usage across provider requests without inventing measurements.
+///
+/// A field stays `None` until at least one report contains it; later reports
+/// add to it. One call to [`UsageAccumulator::add`] per provider response
+/// prevents double counting from repeated stream updates (the transport
+/// replaces a streamed usage frame, it never adds it).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageAccumulator {
+    pub prompt_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    /// Provider responses that contributed at least one measured field.
+    pub reports: u32,
+}
+
+impl UsageAccumulator {
+    pub fn add(&mut self, usage: &Usage) {
+        let measured = usage.prompt_tokens.is_some()
+            || usage.cached_tokens.is_some()
+            || usage.completion_tokens.is_some()
+            || usage.total_tokens.is_some();
+        let merge = |slot: &mut Option<u64>, value: Option<u64>| {
+            if let Some(value) = value {
+                *slot = Some(slot.unwrap_or(0).saturating_add(value));
+            }
+        };
+        merge(&mut self.prompt_tokens, usage.prompt_tokens);
+        merge(&mut self.cached_tokens, usage.cached_tokens);
+        merge(&mut self.completion_tokens, usage.completion_tokens);
+        merge(&mut self.total_tokens, usage.total_tokens);
+        if measured {
+            self.reports = self.reports.saturating_add(1);
+        }
+    }
+
+    /// Totals in the neutral usage shape; unmeasured fields stay `None`.
+    pub fn totals(&self) -> Usage {
+        Usage {
+            prompt_tokens: self.prompt_tokens,
+            cached_tokens: self.cached_tokens,
+            completion_tokens: self.completion_tokens,
+            total_tokens: self.total_tokens,
+        }
+    }
+
+    /// Compact one-line summary. Missing fields are named as unknown, never
+    /// filled with zeros, and no monetary cost is ever derived.
+    pub fn summary(&self) -> String {
+        if self.reports == 0 {
+            return String::from("usage: unmeasured");
+        }
+        let field = |label: &str, value: Option<u64>| match value {
+            Some(value) => format!("{label} {value}"),
+            None => format!("{label} unknown"),
+        };
+        let mut parts = vec![
+            format!("{} response(s)", self.reports),
+            field("in", self.prompt_tokens),
+            field("out", self.completion_tokens),
+        ];
+        if let Some(cached) = self.cached_tokens {
+            parts.push(format!("cached {cached}"));
+        }
+        if let Some(total) = self.total_tokens {
+            parts.push(format!("total {total}"));
+        }
+        parts.join(" · ")
+    }
+}
+
 /// Sanitized receipt for one request. Contains no credentials, no raw
 /// response text and no reasoning. Null fields are unmeasured.
 #[derive(Debug, Clone, Serialize)]
@@ -626,5 +697,37 @@ mod tests {
         assert!(body.contains("local_day_count"));
         assert!(body.contains("period_24h"));
         assert!(!body.contains("case A"));
+    }
+
+    #[test]
+    fn usage_accumulates_only_measured_fields() {
+        let mut totals = UsageAccumulator::default();
+        assert_eq!(totals.totals(), Usage::default(), "nothing invented");
+        assert!(totals.summary().contains("unmeasured"));
+        totals.add(&Usage {
+            prompt_tokens: Some(100),
+            cached_tokens: Some(40),
+            completion_tokens: Some(10),
+            total_tokens: Some(110),
+        });
+        totals.add(&Usage {
+            prompt_tokens: Some(50),
+            cached_tokens: None,
+            completion_tokens: None,
+            total_tokens: Some(50),
+        });
+        assert_eq!(totals.prompt_tokens, Some(150));
+        assert_eq!(totals.cached_tokens, Some(40), "unknown does not add zero");
+        assert_eq!(totals.completion_tokens, Some(10));
+        assert_eq!(totals.total_tokens, Some(160));
+        assert_eq!(totals.reports, 2);
+        let summary = totals.summary();
+        assert!(summary.contains("in 150"));
+        assert!(summary.contains("out 10"));
+        assert!(!summary.contains('$'), "no monetary cost is derived");
+        // An all-null report contributes nothing and is not counted.
+        totals.add(&Usage::default());
+        assert_eq!(totals.reports, 2);
+        assert_eq!(totals.prompt_tokens, Some(150));
     }
 }

@@ -148,6 +148,35 @@ them.
   serialization lives in `async_transport`; another provider needs an adapter
   and a capability profile, not an engine change.
 
+## Workspace management
+
+The terminal is a client of one shared workspace model (ADR 0015):
+
+- `project::WorkspaceHandle` - a validated workspace: canonical root,
+  `ProjectIdentity` and the current Git branch. Opening it changes no
+  process-wide state, and the process working directory is never mutated.
+- `switch_workspace` - the one transition that applies a handle and resets
+  every workspace-scoped value: conversation, sessions, drafts, tool output,
+  agent state, evidence, local trust and provider sharing. Credentials and
+  unrelated preferences are preserved. It refuses while an operation is
+  active, keeps the previous workspace on a failed open and drops late results
+  by request identity.
+- `Screen::Home` - the workspace home (current folder, connection state and
+  all workspace actions). Workspace actions are disabled in broad locations.
+- `Screen::Picker` - a terminal-native, lazily enumerated folder browser. It is
+  user-directed navigation, never project authorization; listings run through
+  the worker as ordinary directory reads.
+- `Screen::Account` - connection and credential management over the existing
+  secure flows.
+- Recent projects reuse the `projects` registry in the SQLite store
+  (`list_projects`, `remove_project`); removal deletes nothing on disk.
+- Sidebar views: Chats (existing sessions) and Files (a lazy tree over
+  `AuthorizedScope` whose previews land in the read-only output panel).
+
+Launch forms (`recall`, `.`, a path, `--home`, `--resume`, `--project`) are
+resolved by a pure `resolve_startup` from flags, the startup preference and the
+project registry.
+
 ## Principles
 
 1. **The engine owns truth.** Runs, context, permissions, verification and

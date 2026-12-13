@@ -17,6 +17,7 @@ pub fn map_key(key: KeyEvent) -> Key {
         KeyCode::Char('l') if control => Key::CtrlL,
         KeyCode::Char('b') if control => Key::CtrlB,
         KeyCode::Char('n') if control => Key::CtrlN,
+        KeyCode::Char('o') if control => Key::CtrlO,
         KeyCode::Char('f') if control => Key::CtrlF,
         KeyCode::Char('a') if control => Key::CtrlA,
         KeyCode::Char('v') if control => Key::CtrlV,
