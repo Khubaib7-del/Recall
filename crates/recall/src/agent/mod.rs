@@ -164,15 +164,34 @@ impl AgentStopReason {
     }
 }
 
-/// Measured run facts. No content, no credentials.
+/// Measured facts for one provider request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestStat {
+    pub elapsed_ms: u64,
+    pub usage: Usage,
+}
+
+/// Measured run facts. No content, no credentials, no invented values.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentStats {
+    /// Provider request attempts, including repairs and failures.
     pub requests: usize,
     pub tool_calls: usize,
     pub repairs: usize,
     pub observation_bytes: u64,
     pub duplicate_calls: usize,
+    /// Cumulative provider-reported usage (unmeasured fields stay `None`).
     pub usage: Usage,
+    /// Wall-clock duration of the whole run.
+    pub total_ms: u64,
+    /// Time spent awaiting provider responses.
+    pub provider_ms: u64,
+    /// Time spent executing project tools.
+    pub tool_ms: u64,
+    /// Time spent waiting for the user's consent decision.
+    pub approval_ms: u64,
+    /// One entry per successful provider response, in order.
+    pub per_request: Vec<RequestStat>,
 }
 
 impl AgentStats {
@@ -189,6 +208,39 @@ impl AgentStats {
         }
         if let Some(completion) = self.usage.completion_tokens {
             parts.push(format!("{completion} completion tokens"));
+        }
+        parts.join(" · ")
+    }
+
+    /// Compact timing line for the terminal activity group. Only measured
+    /// durations appear; a provider that reports no usage shows "unmeasured".
+    pub fn telemetry_line(&self) -> String {
+        let mut parts = vec![
+            format!("{:.1}s total", self.total_ms as f64 / 1000.0),
+            format!("{} request(s)", self.requests),
+            format!("provider {:.1}s", self.provider_ms as f64 / 1000.0),
+            format!("tools {:.1}s", self.tool_ms as f64 / 1000.0),
+        ];
+        if self.approval_ms > 0 {
+            parts.push(format!("approval {:.1}s", self.approval_ms as f64 / 1000.0));
+        }
+        if self.usage.prompt_tokens.is_some() || self.usage.completion_tokens.is_some() {
+            let in_tokens = self
+                .usage
+                .prompt_tokens
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| String::from("?"));
+            let out_tokens = self
+                .usage
+                .completion_tokens
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| String::from("?"));
+            parts.push(format!("in {in_tokens} / out {out_tokens}"));
+            if let Some(cached) = self.usage.cached_tokens {
+                parts.push(format!("cached {cached}"));
+            }
+        } else {
+            parts.push(String::from("usage unmeasured"));
         }
         parts.join(" · ")
     }
@@ -347,6 +399,7 @@ struct Progress {
     observations: Vec<Observation>,
     partial_text: String,
     deadline: Option<tokio::time::Instant>,
+    started: std::time::Instant,
 }
 
 impl Progress {
@@ -386,6 +439,7 @@ impl Progress {
             AgentStopReason::BudgetExhausted(_) => AgentState::BudgetExhausted,
             _ => AgentState::Failed,
         };
+        self.stats.total_ms = self.started.elapsed().as_millis() as u64;
         let outcome = AgentOutcome {
             run_id: std::mem::take(&mut self.run_id),
             state,
@@ -439,6 +493,7 @@ pub async fn run_agent<T: AgentTransport>(
             .limits
             .deadline
             .map(|duration| tokio::time::Instant::now() + duration),
+        started: std::time::Instant::now(),
     };
     let mut run_consent = RunConsent::new(&consent);
     let mut conversation = Conversation::new(
@@ -510,6 +565,7 @@ pub async fn run_agent<T: AgentTransport>(
         // A cloned sender keeps the call future from borrowing `events`, so
         // the ending branches can still emit.
         let mut call_events = events.clone();
+        let call_started = std::time::Instant::now();
         let call = transport.complete(&request, cancel.clone(), &mut call_events);
         tokio::pin!(call);
         let reply = tokio::select! {
@@ -564,6 +620,12 @@ pub async fn run_agent<T: AgentTransport>(
                     .await;
             }
         };
+        let call_ms = call_started.elapsed().as_millis() as u64;
+        progress.stats.provider_ms += call_ms;
+        progress.stats.per_request.push(RequestStat {
+            elapsed_ms: call_ms,
+            usage: reply.usage.clone(),
+        });
         progress.merge_usage(&reply.usage);
         if reply.usage.prompt_tokens.is_some()
             || reply.usage.completion_tokens.is_some()
@@ -724,6 +786,7 @@ pub async fn run_agent<T: AgentTransport>(
                 .await;
                 emit(events, AgentEvent::State(AgentState::AwaitingAuthorization)).await;
                 let mut cancel_wait = cancel.clone();
+                let approval_started = std::time::Instant::now();
                 let decision = tokio::select! {
                     biased;
                     _ = cancel_wait.changed() => {
@@ -731,6 +794,7 @@ pub async fn run_agent<T: AgentTransport>(
                     }
                     decision = approvals.ask(&request) => decision,
                 };
+                progress.stats.approval_ms += approval_started.elapsed().as_millis() as u64;
                 match decision {
                     ApprovalDecision::AllowOnce => run_consent.grant_once(),
                     ApprovalDecision::AllowSession => run_consent.grant_session(),
@@ -796,6 +860,7 @@ pub async fn run_agent<T: AgentTransport>(
                 request_for_tool.execute(&scope_for_tool, &token)
             });
             let mut cancel_tool = cancel.clone();
+            let tool_started = std::time::Instant::now();
             let outcome = tokio::select! {
                 biased;
                 _ = cancel_tool.changed() => {
@@ -816,6 +881,7 @@ pub async fn run_agent<T: AgentTransport>(
                     ),
                 },
             };
+            progress.stats.tool_ms += tool_started.elapsed().as_millis() as u64;
             progress.stats.tool_calls += 1;
             emit(events, AgentEvent::State(AgentState::ReceivingObservation)).await;
 

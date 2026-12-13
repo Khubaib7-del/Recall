@@ -186,6 +186,8 @@ pub struct ApprovalPrompt {
     pub request_id: u64,
     pub request: ApprovalRequest,
     pub selected: usize,
+    /// First visible detail line when the wrapped content does not fit.
+    pub scroll: usize,
 }
 
 impl ApprovalPrompt {
@@ -198,6 +200,18 @@ impl ApprovalPrompt {
             .get(self.selected.min(2))
             .map(|(_, decision)| *decision)
             .unwrap_or(ApprovalDecision::Deny)
+    }
+
+    /// Largest useful detail scroll offset for a terminal size.
+    pub fn max_scroll(&self, width: u16, height: u16) -> usize {
+        let area = ratatui::layout::Rect::new(0, 0, width, height);
+        let rows = layout::approval_detail_rows(area, &self.request);
+        let inner_width = layout::approval_rect(area, &self.request)
+            .width
+            .saturating_sub(3) as usize;
+        layout::approval_content_lines(&self.request, inner_width)
+            .len()
+            .saturating_sub(rows)
     }
 }
 
@@ -420,6 +434,10 @@ pub struct TranscriptEntry {
     pub role: ChatRole,
     pub text: String,
     pub cancelled: bool,
+    /// The request or agent run that produced this entry. Cancellation and
+    /// persistence only ever touch entries they own; `None` is user input or
+    /// restored history.
+    pub request_id: Option<u64>,
 }
 
 impl TranscriptEntry {
@@ -428,7 +446,20 @@ impl TranscriptEntry {
             role,
             text: text.to_string(),
             cancelled: false,
+            request_id: None,
         }
+    }
+
+    /// An entry owned by one request generation.
+    pub fn owned(role: ChatRole, text: &str, request_id: u64) -> Self {
+        Self {
+            request_id: Some(request_id),
+            ..Self::new(role, text)
+        }
+    }
+
+    pub fn owned_by(&self, request_id: u64) -> bool {
+        self.request_id == Some(request_id)
     }
 }
 
@@ -724,6 +755,25 @@ pub struct AppState {
     pub approval: Option<ApprovalPrompt>,
     /// Evidence references from the last completed agent run, in order.
     pub last_agent_evidence: Vec<String>,
+    /// Last reported engine state of the active run, for the status line.
+    pub agent_state: Option<crate::agent::AgentState>,
+    /// Launch-relative time the active run started.
+    pub agent_started_ms: Option<u64>,
+    /// Cumulative provider usage of the active or last run.
+    pub agent_usage: crate::provider::UsageAccumulator,
+    /// Summary of the last finished run, for `/evidence`.
+    pub last_agent_run: Option<LastAgentRun>,
+}
+
+/// What the last agent run did, without its raw output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastAgentRun {
+    pub stop: AgentStopReason,
+    pub observations: Vec<String>,
+    pub requests: usize,
+    pub tool_calls: usize,
+    pub total_ms: u64,
+    pub usage: crate::provider::UsageAccumulator,
 }
 
 /// What the sidebar is doing with keyboard input.
@@ -824,6 +874,10 @@ impl AppState {
             agent_answer_open: false,
             approval: None,
             last_agent_evidence: Vec::new(),
+            agent_state: None,
+            agent_started_ms: None,
+            agent_usage: crate::provider::UsageAccumulator::default(),
+            last_agent_run: None,
         }
     }
 
@@ -1470,7 +1524,18 @@ fn activate_welcome(state: &mut AppState, index: usize) -> Vec<Effect> {
 /// controls; the composer scrolls the draft; the sidebar scrolls its list;
 /// everything else scrolls the transcript.
 fn route_wheel(state: &mut AppState, column: u16, row: u16, up: bool) {
-    if state.approval.is_some() || state.preferences_open {
+    let (width, height) = (state.width, state.height);
+    if let Some(prompt) = &mut state.approval {
+        // A long permission text scrolls; the options never move.
+        let max = prompt.max_scroll(width, height);
+        prompt.scroll = if up {
+            prompt.scroll.saturating_sub(3)
+        } else {
+            (prompt.scroll + 3).min(max)
+        };
+        return;
+    }
+    if state.preferences_open {
         return;
     }
     if state.tool_output.is_some() {
@@ -1946,6 +2011,10 @@ pub fn start_new_conversation(state: &mut AppState) -> bool {
     state.palette_open = false;
     state.last_click = None;
     state.sidebar_new_selected = state.sidebar_open;
+    // Agent presentation belongs to the detached conversation too.
+    state.agent_state = None;
+    state.agent_started_ms = None;
+    state.agent_answer_open = false;
     true
 }
 
@@ -2023,7 +2092,7 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
             .push(TranscriptEntry::new(ChatRole::User, &text));
         state
             .transcript
-            .push(TranscriptEntry::new(ChatRole::Assistant, ""));
+            .push(TranscriptEntry::owned(ChatRole::Assistant, "", request_id));
         state.composer.clear();
         state.slash_selected = 0;
         state.chat_phase = ChatPhase::Connecting { request_id };
@@ -2058,6 +2127,9 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
     state.chat_phase = ChatPhase::Connecting { request_id };
     state.agent_active = Some(request_id);
     state.agent_answer_open = false;
+    state.agent_state = Some(crate::agent::AgentState::Preparing);
+    state.agent_started_ms = Some(state.elapsed_ms);
+    state.agent_usage = crate::provider::UsageAccumulator::default();
     state.follow_tail = true;
     let mut effects = vec![Effect::StartAgent {
         request_id,
@@ -2148,6 +2220,17 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
                     state.last_model.as_deref().unwrap_or("subq-savant-1.4")
                 ),
             );
+            // The detailed surface for cumulative run accounting.
+            if let Some(run) = &state.last_agent_run {
+                let mut lines = vec![
+                    format!("last agent run · {}", run.stop.label()),
+                    format!("duration   {:.1}s", run.total_ms as f64 / 1000.0),
+                    format!("requests   {} · tools {}", run.requests, run.tool_calls),
+                    format!("usage      {}", run.usage.summary()),
+                ];
+                lines.extend(run.observations.iter().cloned());
+                state.tool_output = Some(OutputPanel::info("status · provider usage", lines));
+            }
             Vec::new()
         }
         Some("/login") => {
@@ -2223,16 +2306,59 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
         Some("/read") => read_command(state, text),
         Some("/search-code") => search_code_command(state, text),
         Some("/evidence") => {
-            if state.last_agent_evidence.is_empty() {
-                state.notify(
+            match &state.last_agent_run {
+                None => state.notify(
                     NoticeKind::Info,
-                    "No agent evidence yet. Trust a project and ask a project question first.",
-                );
-            } else {
-                state.tool_output = Some(OutputPanel::info(
-                    "evidence · last agent run",
-                    state.last_agent_evidence.clone(),
-                ));
+                    "No completed agent run in this session. In a trusted project, ask a question first.",
+                ),
+                Some(run) => {
+                    let mut lines = Vec::new();
+                    match &run.stop {
+                        AgentStopReason::ProviderAccessDenied => lines.push(String::from(
+                            "provider sharing was denied: no project content was sent. Local workspace trust is separate and does not authorize transmission (/project share session allows it).",
+                        )),
+                        AgentStopReason::ProviderAccessRevoked => lines.push(String::from(
+                            "provider sharing was revoked mid-run; the run stopped before its next transfer.",
+                        )),
+                        AgentStopReason::Cancelled => lines.push(String::from(
+                            "the run was cancelled before it finished.",
+                        )),
+                        AgentStopReason::Failed(detail) => {
+                            lines.push(format!("the run failed: {detail}"))
+                        }
+                        AgentStopReason::BudgetExhausted(detail) => {
+                            lines.push(format!("the run stopped at its budget: {detail}"))
+                        }
+                        AgentStopReason::NoProgress(detail) => {
+                            lines.push(format!("the run stopped to avoid a loop: {detail}"))
+                        }
+                        AgentStopReason::Completed if run.observations.is_empty() => lines.push(
+                            String::from(
+                                "the run answered without project tools; there is no project evidence.",
+                            ),
+                        ),
+                        AgentStopReason::Completed => {}
+                    }
+                    if run.observations.is_empty() {
+                        lines.push(String::from("evidence   none observed"));
+                    } else {
+                        lines.push(String::from("evidence"));
+                        for reference in &run.observations {
+                            lines.push(format!("  {reference}"));
+                        }
+                    }
+                    lines.push(format!(
+                        "requests   {} · tool calls {}",
+                        run.requests, run.tool_calls
+                    ));
+                    lines.push(format!(
+                        "duration   {:.1}s",
+                        run.total_ms as f64 / 1000.0
+                    ));
+                    lines.push(format!("usage      {}", run.usage.summary()));
+                    state.tool_output =
+                        Some(OutputPanel::info("evidence · last agent run", lines));
+                }
             }
             Vec::new()
         }
@@ -2735,18 +2861,19 @@ fn tool_finished(state: &mut AppState, request_id: u64, outcome: &ToolOutcome) -
 
 // ---- Agent run events ----
 
-/// The activity group for the current run, created on first use.
-fn activity_entry(state: &mut AppState) -> &mut TranscriptEntry {
+/// The activity group for one run, created on first use.
+fn activity_entry(state: &mut AppState, request_id: u64) -> &mut TranscriptEntry {
     let existing = state
         .transcript
         .iter()
-        .rposition(|entry| entry.role == ChatRole::Activity);
+        .rposition(|entry| entry.role == ChatRole::Activity && entry.owned_by(request_id));
     match existing {
         Some(index) => &mut state.transcript[index],
         None => {
-            state.transcript.push(TranscriptEntry::new(
+            state.transcript.push(TranscriptEntry::owned(
                 ChatRole::Activity,
                 "Inspecting project…",
+                request_id,
             ));
             state.transcript.last_mut().expect("just pushed")
         }
@@ -2772,6 +2899,27 @@ fn approval_key(state: &mut AppState, key: Key) -> Vec<Effect> {
         }
         Key::Right | Key::Down | Key::Tab => {
             prompt.selected = (prompt.selected + 1).min(2);
+            state.approval = Some(prompt);
+            Vec::new()
+        }
+        Key::PageUp => {
+            prompt.scroll = prompt.scroll.saturating_sub(5);
+            state.approval = Some(prompt);
+            Vec::new()
+        }
+        Key::PageDown => {
+            let max = prompt.max_scroll(state.width, state.height);
+            prompt.scroll = (prompt.scroll + 5).min(max);
+            state.approval = Some(prompt);
+            Vec::new()
+        }
+        Key::Home => {
+            prompt.scroll = 0;
+            state.approval = Some(prompt);
+            Vec::new()
+        }
+        Key::End => {
+            prompt.scroll = prompt.max_scroll(state.width, state.height);
             state.approval = Some(prompt);
             Vec::new()
         }
@@ -2808,17 +2956,10 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
     match event {
         AgentEvent::State(agent_state) => {
             use crate::agent::AgentState;
+            state.agent_state = Some(agent_state);
+            // The status line reads the agent state directly; chat_phase stays
+            // the lifecycle owner (active, cancelled, failed).
             match agent_state {
-                AgentState::ExecutingTool
-                | AgentState::ReceivingObservation
-                | AgentState::AwaitingAuthorization => {
-                    if matches!(state.chat_phase, ChatPhase::Connecting { .. }) {
-                        state.chat_phase = ChatPhase::Waiting {
-                            request_id,
-                            started_ms: state.elapsed_ms,
-                        };
-                    }
-                }
                 AgentState::GeneratingAnswer => {
                     if matches!(
                         state.chat_phase,
@@ -2830,12 +2971,24 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
                         };
                     }
                 }
+                AgentState::WaitingForProvider
+                | AgentState::ReceivingDecision
+                | AgentState::ExecutingTool
+                | AgentState::ReceivingObservation
+                | AgentState::AwaitingAuthorization => {
+                    if matches!(state.chat_phase, ChatPhase::Connecting { .. }) {
+                        state.chat_phase = ChatPhase::Waiting {
+                            request_id,
+                            started_ms: state.elapsed_ms,
+                        };
+                    }
+                }
                 _ => {}
             }
             Vec::new()
         }
         AgentEvent::ToolStarted { label, .. } => {
-            let entry = activity_entry(state);
+            let entry = activity_entry(state, request_id);
             if entry.text == "Inspecting project…" {
                 entry.text.clear();
             }
@@ -2847,7 +3000,7 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
             Vec::new()
         }
         AgentEvent::ToolFinished { activity, .. } => {
-            let entry = activity_entry(state);
+            let entry = activity_entry(state, request_id);
             let mut lines: Vec<String> = entry.text.lines().map(str::to_string).collect();
             if lines.last().is_some_and(|line| line.starts_with("  …")) {
                 lines.pop();
@@ -2858,10 +3011,14 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
             Vec::new()
         }
         AgentEvent::AnswerDelta(text) => {
+            // A cancelled run keeps its identity but must not accept text.
+            if !state.chat_phase.is_active() {
+                return Vec::new();
+            }
             if !state.agent_answer_open {
                 state
                     .transcript
-                    .push(TranscriptEntry::new(ChatRole::Assistant, ""));
+                    .push(TranscriptEntry::owned(ChatRole::Assistant, "", request_id));
                 state.agent_answer_open = true;
                 if matches!(
                     state.chat_phase,
@@ -2877,7 +3034,7 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
                 .transcript
                 .iter_mut()
                 .rev()
-                .find(|entry| entry.role == ChatRole::Assistant)
+                .find(|entry| entry.role == ChatRole::Assistant && entry.owned_by(request_id))
             {
                 entry.text.push_str(&text);
             }
@@ -2885,14 +3042,19 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
         }
         AgentEvent::ApprovalNeeded { request } => {
             state.agent_answer_open = false;
+            state.agent_state = Some(crate::agent::AgentState::AwaitingAuthorization);
             state.approval = Some(ApprovalPrompt {
                 request_id,
                 request: *request,
                 selected: 0,
+                scroll: 0,
             });
             Vec::new()
         }
         AgentEvent::Usage(usage) => {
+            // One add per provider response; the engine never re-sends the
+            // same response's usage, so this cannot double count.
+            state.agent_usage.add(&usage);
             state.last_usage = Some(usage);
             Vec::new()
         }
@@ -2904,6 +3066,15 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
     state.agent_active = None;
     state.approval = None;
     state.agent_answer_open = false;
+    state.agent_state = Some(outcome.state);
+    state.agent_started_ms = None;
+    // Cumulative usage: one add per provider response, never per streamed
+    // update, so repeated usage frames cannot double count.
+    let mut usage = crate::provider::UsageAccumulator::default();
+    for request in &outcome.stats.per_request {
+        usage.add(&request.usage);
+    }
+    state.agent_usage = usage.clone();
     state.last_agent_evidence = outcome
         .observations
         .iter()
@@ -2921,22 +3092,41 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
             "note: a citation proves the source was observed, not that the interpretation is correct",
         ));
     }
-    if !matches!(outcome.stop, AgentStopReason::Completed) {
-        let entry = activity_entry(state);
+    state.last_agent_run = Some(LastAgentRun {
+        stop: outcome.stop.clone(),
+        observations: outcome
+            .observations
+            .iter()
+            .map(|observation| format!("{} = {}", observation.evidence_id, observation.reference()))
+            .collect(),
+        requests: outcome.stats.requests,
+        tool_calls: outcome.stats.tool_calls,
+        total_ms: outcome.stats.total_ms,
+        usage,
+    });
+    // Close the activity group with measured telemetry or the stop reason.
+    {
+        let entry = activity_entry(state, request_id);
         if entry.text == "Inspecting project…" {
             entry.text.clear();
         }
         if !entry.text.is_empty() {
             entry.text.push('\n');
         }
+        if !matches!(outcome.stop, AgentStopReason::Completed) {
+            entry
+                .text
+                .push_str(&format!("  stopped: {}\n", outcome.summary()));
+        }
         entry
             .text
-            .push_str(&format!("  stopped: {}", outcome.summary()));
+            .push_str(&format!("  run · {}", outcome.stats.telemetry_line()));
     }
     state.chat_phase = match &outcome.stop {
         AgentStopReason::Completed => ChatPhase::Completed {
             request_id,
-            elapsed_ms: 0,
+            // The measured duration of the whole run, not a placeholder.
+            elapsed_ms: outcome.stats.total_ms,
         },
         AgentStopReason::Cancelled => ChatPhase::Cancelled {
             request_id,
@@ -2954,13 +3144,15 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
             .transcript
             .iter_mut()
             .rev()
-            .find(|entry| entry.role == ChatRole::Assistant);
+            .find(|entry| entry.role == ChatRole::Assistant && entry.owned_by(request_id));
         match last {
             Some(entry) if entry.text.ends_with(&answer.text) => {}
             _ if !answer.text.is_empty() => {
-                state
-                    .transcript
-                    .push(TranscriptEntry::new(ChatRole::Assistant, &answer.text));
+                state.transcript.push(TranscriptEntry::owned(
+                    ChatRole::Assistant,
+                    &answer.text,
+                    request_id,
+                ));
             }
             _ => {}
         }
@@ -2976,10 +3168,7 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
                 role: "assistant",
                 content: answer.text.clone(),
                 state: crate::session_store::MessageState::Completed,
-                usage_json: state
-                    .last_usage
-                    .as_ref()
-                    .and_then(|usage| serde_json::to_string(usage).ok()),
+                usage_json: serde_json::to_string(&outcome.stats.usage).ok(),
             });
         }
         if !answer.invalid_citations.is_empty() {
@@ -3030,11 +3219,13 @@ fn cancel_active(state: &mut AppState, reason: CancelReason) -> Vec<Effect> {
         return Vec::new();
     };
     state.chat_phase = ChatPhase::Cancelled { request_id, reason };
+    // Only the entry this request owns: an earlier completed answer keeps its
+    // state no matter where it sits in the transcript.
     if let Some(entry) = state
         .transcript
         .iter_mut()
         .rev()
-        .find(|entry| entry.role == ChatRole::Assistant)
+        .find(|entry| entry.role == ChatRole::Assistant && entry.owned_by(request_id))
     {
         entry.cancelled = true;
     }
@@ -3059,7 +3250,7 @@ fn chat_delta(state: &mut AppState, request_id: u64, text: &str) -> Vec<Effect> 
         .transcript
         .iter_mut()
         .rev()
-        .find(|entry| entry.role == ChatRole::Assistant)
+        .find(|entry| entry.role == ChatRole::Assistant && entry.owned_by(request_id))
     {
         entry.text.push_str(text);
     }
@@ -3092,7 +3283,7 @@ fn chat_finished(
                 .transcript
                 .iter_mut()
                 .rev()
-                .find(|entry| entry.role == ChatRole::Assistant)
+                .find(|entry| entry.role == ChatRole::Assistant && entry.owned_by(request_id))
             {
                 entry.cancelled = true;
             }
@@ -3102,10 +3293,11 @@ fn chat_finished(
                 request_id,
                 message: message.clone(),
             };
-            let empty_tail = state
-                .transcript
-                .last()
-                .is_some_and(|entry| entry.role == ChatRole::Assistant && entry.text.is_empty());
+            let empty_tail = state.transcript.last().is_some_and(|entry| {
+                entry.role == ChatRole::Assistant
+                    && entry.text.is_empty()
+                    && entry.owned_by(request_id)
+            });
             if empty_tail {
                 state.transcript.pop();
             }
@@ -3125,7 +3317,7 @@ fn chat_finished(
             .transcript
             .iter()
             .rev()
-            .find(|entry| entry.role == ChatRole::Assistant)
+            .find(|entry| entry.role == ChatRole::Assistant && entry.owned_by(request_id))
         {
             if !entry.text.is_empty() {
                 effects.push(Effect::AppendHistory {
@@ -5293,5 +5485,348 @@ mod tests {
         let effects = send_message(&mut plain, "hello");
         assert!(matches!(effects[0], Effect::SendChat { .. }));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- Reliability regressions from live testing ----
+
+    /// The exact reported reproduction: answer A completes, question B is
+    /// cancelled before its first token - A must not gain [cancelled].
+    #[test]
+    fn cancellation_never_marks_an_earlier_completed_answer() {
+        let mut app = chat_state();
+        send_message(&mut app, "first question");
+        let first = app.chat_phase.request_id().unwrap();
+        delta(&mut app, first, "first answer");
+        finish(&mut app, first, ChatOutcome::Completed);
+        assert!(
+            !app.transcript
+                .iter()
+                .find(|entry| entry.owned_by(first))
+                .unwrap()
+                .cancelled
+        );
+
+        send_message(&mut app, "second question");
+        let second = app.chat_phase.request_id().unwrap();
+        assert_ne!(first, second);
+        reduce(&mut app, AppEvent::Key(Key::Esc));
+
+        let owned_a = app
+            .transcript
+            .iter()
+            .find(|entry| entry.owned_by(first) && entry.role == ChatRole::Assistant)
+            .expect("A's answer");
+        assert!(!owned_a.cancelled, "A's completed answer is untouched");
+        assert_eq!(owned_a.text, "first answer");
+        let owned_b = app
+            .transcript
+            .iter()
+            .find(|entry| entry.owned_by(second) && entry.role == ChatRole::Assistant)
+            .expect("B's placeholder");
+        assert!(owned_b.cancelled, "only B is marked");
+    }
+
+    #[test]
+    fn agent_cancellation_before_first_token_leaves_the_previous_answer_alone() {
+        let mut app = agent_state(1);
+        let outcome = answer_outcome("Answer one.");
+        app.transcript.push(TranscriptEntry::owned(
+            ChatRole::Assistant,
+            "Answer one.",
+            1,
+        ));
+        feed_agent(&mut app, 1, AgentEvent::Finished(Box::new(outcome)));
+
+        // Second run starts; cancel immediately (no answer entry exists yet).
+        app.agent_active = Some(2);
+        app.chat_phase = ChatPhase::Connecting { request_id: 2 };
+        reduce(&mut app, AppEvent::Key(Key::Esc));
+        let first = app
+            .transcript
+            .iter()
+            .find(|entry| entry.owned_by(1))
+            .unwrap();
+        assert!(!first.cancelled);
+        assert_eq!(first.text, "Answer one.");
+    }
+
+    #[test]
+    fn cancelled_partial_is_excluded_from_provider_history() {
+        let mut app = chat_state();
+        send_message(&mut app, "first");
+        let first = app.chat_phase.request_id().unwrap();
+        delta(&mut app, first, "kept answer");
+        finish(&mut app, first, ChatOutcome::Completed);
+        send_message(&mut app, "second");
+        let second = app.chat_phase.request_id().unwrap();
+        delta(&mut app, second, "partial answer");
+        reduce(&mut app, AppEvent::Key(Key::Esc));
+
+        let history = history_messages(&app);
+        assert!(history
+            .iter()
+            .any(|message| message.content == "kept answer"));
+        assert!(!history
+            .iter()
+            .any(|message| message.content == "partial answer"));
+        // The next request starts cleanly after the cancellation.
+        let effects = send_message(&mut app, "third");
+        assert!(matches!(effects[0], Effect::SendChat { .. }));
+    }
+
+    fn measured_outcome() -> AgentOutcome {
+        let mut outcome = answer_outcome("Measured answer.");
+        outcome.stats.requests = 2;
+        outcome.stats.total_ms = 1_500;
+        outcome.stats.provider_ms = 1_200;
+        outcome.stats.tool_ms = 120;
+        outcome.stats.approval_ms = 4_000;
+        outcome.stats.per_request = vec![
+            crate::agent::RequestStat {
+                elapsed_ms: 500,
+                usage: Usage {
+                    prompt_tokens: Some(60),
+                    cached_tokens: Some(20),
+                    completion_tokens: Some(10),
+                    total_tokens: Some(70),
+                },
+            },
+            crate::agent::RequestStat {
+                elapsed_ms: 700,
+                usage: Usage {
+                    prompt_tokens: Some(40),
+                    cached_tokens: None,
+                    completion_tokens: Some(10),
+                    total_tokens: Some(50),
+                },
+            },
+        ];
+        outcome.stats.usage = Usage {
+            prompt_tokens: Some(100),
+            cached_tokens: Some(20),
+            completion_tokens: Some(20),
+            total_tokens: Some(120),
+        };
+        outcome
+    }
+
+    #[test]
+    fn finish_agent_reports_measured_duration_and_cumulative_usage() {
+        let mut app = agent_state(4);
+        feed_agent(
+            &mut app,
+            4,
+            AgentEvent::Finished(Box::new(measured_outcome())),
+        );
+        match app.chat_phase {
+            ChatPhase::Completed { elapsed_ms, .. } => {
+                assert_eq!(elapsed_ms, 1_500, "the measured run duration, not zero")
+            }
+            other => panic!("unexpected phase {other:?}"),
+        }
+        let activity = app
+            .transcript
+            .iter()
+            .find(|entry| entry.role == ChatRole::Activity)
+            .expect("activity");
+        assert!(activity.text.contains("1.5s total"), "{}", activity.text);
+        assert!(activity.text.contains("provider 1.2s"), "{}", activity.text);
+        assert!(activity.text.contains("tools 0.1s"), "{}", activity.text);
+        assert!(activity.text.contains("approval 4.0s"), "{}", activity.text);
+        assert!(
+            activity.text.contains("in 100 / out 20"),
+            "{}",
+            activity.text
+        );
+        assert!(activity.text.contains("cached 20"), "{}", activity.text);
+        // The detailed surface shows the same cumulative numbers.
+        send_message(&mut app, "/status");
+        let panel = app.tool_output.as_ref().expect("status panel");
+        let text = panel.lines.join("\n");
+        assert!(text.contains("2 response(s)"), "{text}");
+        assert!(text.contains("in 100"), "{text}");
+        assert!(text.contains("out 20"), "{text}");
+    }
+
+    #[test]
+    fn usage_events_accumulate_without_double_counting() {
+        let mut app = agent_state(6);
+        let once = Usage {
+            prompt_tokens: Some(10),
+            cached_tokens: Some(2),
+            completion_tokens: Some(3),
+            total_tokens: Some(13),
+        };
+        feed_agent(&mut app, 6, AgentEvent::Usage(once.clone()));
+        feed_agent(&mut app, 6, AgentEvent::Usage(once.clone()));
+        assert_eq!(app.agent_usage.prompt_tokens, Some(20));
+        assert_eq!(app.agent_usage.cached_tokens, Some(4));
+        assert_eq!(app.agent_usage.completion_tokens, Some(6));
+        assert_eq!(app.agent_usage.reports, 2);
+        // Unmeasured fields stay unknown, never zero.
+        feed_agent(
+            &mut app,
+            6,
+            AgentEvent::Usage(Usage {
+                prompt_tokens: Some(5),
+                cached_tokens: None,
+                completion_tokens: None,
+                total_tokens: Some(5),
+            }),
+        );
+        assert_eq!(app.agent_usage.cached_tokens, Some(4));
+        assert_eq!(app.agent_usage.completion_tokens, Some(6));
+    }
+
+    #[test]
+    fn status_line_distinguishes_approval_from_waiting() {
+        use crate::tui::render::chat::activity_line;
+        use crate::tui::theme::Theme;
+        let mut app = agent_state(8);
+        app.agent_state = Some(crate::agent::AgentState::AwaitingAuthorization);
+        let line = activity_line(&app, &Theme::graphite()).expect("line");
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(text.contains("Awaiting your approval"), "{text}");
+        assert!(!text.contains("Waiting for response"), "{text}");
+        app.agent_state = Some(crate::agent::AgentState::WaitingForProvider);
+        let text: String = activity_line(&app, &Theme::graphite())
+            .unwrap()
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(text.contains("Waiting for model"), "{text}");
+    }
+
+    fn last_run(stop: AgentStopReason, observations: Vec<String>, tools: usize) -> LastAgentRun {
+        LastAgentRun {
+            stop,
+            observations,
+            requests: 2,
+            tool_calls: tools,
+            total_ms: 900,
+            usage: crate::provider::UsageAccumulator::default(),
+        }
+    }
+
+    #[test]
+    fn evidence_feedback_distinguishes_run_outcomes() {
+        let open = |app: &mut AppState| {
+            send_message(app, "/evidence");
+            app.tool_output
+                .as_ref()
+                .map(|panel| panel.lines.join("\n"))
+                .unwrap_or_else(|| app.notice_text().unwrap_or("").to_string())
+        };
+        // No run at all.
+        let mut app = chat_state();
+        let text = open(&mut app);
+        assert!(text.contains("No completed agent run"), "{text}");
+
+        // A run that needed no tools.
+        app.last_agent_run = Some(last_run(AgentStopReason::Completed, Vec::new(), 0));
+        let text = open(&mut app);
+        assert!(text.contains("without project tools"), "{text}");
+
+        // A denied transmission: say that, not "trust the project".
+        app.last_agent_run = Some(last_run(
+            AgentStopReason::ProviderAccessDenied,
+            Vec::new(),
+            0,
+        ));
+        let text = open(&mut app);
+        assert!(text.contains("denied"), "{text}");
+        assert!(!text.contains("/project trust"), "{text}");
+        assert!(text.to_lowercase().contains("trust is separate"), "{text}");
+
+        // A revoked transmission.
+        app.last_agent_run = Some(last_run(
+            AgentStopReason::ProviderAccessRevoked,
+            Vec::new(),
+            1,
+        ));
+        let text = open(&mut app);
+        assert!(text.contains("revoked"), "{text}");
+
+        // A cancelled run.
+        app.last_agent_run = Some(last_run(AgentStopReason::Cancelled, Vec::new(), 1));
+        let text = open(&mut app);
+        assert!(text.contains("cancelled"), "{text}");
+
+        // A failed run.
+        app.last_agent_run = Some(last_run(
+            AgentStopReason::Failed(String::from("provider throttled")),
+            Vec::new(),
+            0,
+        ));
+        let text = open(&mut app);
+        assert!(text.contains("failed"), "{text}");
+        assert!(text.contains("provider throttled"), "{text}");
+
+        // Available evidence, including an empty search result.
+        app.last_agent_run = Some(last_run(
+            AgentStopReason::Completed,
+            vec![
+                String::from("E1 = search \"absent\" (0 match(es))"),
+                String::from("E2 = read src/lib.rs:1-30"),
+            ],
+            2,
+        ));
+        let text = open(&mut app);
+        assert!(text.contains("E1 = search"), "{text}");
+        assert!(text.contains("0 match(es)"), "{text}");
+        assert!(text.contains("E2 = read"), "{text}");
+    }
+
+    #[test]
+    fn approval_text_wraps_instead_of_clipping() {
+        let mut app = agent_state(3);
+        app.width = 61;
+        app.height = 19;
+        let request = ApprovalRequest::new(
+            "demo",
+            "SubQ Savant 1.4",
+            "api.subq.ai",
+            "searching for \"SessionStore\"",
+        );
+        let inner_width = crate::tui::layout::approval_rect(
+            ratatui::layout::Rect::new(0, 0, app.width, app.height),
+            &request,
+        )
+        .width
+            - 3;
+        let content = crate::tui::layout::approval_content_lines(&request, inner_width as usize);
+        assert!(
+            content.len() > request.lines().len(),
+            "long lines wrap at 61 columns: {} vs {}",
+            content.len(),
+            request.lines().len()
+        );
+        assert!(content.iter().all(
+            |line| unicode_width::UnicodeWidthStr::width(line.as_str()) <= inner_width as usize
+        ));
+        // The prompt can scroll when the wrapped text does not fit.
+        app.approval = Some(ApprovalPrompt {
+            request_id: 3,
+            request,
+            selected: 0,
+            scroll: 0,
+        });
+        let max = app
+            .approval
+            .as_ref()
+            .unwrap()
+            .max_scroll(app.width, app.height);
+        reduce(&mut app, AppEvent::Key(Key::PageDown));
+        let expected = 5.min(max);
+        assert_eq!(app.approval.as_ref().unwrap().scroll, expected);
+        reduce(&mut app, AppEvent::Key(Key::Home));
+        assert_eq!(app.approval.as_ref().unwrap().scroll, 0);
+        reduce(&mut app, AppEvent::Key(Key::End));
+        assert_eq!(app.approval.as_ref().unwrap().scroll, max);
     }
 }
