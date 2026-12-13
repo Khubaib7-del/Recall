@@ -32,6 +32,13 @@ impl ProjectKind {
 }
 
 /// Whether the owner authorized local project inspection.
+///
+/// This is one of four separate authorizations and never implies another:
+/// local inspection (this type), provider content sharing
+/// (`agent::consent::ProviderConsent`), file modification (the per-proposal
+/// review of ADR 0017) and process execution (a host-registered program of
+/// ADR 0018, which is not exposed yet). Trusting a workspace authorizes
+/// reading it - nothing is written and no command runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectAccess {
     Untrusted,

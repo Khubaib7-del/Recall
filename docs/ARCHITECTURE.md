@@ -76,7 +76,9 @@ engine (ADR 0013). They are deliberately offline and independent of the model.
 - **Trust** - a workspace starts untrusted. Tools can only be built from an
   authorized project (`/project trust` for the session, or an explicit
   `--root` in the scriptable CLI), and broad locations - drive root, home,
-  user profile, temp root, system directories - are refused outright.
+  user profile, temp root, system directories - are refused outright. Trust
+  authorizes local inspection only: it never authorizes writes, provider
+  sharing or command execution, which each have their own decision.
 - **Scope** - `tools::AuthorizedScope` is one capability handle
   (`cap_std::fs::Dir`) on the canonical root. Relative paths are validated
   (no absolute paths, prefixes, UNC/device paths, `..` or Windows stream

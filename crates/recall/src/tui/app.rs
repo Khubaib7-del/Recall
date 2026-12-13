@@ -4014,7 +4014,7 @@ fn project_command(state: &mut AppState, text: &str) -> Vec<Effect> {
             state.notify(
                 NoticeKind::Success,
                 format!(
-                    "Project inspection authorized for this session (read-only): {}.",
+                    "Project inspection authorized for this session: {}. Reads only - writes need per-change approval and no command runs.",
                     state.project
                 ),
             );
@@ -4097,6 +4097,17 @@ fn project_details(state: &AppState) -> Vec<String> {
             "tools      locked - run /project trust to authorize reading",
         ));
     }
+    lines.push(format!(
+        "writes     {} - every file change needs its own approval",
+        if state.project_access == ProjectAccess::Trusted {
+            "proposal review enabled"
+        } else {
+            "locked with inspection"
+        }
+    ));
+    lines.push(String::from(
+        "commands   not authorized - no process runs from this session",
+    ));
     lines.push(String::from(
         "privacy    tool output stays local; it never enters the conversation or model context",
     ));
@@ -6740,6 +6751,37 @@ mod tests {
         send_message(&mut app, "/project trust");
         assert_eq!(app.project_access, ProjectAccess::Untrusted);
         assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Warning);
+    }
+
+    #[test]
+    fn trust_is_inspection_only_and_never_implies_writes_or_commands() {
+        let dir = temp_project("trust-wording");
+        let mut app = chat_state();
+        app.project_dir = dir.clone();
+        app.project_kind = Some(ProjectKind::Directory);
+        send_message(&mut app, "/project trust");
+        assert_eq!(app.project_access, ProjectAccess::Trusted);
+        let notice = app.notice_text().unwrap();
+        // Trust authorizes reading; it does not describe the workspace as
+        // read-only (edits exist) and it never authorizes running anything.
+        assert!(!notice.contains("read-only"), "{notice}");
+        assert!(notice.contains("Reads only"), "{notice}");
+        assert!(
+            notice.contains("writes need per-change approval"),
+            "{notice}"
+        );
+        assert!(notice.contains("no command runs"), "{notice}");
+        // The panel states the four authorizations separately.
+        send_message(&mut app, "/project");
+        let text = app.tool_output.as_ref().unwrap().lines.join("\n");
+        assert!(text.contains("access     authorized"), "{text}");
+        assert!(
+            text.contains("writes     proposal review enabled"),
+            "{text}"
+        );
+        assert!(text.contains("commands   not authorized"), "{text}");
+        assert!(text.contains("sharing    provider content"), "{text}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

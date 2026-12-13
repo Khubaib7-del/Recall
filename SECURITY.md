@@ -56,6 +56,13 @@ material are excluded even when requested by name. This scoping is a
 filesystem boundary, not a process sandbox: it does not execute code and makes
 no containment claim for code execution, which remains a later milestone.
 
+Workspace trust authorizes local inspection only. Four authorizations stay
+separate and none implies another: local project inspection (`/project
+trust`), provider content sharing (a per-run or per-session approval),
+individual file modification (a per-patch decision in the edit review) and
+process execution (not exposed; the engine's process runtime is host-only
+for now).
+
 Report any way to read outside the trusted workspace, to reach an excluded
 file, or to make a tool result enter the model context or conversation
 history.
