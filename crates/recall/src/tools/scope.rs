@@ -116,12 +116,10 @@ impl AuthorizedScope {
     ) -> Result<(cap_std::fs::File, cap_std::fs::Metadata), ToolFailure> {
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true);
-        // A FIFO or device must not block the worker forever on Unix.
+        // A FIFO or device must not block the worker forever on Unix. The
+        // flag is a no-op where the platform does not support it.
         #[cfg(unix)]
-        {
-            use cap_std::fs::OpenOptionsExt;
-            options._cap_fs_ext_nonblock(true);
-        }
+        options._cap_fs_ext_nonblock(true);
         let file = self
             .dir
             .open_with(relative, &options)
