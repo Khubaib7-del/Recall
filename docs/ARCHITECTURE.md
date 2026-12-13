@@ -163,7 +163,8 @@ flowchart LR
 - `tui/commands.rs` - the command registry used by slash autocomplete and
   the palette.
 - `tui/render/` - launch, welcome, auth, offline and chat screens plus
-  reusable components; reads state, never mutates it.
+  reusable popup, preferences and notification components; reads state,
+  never mutates it.
 - `tui/terminal.rs` - alternate-screen lifecycle with restore-on-drop and a
   panic hook.
 - `tui/theme.rs` - the design tokens, including limited-color and monochrome
