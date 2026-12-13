@@ -625,6 +625,13 @@ pub fn patch_visible_rows(width: u16, height: u16) -> usize {
         .saturating_sub(4) as usize
 }
 
+/// Columns available for review text inside the panel borders.
+pub fn patch_content_width(width: u16) -> usize {
+    patch_rect(Rect::new(0, 0, width, 6))
+        .width
+        .saturating_sub(2) as usize
+}
+
 // ---- Folder picker ----
 
 /// Nearly full-screen panel so long paths and listings fit.

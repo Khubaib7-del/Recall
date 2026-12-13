@@ -82,7 +82,9 @@ from outside the workspace reaches an outgoing request.
 The agent can propose creating or replacing files, but it cannot write them.
 A proposal is prepared read-only and staged in a disposable copy; the exact
 diff is reviewed in the terminal and each patch is approved or rejected
-individually. Before writing an approved patch, the engine re-checks the
+individually. Long lines wrap so the complete proposed text can be inspected;
+a patch whose preview is truncated is refused approval. Before writing an
+approved patch, the engine re-checks the
 workspace identity, the canonical path, the exclusion policy, symlink aliases,
 overwrite rules and the base SHA-256 bound at review time, and it verifies the
 written digest afterwards. A failure rolls back the patches already written by

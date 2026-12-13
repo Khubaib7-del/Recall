@@ -266,7 +266,7 @@ pub struct PatchReviewPrompt {
     pub decisions: Vec<Option<PatchDecision>>,
     /// The patch the keyboard acts on.
     pub selected: usize,
-    /// First visible display line.
+    /// First visible display row.
     pub scroll: usize,
 }
 
@@ -322,8 +322,13 @@ impl PatchReviewPrompt {
         self.decisions.iter().all(Option::is_some)
     }
 
+    /// Approve every patch whose diff is fully reviewable.
     pub fn approve_all(&mut self) {
-        self.decisions.fill(Some(PatchDecision::Apply));
+        for index in 0..self.decisions.len() {
+            if self.can_approve(index) {
+                self.decisions[index] = Some(PatchDecision::Apply);
+            }
+        }
     }
 
     pub fn reject_all(&mut self) {
@@ -368,10 +373,39 @@ impl PatchReviewPrompt {
         lines
     }
 
+    /// Display lines wrapped to the terminal: every character of every line is
+    /// reachable by scrolling, even on a narrow terminal or for a very long
+    /// line. Concatenating the wrapped rows of one logical line reproduces it
+    /// exactly; only the layout changes, never the text.
+    pub fn wrapped_lines(&self, width: u16) -> Vec<PatchDisplayLine> {
+        let content = layout::patch_content_width(width);
+        let mut rows = Vec::new();
+        for line in self.display_lines() {
+            for chunk in crate::tui::text::wrap_cells(&line.text, content) {
+                rows.push(PatchDisplayLine {
+                    patch: line.patch,
+                    kind: line.kind,
+                    text: chunk,
+                });
+            }
+        }
+        rows
+    }
+
+    /// Whether the complete diff of this patch is shown. A truncated preview
+    /// cannot be approved: the owner must be able to inspect what is written.
+    pub fn can_approve(&self, index: usize) -> bool {
+        self.request
+            .proposal
+            .patches
+            .get(index)
+            .is_some_and(|patch| !patch.diff_truncated)
+    }
+
     /// Largest useful scroll offset for a terminal size.
     pub fn max_scroll(&self, width: u16, height: u16) -> usize {
         let rows = layout::patch_visible_rows(width, height);
-        self.display_lines().len().saturating_sub(rows)
+        self.wrapped_lines(width).len().saturating_sub(rows)
     }
 }
 
@@ -4436,9 +4470,14 @@ fn patch_review_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             cancel_active(state, CancelReason::CtrlC)
         }
         Key::Enter => {
-            // Undecided patches are rejected; only explicit approval applies.
-            for decision in &mut prompt.decisions {
-                if decision.is_none() {
+            // Undecided patches are rejected; a truncated preview is always
+            // rejected, whatever the state says. Only explicit approval of
+            // fully reviewable content applies.
+            let approvable: Vec<bool> = (0..prompt.patch_count())
+                .map(|i| prompt.can_approve(i))
+                .collect();
+            for (index, decision) in prompt.decisions.iter_mut().enumerate() {
+                if decision.is_none() || !approvable[index] {
                     *decision = Some(PatchDecision::Reject);
                 }
             }
@@ -4456,10 +4495,17 @@ fn patch_review_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             Vec::new()
         }
         Key::Char('y') => {
-            if let Some(decision) = prompt.decisions.get_mut(prompt.selected) {
-                *decision = Some(PatchDecision::Apply);
+            if prompt.can_approve(prompt.selected) {
+                if let Some(decision) = prompt.decisions.get_mut(prompt.selected) {
+                    *decision = Some(PatchDecision::Apply);
+                }
+                prompt.selected = (prompt.selected + 1).min(last);
+            } else {
+                state.notify(
+                    NoticeKind::Warning,
+                    "This diff preview is truncated, so the complete change cannot be reviewed and approval is refused. Press n to reject it.",
+                );
             }
-            prompt.selected = (prompt.selected + 1).min(last);
             state.patch_review = Some(prompt);
             Vec::new()
         }
@@ -4472,7 +4518,18 @@ fn patch_review_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             Vec::new()
         }
         Key::Char('a') => {
+            let refused = (0..prompt.patch_count())
+                .filter(|index| !prompt.can_approve(*index))
+                .count();
             prompt.approve_all();
+            if refused > 0 {
+                state.notify(
+                    NoticeKind::Warning,
+                    format!(
+                        "{refused} patch(es) have a truncated preview and stay unapproved; reject them explicitly or press Enter."
+                    ),
+                );
+            }
             state.patch_review = Some(prompt);
             Vec::new()
         }
@@ -4510,10 +4567,16 @@ fn resolve_patch_review(state: &mut AppState) -> Vec<Effect> {
     let Some(prompt) = state.patch_review.take() else {
         return Vec::new();
     };
+    // Fail closed: an approval for a patch whose diff could not be fully
+    // reviewed is downgraded to a rejection here, not only in the key handler.
     let decisions: Vec<PatchDecision> = prompt
         .decisions
         .iter()
-        .map(|decision| decision.unwrap_or(PatchDecision::Reject))
+        .enumerate()
+        .map(|(index, decision)| match decision {
+            Some(PatchDecision::Apply) if prompt.can_approve(index) => PatchDecision::Apply,
+            _ => PatchDecision::Reject,
+        })
         .collect();
     let approved = decisions
         .iter()
@@ -7070,6 +7133,64 @@ mod tests {
                     vec![PatchDecision::Reject, PatchDecision::Reject]
                 );
             }
+            other => panic!("expected a review resolution, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_truncated_preview_cannot_be_approved() {
+        let mut app = agent_state(14);
+        feed_agent(
+            &mut app,
+            14,
+            AgentEvent::PatchReviewNeeded {
+                request: Box::new(PatchReviewRequest::new(
+                    "demo",
+                    crate::tools::edit::sample_truncated_proposal("app-truncated"),
+                )),
+            },
+        );
+        // y on the truncated patch decides nothing.
+        reduce(&mut app, AppEvent::Key(Key::Char('y')));
+        assert_eq!(
+            app.patch_review.as_ref().unwrap().decision_label(0),
+            "pending"
+        );
+        // a approves only the fully reviewable patch.
+        reduce(&mut app, AppEvent::Key(Key::Char('a')));
+        let prompt = app.patch_review.as_ref().unwrap();
+        assert_eq!(prompt.decision_label(0), "pending");
+        assert_eq!(prompt.decision_label(1), "APPLY");
+        // Enter rejects the truncated one and applies the complete one.
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        match &effects[0] {
+            Effect::ResolvePatchReview { answer, .. } => assert_eq!(
+                answer.decisions,
+                vec![PatchDecision::Reject, PatchDecision::Apply]
+            ),
+            other => panic!("expected a review resolution, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_forced_approval_of_a_truncated_patch_is_downgraded_at_resolution() {
+        // Even if prompt state were mutated to Apply, resolution fails closed.
+        let mut app = agent_state(15);
+        app.patch_review = Some(PatchReviewPrompt::new(
+            15,
+            PatchReviewRequest::new(
+                "demo",
+                crate::tools::edit::sample_truncated_proposal("app-forced"),
+            ),
+        ));
+        let prompt = app.patch_review.as_mut().unwrap();
+        prompt.decisions = vec![Some(PatchDecision::Apply), Some(PatchDecision::Apply)];
+        let effects = resolve_patch_review(&mut app);
+        match &effects[0] {
+            Effect::ResolvePatchReview { answer, .. } => assert_eq!(
+                answer.decisions,
+                vec![PatchDecision::Reject, PatchDecision::Apply]
+            ),
             other => panic!("expected a review resolution, got {other:?}"),
         }
     }
