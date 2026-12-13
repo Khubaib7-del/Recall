@@ -526,6 +526,31 @@ pub struct ToolOutcome {
 }
 
 impl ToolOutcome {
+    /// A failed outcome built without a scope (authorization refused before
+    /// any filesystem access).
+    pub fn failed(
+        operation_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+        tool: ToolKind,
+        failure: ToolFailure,
+    ) -> Self {
+        let status = match failure {
+            ToolFailure::Cancelled => ToolStatus::Cancelled,
+            _ => ToolStatus::Failed,
+        };
+        Self {
+            operation_id: operation_id.into(),
+            workspace_id: workspace_id.into(),
+            tool,
+            status,
+            failure: Some(failure),
+            list: None,
+            read: None,
+            search: None,
+            stats: ToolStats::default(),
+        }
+    }
+
     /// One-line status for headers and notices.
     pub fn summary(&self) -> String {
         let mut text = format!("{} {}", self.tool.label(), self.status.label());

@@ -467,9 +467,10 @@ fn names_equal(known: &str, candidate: &str) -> bool {
         known == candidate
     }
 }
-
 fn starts_with_ascii_case(candidate: &str, prefix: &str) -> bool {
-    candidate.len() >= prefix.len() && candidate[..prefix.len()].eq_ignore_ascii_case(prefix)
+    candidate
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 /// Convert a path to the forward-slash, workspace-relative display form.

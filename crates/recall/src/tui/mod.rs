@@ -113,6 +113,8 @@ struct Worker {
     transport: AsyncSubqTransport,
     ui: AsyncSender<AppEvent>,
     cancel: Option<watch::Sender<bool>>,
+    /// Active project tool generation: request identity and its token.
+    tool_cancel: Option<(u64, crate::tools::Cancellation)>,
 }
 
 impl Worker {
@@ -127,6 +129,7 @@ impl Worker {
             transport,
             ui,
             cancel: None,
+            tool_cancel: None,
         }
     }
 
@@ -192,16 +195,99 @@ impl Worker {
             let _ = cancel.send(true);
         }
     }
+
+    /// Run one read-only project tool on the blocking pool with cooperative
+    /// cancellation. The previous tool generation is cancelled, never joined.
+    fn dispatch_tool(
+        &mut self,
+        request_id: u64,
+        request: crate::tools::ToolRequest,
+        project_dir: std::path::PathBuf,
+        workspace_id: String,
+    ) {
+        self.cancel_tool(None);
+        let token = crate::tools::Cancellation::new();
+        self.tool_cancel = Some((request_id, token.clone()));
+        let ui = self.ui.clone();
+        self.runtime
+            .as_ref()
+            .expect("runtime lives until drop")
+            .spawn_blocking(move || {
+                let outcome = run_project_tool(request, &project_dir, &workspace_id, &token);
+                let _ = ui.blocking_send(AppEvent::ToolFinished {
+                    request_id,
+                    outcome: Box::new(outcome),
+                });
+            });
+    }
+
+    /// Cancel the active tool. With `Some(id)`, only when it is still the
+    /// same generation.
+    fn cancel_tool(&mut self, request_id: Option<u64>) {
+        let matches = match (&self.tool_cancel, request_id) {
+            (Some((active, _)), Some(requested)) => *active == requested,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if matches {
+            if let Some((_, token)) = self.tool_cancel.take() {
+                token.cancel();
+            }
+        }
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         self.cancel_active();
+        self.cancel_tool(None);
         // Bounded shutdown: tasks are cancelled, the wait is capped.
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(self.transport.policy.shutdown);
         }
     }
+}
+
+/// Authorize and execute one tool request. Every failure path yields a
+/// structured outcome rather than a panic; the workspace is re-authorized here
+/// so the worker never trusts the reducer alone.
+fn run_project_tool(
+    request: crate::tools::ToolRequest,
+    project_dir: &std::path::Path,
+    workspace_id: &str,
+    cancel: &crate::tools::Cancellation,
+) -> crate::tools::ToolOutcome {
+    use crate::project::{ProjectAccess, ProjectWorkspace};
+    use crate::tools::{AuthorizedScope, ToolFailure, ToolOutcome};
+    let refused = |failure: ToolFailure| {
+        ToolOutcome::failed(
+            request.operation_id().to_string(),
+            workspace_id.to_string(),
+            request.kind(),
+            failure,
+        )
+    };
+    let workspace = match ProjectWorkspace::discover(project_dir) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            return refused(ToolFailure::Unauthorized {
+                reason: error.to_string(),
+            })
+        }
+    };
+    let authorized = match workspace.authorize(ProjectAccess::Trusted) {
+        Ok(authorized) => authorized,
+        Err(error) => {
+            return refused(ToolFailure::Unauthorized {
+                reason: error.to_string(),
+            })
+        }
+    };
+    let scope = match AuthorizedScope::open(&authorized) {
+        Ok(scope) => scope,
+        Err(failure) => return refused(failure),
+    };
+    request.execute(&scope, cancel)
 }
 
 /// The one post-render feedback path. Both the production loop and the
@@ -286,6 +372,27 @@ fn execute(
         }
         Effect::CancelRequest { .. } => {
             worker.cancel_active();
+        }
+        Effect::RunTool {
+            request_id,
+            request,
+        } => {
+            if state.project_access != crate::project::ProjectAccess::Trusted {
+                state.notify(
+                    app::NoticeKind::Warning,
+                    "Project inspection is not authorized. Run /project trust first.",
+                );
+                return;
+            }
+            worker.dispatch_tool(
+                request_id,
+                request,
+                state.project_dir.clone(),
+                state.project_id.clone(),
+            );
+        }
+        Effect::CancelTool { request_id } => {
+            worker.cancel_tool(Some(request_id));
         }
         Effect::ClipboardRead => match clipboard.get_text() {
             Ok(text) if !text.is_empty() => {
@@ -623,12 +730,25 @@ pub fn run(theme: Theme) -> io::Result<()> {
     state.connection = connection_from(&auth);
     state.credential_store_label = auth.store_label().to_string();
     state.branch = current_branch();
-    let identity = crate::platform::project_identity(
-        &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-    );
+    let current_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let identity = crate::platform::project_identity(&current_dir);
     state.project = identity.name;
     state.project_id = identity.id;
     state.project_root = identity.root;
+    state.project_dir = current_dir;
+    // Discovery only: nothing is authorized or read here. Broad locations
+    // (home, drive root, system directories) stay blocked.
+    match crate::project::ProjectWorkspace::discover(&state.project_dir) {
+        Ok(workspace) => {
+            state.project_dir = workspace.root.clone();
+            state.project_kind = Some(workspace.kind);
+            state.project_blocked = None;
+        }
+        Err(error) => {
+            state.project_kind = None;
+            state.project_blocked = Some(error.to_string());
+        }
+    }
     // Workspace-first: an existing credential opens chat directly.
     if auth.key().is_some() {
         app::enter_chat(&mut state);
@@ -1360,5 +1480,64 @@ mod tests {
             .collect();
         assert!(screen.contains("History:"), "storage status is visible");
         assert!(screen.contains("history:"), "sidebar footer is visible");
+    }
+
+    #[test]
+    fn files_command_runs_through_the_worker_and_returns_a_bounded_listing() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("recall-worker-tool-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), b"fn main() {}\n").unwrap();
+        std::fs::write(dir.join("README.md"), b"# demo\n").unwrap();
+        std::fs::write(dir.join(".env"), b"SECRET=1\n").unwrap();
+
+        let mut pipeline = Pipeline::new(None);
+        pipeline.state.project_dir = dir.clone();
+        pipeline.state.project_kind = Some(crate::project::ProjectKind::Directory);
+        pipeline.state.project_blocked = None;
+        pipeline.send("/project trust");
+        assert_eq!(
+            pipeline.state.project_access,
+            crate::project::ProjectAccess::Trusted
+        );
+        pipeline.send("/files");
+
+        // The operation runs on the blocking pool; drain the UI queue until
+        // its terminal event arrives.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut finished = false;
+        while Instant::now() < deadline && !finished {
+            let mut events = Vec::new();
+            while let Ok(event) = pipeline._receiver.try_recv() {
+                events.push(event);
+            }
+            for event in events {
+                if matches!(&event, AppEvent::ToolFinished { .. }) {
+                    finished = true;
+                }
+                pipeline.feed(event);
+            }
+            if !finished {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(finished, "the tool finished within the deadline");
+        let panel = pipeline.state.tool_output.as_ref().expect("panel");
+        assert_eq!(panel.status, Some(crate::tools::ToolStatus::Succeeded));
+        let text = panel.lines.join("\n");
+        assert!(text.contains("src/main.rs"), "{text}");
+        assert!(text.contains("README.md"), "{text}");
+        assert!(
+            !text.contains(".env"),
+            "sensitive files are never listed: {text}"
+        );
+        // Displaying a tool result is not a model turn.
+        assert_eq!(pipeline.state.chat_phase, app::ChatPhase::Idle);
+        assert!(pipeline.state.transcript.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -6,7 +6,11 @@
 //! the same application layer reusable by the desktop client later.
 
 use crate::auth::Secret;
+use crate::project::{ProjectAccess, ProjectKind};
 use crate::provider::Usage;
+use crate::tools::{
+    ListArgs, ReadArgs, SearchArgs, ToolKind, ToolOutcome, ToolRequest, ToolStatus,
+};
 use crate::tui::commands::{self, Command};
 use crate::tui::layout;
 use crate::tui::masked::MaskedInput;
@@ -161,6 +165,46 @@ pub enum AppEvent {
     },
     /// The store assigned an ID to the active session.
     SessionAssigned(crate::session_store::StoredSession),
+    /// A project tool finished. Dropped unless the request is current.
+    ToolFinished {
+        request_id: u64,
+        /// Boxed: the structured outcome is much larger than other events.
+        outcome: Box<ToolOutcome>,
+    },
+}
+
+/// Scrollable read-only output panel for project tool results and project
+/// information. It is presentation only: nothing here enters the transcript,
+/// model context or conversation history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputPanel {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub scroll: usize,
+    /// `None` while the operation is still running or for an informational
+    /// panel.
+    pub status: Option<ToolStatus>,
+    pub running: bool,
+}
+
+impl OutputPanel {
+    pub fn info(title: impl Into<String>, lines: Vec<String>) -> Self {
+        Self {
+            title: title.into(),
+            lines,
+            scroll: 0,
+            status: None,
+            running: false,
+        }
+    }
+
+    pub fn status_label(&self) -> String {
+        match (self.running, self.status) {
+            (true, _) => String::from("running · local · read-only"),
+            (false, Some(status)) => format!("{} · local · read-only", status.label()),
+            (false, None) => String::from("local · read-only"),
+        }
+    }
 }
 
 /// Explicit outcome of one model request.
@@ -425,6 +469,15 @@ pub enum Effect {
     SetReducedMotion(bool),
     /// Write the current preferences to the user's config directory.
     SavePreferences,
+    /// Execute a read-only project tool off the interface thread.
+    RunTool {
+        request_id: u64,
+        request: ToolRequest,
+    },
+    /// Ask the worker to stop the active project tool.
+    CancelTool {
+        request_id: u64,
+    },
 }
 
 /// Focusable controls on the authentication screen, in tab order.
@@ -602,6 +655,20 @@ pub struct AppState {
     pub saved_viewports: std::collections::HashMap<String, (usize, bool)>,
     /// Keyboard focus on the temporary New chat entry in the sidebar.
     pub sidebar_new_selected: bool,
+
+    // ---- Project tools ----
+    /// Canonical project directory used by the authorized filesystem scope.
+    pub project_dir: std::path::PathBuf,
+    /// How the workspace root was discovered; `None` when tools are blocked.
+    pub project_kind: Option<ProjectKind>,
+    /// Why project tools are unavailable, when they are.
+    pub project_blocked: Option<String>,
+    /// Explicit authorization for this session. Starts untrusted.
+    pub project_access: ProjectAccess,
+    /// Monotonic identity of the active tool operation.
+    pub tool_active: Option<u64>,
+    /// Scrollable output of the last tool or project information.
+    pub tool_output: Option<OutputPanel>,
 }
 
 /// What the sidebar is doing with keyboard input.
@@ -691,6 +758,12 @@ impl AppState {
             preferences_hover: None,
             saved_viewports: std::collections::HashMap::new(),
             sidebar_new_selected: false,
+            project_dir: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+            project_kind: None,
+            project_blocked: None,
+            project_access: ProjectAccess::Untrusted,
+            tool_active: None,
+            tool_output: None,
         }
     }
 
@@ -792,6 +865,28 @@ impl AppState {
             Some(std::time::Duration::from_millis(100))
         } else {
             None
+        }
+    }
+
+    /// A project tool is running.
+    pub fn tool_busy(&self) -> bool {
+        self.tool_active.is_some()
+    }
+
+    /// Largest useful scroll offset for the output panel.
+    pub fn output_max_scroll(&self) -> usize {
+        let Some(panel) = &self.tool_output else {
+            return 0;
+        };
+        let rows = layout::output_inner_rows(self.workspace_rects().conversation);
+        panel.lines.len().saturating_sub(rows)
+    }
+
+    /// Scroll the output panel with clamping and tail-friendly behavior.
+    pub fn scroll_output(&mut self, delta: i64) {
+        let max = self.output_max_scroll() as i64;
+        if let Some(panel) = &mut self.tool_output {
+            panel.scroll = (panel.scroll as i64 + delta).clamp(0, max) as usize;
         }
     }
 }
@@ -1004,6 +1099,18 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                             }
                         };
                     }
+                    if state.tool_output.is_some() {
+                        let panel = layout::output_rect(state.workspace_rects().conversation);
+                        let inside_panel = column >= panel.x
+                            && column < panel.x + panel.width
+                            && row >= panel.y
+                            && row < panel.y + panel.height;
+                        if inside_panel {
+                            // The panel is a read-only overlay: clicks on it
+                            // never reach the conversation underneath.
+                            return Vec::new();
+                        }
+                    }
                     if state.sidebar_open {
                         let sidebar = state.workspace_rects().sidebar;
                         let inside_sidebar = column >= sidebar.x
@@ -1150,6 +1257,10 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             usage,
             elapsed_ms,
         } => chat_finished(state, request_id, outcome, usage, elapsed_ms),
+        AppEvent::ToolFinished {
+            request_id,
+            outcome,
+        } => tool_finished(state, request_id, &outcome),
         AppEvent::Key(key) => match state.screen {
             Screen::Chat => chat_key(state, key),
             Screen::Launch => {
@@ -1270,6 +1381,10 @@ fn activate_welcome(state: &mut AppState, index: usize) -> Vec<Effect> {
 /// everything else scrolls the transcript.
 fn route_wheel(state: &mut AppState, column: u16, row: u16, up: bool) {
     if state.preferences_open {
+        return;
+    }
+    if state.tool_output.is_some() {
+        state.scroll_output(if up { -3 } else { 3 });
         return;
     }
     let inside = |rect: ratatui::layout::Rect| {
@@ -1459,6 +1574,13 @@ fn open_selected_session(state: &mut AppState) -> Vec<Effect> {
         state.notify(
             NoticeKind::Warning,
             "Cancel the active request before switching conversations.",
+        );
+        return Vec::new();
+    }
+    if state.tool_busy() {
+        state.notify(
+            NoticeKind::Warning,
+            "Wait for the project tool or press Esc to cancel it before switching conversations.",
         );
         return Vec::new();
     }
@@ -1710,6 +1832,13 @@ pub fn start_new_conversation(state: &mut AppState) -> bool {
         );
         return false;
     }
+    if state.tool_busy() {
+        state.notify(
+            NoticeKind::Warning,
+            "Wait for the project tool or press Esc to cancel it before starting a new conversation.",
+        );
+        return false;
+    }
     remember_viewport(state);
     state.conversation_generation += 1;
     state.active_session = None;
@@ -1837,6 +1966,11 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
                     NoticeKind::Warning,
                     "Cancel the active request before clearing the conversation.",
                 );
+            } else if state.tool_busy() {
+                state.notify(
+                    NoticeKind::Warning,
+                    "Wait for the project tool or press Esc to cancel it before clearing.",
+                );
             } else {
                 state.conversation_generation += 1;
                 state.transcript.clear();
@@ -1957,6 +2091,10 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
                 label: format!("code block {} ({})", index + 1, block.language),
             }]
         }
+        Some("/project") => project_command(state, text),
+        Some("/files") => files_command(state, text),
+        Some("/read") => read_command(state, text),
+        Some("/search-code") => search_code_command(state, text),
         Some("/chats") => toggle_sidebar(state),
         Some("/resume") => {
             if !state.sidebar_open {
@@ -2100,6 +2238,322 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
             Vec::new()
         }
     }
+}
+
+/// `/project`: show the workspace, or change this session's authorization.
+fn project_command(state: &mut AppState, text: &str) -> Vec<Effect> {
+    let argument = text.split_once(' ').map(|pair| pair.1).unwrap_or("").trim();
+    match argument {
+        "" => {
+            state.tool_output = Some(OutputPanel::info(
+                format!("project · {}", state.project),
+                project_details(state),
+            ));
+            Vec::new()
+        }
+        "trust" => {
+            if let Some(reason) = &state.project_blocked {
+                state.notify(
+                    NoticeKind::Warning,
+                    format!("Cannot authorize this location: {reason}."),
+                );
+                return Vec::new();
+            }
+            if state.project_access == ProjectAccess::Trusted {
+                state.notify(
+                    NoticeKind::Info,
+                    "Project inspection is already authorized.",
+                );
+                return Vec::new();
+            }
+            state.project_access = ProjectAccess::Trusted;
+            state.notify(
+                NoticeKind::Success,
+                format!(
+                    "Project inspection authorized for this session (read-only): {}.",
+                    state.project
+                ),
+            );
+            Vec::new()
+        }
+        "untrust" => {
+            state.project_access = ProjectAccess::Untrusted;
+            state.notify(
+                NoticeKind::Info,
+                "Project inspection authorization withdrawn for this session.",
+            );
+            Vec::new()
+        }
+        other => {
+            state.notify(
+                NoticeKind::Error,
+                format!("Unknown /project argument {other:?}. Use /project, /project trust or /project untrust."),
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// The `/project` panel: name, identity, root and access state. No file
+/// content is read to build it.
+fn project_details(state: &AppState) -> Vec<String> {
+    let mut lines = vec![
+        format!("name       {}", state.project),
+        format!("identity   {}", state.project_id),
+        format!("root       {}", state.project_root),
+        format!("directory  {}", state.project_dir.display()),
+    ];
+    match (&state.project_kind, &state.project_blocked) {
+        (_, Some(reason)) => lines.push(format!("workspace  unavailable: {reason}")),
+        (Some(kind), None) => lines.push(format!("workspace  {} root", kind.label())),
+        (None, None) => lines.push(String::from("workspace  unavailable")),
+    }
+    lines.push(format!(
+        "access     {} (this session)",
+        state.project_access.label()
+    ));
+    if state.project_access == ProjectAccess::Trusted {
+        lines.push(String::from(
+            "tools      enabled: list, search, read (read-only)",
+        ));
+    } else {
+        lines.push(String::from(
+            "tools      locked - run /project trust to authorize reading",
+        ));
+    }
+    lines.push(String::from(
+        "privacy    tool output stays local; it never enters the conversation or model context",
+    ));
+    lines
+}
+
+/// Start one bounded tool operation, or explain why it cannot start.
+fn begin_tool(state: &mut AppState, request: ToolRequest, title: String) -> Vec<Effect> {
+    if state.project_access != ProjectAccess::Trusted {
+        state.notify(
+            NoticeKind::Warning,
+            "Project inspection is not authorized. Run /project trust first.",
+        );
+        return Vec::new();
+    }
+    if state.tool_busy() {
+        state.notify(
+            NoticeKind::Warning,
+            "A project tool is already running. Press Esc to cancel it.",
+        );
+        return Vec::new();
+    }
+    let request_id = state.next_request_id;
+    state.next_request_id += 1;
+    state.tool_active = Some(request_id);
+    state.tool_output = Some(OutputPanel {
+        title,
+        lines: vec![String::from("working…")],
+        scroll: 0,
+        status: None,
+        running: true,
+    });
+    vec![Effect::RunTool {
+        request_id,
+        request,
+    }]
+}
+
+/// `/files [path] [--depth N]`
+fn files_command(state: &mut AppState, text: &str) -> Vec<Effect> {
+    let argument = text.split_once(' ').map(|pair| pair.1).unwrap_or("").trim();
+    let mut path = None;
+    let mut depth = None;
+    let mut words = argument.split_whitespace();
+    while let Some(word) = words.next() {
+        match word {
+            "--depth" => match words.next().map(str::parse::<usize>) {
+                Some(Ok(value)) if value >= 1 => depth = Some(value),
+                _ => {
+                    state.notify(
+                        NoticeKind::Error,
+                        "Usage: /files [path] [--depth N] (N is at least 1).",
+                    );
+                    return Vec::new();
+                }
+            },
+            other if other.starts_with("--") => {
+                state.notify(
+                    NoticeKind::Error,
+                    format!("Unknown /files option {other:?}. Usage: /files [path] [--depth N]."),
+                );
+                return Vec::new();
+            }
+            other if path.is_none() => path = Some(other.to_string()),
+            other => {
+                state.notify(
+                    NoticeKind::Error,
+                    format!(
+                        "Unexpected /files argument {other:?}. Usage: /files [path] [--depth N]."
+                    ),
+                );
+                return Vec::new();
+            }
+        }
+    }
+    let request = ToolRequest::list(
+        crate::tools::new_operation_id(ToolKind::List),
+        ListArgs {
+            path: path.clone(),
+            depth,
+        },
+        crate::tools::ToolLimits::listing(),
+    );
+    begin_tool(
+        state,
+        request,
+        format!("files · {}", path.unwrap_or_else(|| String::from("."))),
+    )
+}
+
+/// `/read <path> [start-line end-line]`
+fn read_command(state: &mut AppState, text: &str) -> Vec<Effect> {
+    let argument = text.split_once(' ').map(|pair| pair.1).unwrap_or("").trim();
+    let parts: Vec<&str> = argument.split_whitespace().collect();
+    let (path, start_line, end_line) = match parts.as_slice() {
+        [path] => (path.to_string(), None, None),
+        [path, start, end] => match (start.parse::<usize>(), end.parse::<usize>()) {
+            (Ok(start), Ok(end)) => (path.to_string(), Some(start), Some(end)),
+            _ => {
+                state.notify(
+                    NoticeKind::Error,
+                    "Line numbers must be positive integers: /read <path> <start> <end>.",
+                );
+                return Vec::new();
+            }
+        },
+        _ => {
+            state.notify(
+                NoticeKind::Error,
+                "Usage: /read <project-relative-path> [start-line end-line].",
+            );
+            return Vec::new();
+        }
+    };
+    let request = ToolRequest::read(
+        crate::tools::new_operation_id(ToolKind::Read),
+        ReadArgs {
+            path: path.clone(),
+            start_line,
+            end_line,
+        },
+        crate::tools::ToolLimits::reading(),
+    );
+    begin_tool(state, request, format!("read · {path}"))
+}
+
+/// `/search-code <query> [--regex] [-i] [--glob G] [--path P] [--context N]`
+fn search_code_command(state: &mut AppState, text: &str) -> Vec<Effect> {
+    let argument = text.split_once(' ').map(|pair| pair.1).unwrap_or("").trim();
+    let mut query_words: Vec<&str> = Vec::new();
+    let mut regex = false;
+    let mut case_insensitive = false;
+    let mut globs = Vec::new();
+    let mut path = None;
+    let mut context_lines = 2;
+    let mut words = argument.split_whitespace();
+    while let Some(word) = words.next() {
+        match word {
+            "--regex" => regex = true,
+            "-i" | "--ignore-case" => case_insensitive = true,
+            "--glob" => match words.next() {
+                Some(glob) => globs.push(glob.to_string()),
+                None => {
+                    state.notify(NoticeKind::Error, "--glob needs a pattern value.");
+                    return Vec::new();
+                }
+            },
+            "--path" => match words.next() {
+                Some(dir) => path = Some(dir.to_string()),
+                None => {
+                    state.notify(NoticeKind::Error, "--path needs a directory value.");
+                    return Vec::new();
+                }
+            },
+            "--context" => match words.next().map(str::parse::<usize>) {
+                Some(Ok(value)) => context_lines = value,
+                _ => {
+                    state.notify(NoticeKind::Error, "--context needs a number.");
+                    return Vec::new();
+                }
+            },
+            other if other.starts_with("--") => {
+                state.notify(
+                    NoticeKind::Error,
+                    format!("Unknown /search-code option {other:?}. Usage: /search-code <query> [--regex] [-i] [--glob G] [--path P] [--context N]."),
+                );
+                return Vec::new();
+            }
+            other => query_words.push(other),
+        }
+    }
+    let query = query_words.join(" ");
+    if query.trim().is_empty() {
+        state.notify(
+            NoticeKind::Error,
+            "Usage: /search-code <query> [--regex] [-i] [--glob G] [--path P] [--context N].",
+        );
+        return Vec::new();
+    }
+    let request = ToolRequest::search(
+        crate::tools::new_operation_id(ToolKind::Search),
+        SearchArgs {
+            query: query.clone(),
+            regex,
+            case_insensitive,
+            path,
+            globs,
+            context_lines,
+        },
+        crate::tools::ToolLimits::search(),
+    );
+    begin_tool(state, request, format!("search · {query:?}"))
+}
+
+/// Stop the active tool: mark the panel cancelled and ask the worker.
+fn cancel_tool(state: &mut AppState) -> Vec<Effect> {
+    let Some(request_id) = state.tool_active.take() else {
+        return Vec::new();
+    };
+    if let Some(panel) = &mut state.tool_output {
+        panel.running = false;
+        panel.status = Some(ToolStatus::Cancelled);
+        panel.lines.push(String::from("… cancellation requested"));
+    }
+    state.notify(NoticeKind::Info, "Cancelling the project tool…");
+    vec![Effect::CancelTool { request_id }]
+}
+
+/// A terminal tool event. Stale or cancelled operations are dropped by
+/// identity, so a late result can never appear in another conversation.
+fn tool_finished(state: &mut AppState, request_id: u64, outcome: &ToolOutcome) -> Vec<Effect> {
+    if state.tool_active != Some(request_id) {
+        return Vec::new();
+    }
+    state.tool_active = None;
+    let mut lines = outcome.detail_lines();
+    if lines.is_empty() {
+        lines.push(outcome.summary());
+    }
+    if let Some(panel) = &mut state.tool_output {
+        panel.running = false;
+        panel.status = Some(outcome.status);
+        panel.lines = lines;
+        panel.scroll = 0;
+    }
+    let kind = match outcome.status {
+        ToolStatus::Succeeded => NoticeKind::Success,
+        ToolStatus::Partial => NoticeKind::Warning,
+        ToolStatus::Failed => NoticeKind::Error,
+        ToolStatus::Cancelled => NoticeKind::Info,
+    };
+    state.notify(kind, outcome.summary());
+    Vec::new()
 }
 
 fn cancel_active(state: &mut AppState, reason: CancelReason) -> Vec<Effect> {
@@ -2303,6 +2757,42 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     if state.palette_open {
         return palette_key(state, key);
     }
+    // The output panel owns scrolling keys while it is visible; typing still
+    // reaches the composer.
+    if state.tool_output.is_some() {
+        match key {
+            Key::Up => {
+                state.scroll_output(-1);
+                return Vec::new();
+            }
+            Key::Down => {
+                state.scroll_output(1);
+                return Vec::new();
+            }
+            Key::PageUp => {
+                state.scroll_output(-10);
+                return Vec::new();
+            }
+            Key::PageDown => {
+                state.scroll_output(10);
+                return Vec::new();
+            }
+            Key::Home => {
+                if let Some(panel) = &mut state.tool_output {
+                    panel.scroll = 0;
+                }
+                return Vec::new();
+            }
+            Key::End => {
+                let max = state.output_max_scroll();
+                if let Some(panel) = &mut state.tool_output {
+                    panel.scroll = max;
+                }
+                return Vec::new();
+            }
+            _ => {}
+        }
+    }
     if key == Key::CtrlB {
         return toggle_sidebar(state);
     }
@@ -2326,6 +2816,9 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
         // Ctrl+C precedence: copy a selection, else cancel, else quit only
         // with an empty draft. A draft is never destroyed by Ctrl+C.
         Key::CtrlC => {
+            if state.tool_busy() {
+                return cancel_tool(state);
+            }
             if let Some(selected) = state.composer.selected_text() {
                 vec![Effect::ClipboardWrite {
                     text: selected,
@@ -2344,7 +2837,13 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             }
         }
         Key::Esc => {
-            if state.chat_phase.is_active() {
+            if state.tool_busy() {
+                cancel_tool(state)
+            } else if state.tool_output.is_some() {
+                // Close the output panel; the draft is untouched.
+                state.tool_output = None;
+                Vec::new()
+            } else if state.chat_phase.is_active() {
                 cancel_active(state, CancelReason::Escape)
             } else if state.notice.is_some() {
                 // Dismiss the notification before touching the draft.
@@ -2364,11 +2863,10 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
         Key::Enter => {
             if !suggestions.is_empty() && !state.suggestions_dismissed {
                 let text = state.composer.text();
-                let selected = suggestions
-                    .get(state.slash_selected.min(suggestions.len() - 1))
-                    .map(|command| command.name)
-                    .unwrap_or("");
-                if text == selected {
+                // An exact command name always runs as typed, even when it is
+                // a prefix of a longer registered command (/search vs
+                // /search-code).
+                if commands::find(&text).is_some() {
                     state.composer.clear();
                     return execute_command(state, &text);
                 }
@@ -3517,8 +4015,11 @@ mod tests {
             app.composer.is_empty(),
             "the command is not typed into the composer"
         );
-        // The first registered command is /legacy.
-        assert!(matches!(&effects[0], Effect::ListLegacy { .. }));
+        // The first registered command is /project: it opens the info panel.
+        assert!(effects.is_empty());
+        let panel = app.tool_output.expect("the project panel opened");
+        assert!(panel.title.contains("project"));
+        assert!(panel.lines.iter().any(|line| line.contains("identity")));
     }
 
     #[test]
@@ -3727,7 +4228,8 @@ mod tests {
                 || app.screen != Screen::Chat
                 || app.sidebar_open
                 || app.preferences_open
-                || app.palette_open;
+                || app.palette_open
+                || app.tool_output.is_some();
             assert!(visible, "{} produced no visible outcome", command.name);
         }
     }
@@ -3797,5 +4299,263 @@ mod tests {
             },
         );
         assert!(app.active_session.is_none());
+    }
+
+    // ---- Project tools ----
+
+    fn temp_project(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("recall-app-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), b"fn main() {}\n").unwrap();
+        dir
+    }
+
+    fn trusted_state(dir: &std::path::Path) -> AppState {
+        let mut app = chat_state();
+        app.project_dir = dir.to_path_buf();
+        app.project_kind = Some(ProjectKind::Directory);
+        app.project_blocked = None;
+        app.project_access = ProjectAccess::Trusted;
+        app
+    }
+
+    fn run_tool_effect(effects: &[Effect]) -> (u64, ToolRequest) {
+        match effects {
+            [Effect::RunTool {
+                request_id,
+                request,
+            }] => (*request_id, request.clone()),
+            other => panic!("expected one RunTool effect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn project_tools_require_explicit_trust() {
+        let dir = temp_project("trust");
+        let mut app = chat_state();
+        app.project_dir = dir.clone();
+        app.project_kind = Some(ProjectKind::Directory);
+        let effects = send_message(&mut app, "/files");
+        assert!(effects.is_empty(), "no filesystem operation without trust");
+        assert!(app.tool_output.is_none());
+        assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Warning);
+        assert!(app.notice_text().unwrap().contains("not authorized"));
+
+        send_message(&mut app, "/project trust");
+        assert_eq!(app.project_access, ProjectAccess::Trusted);
+        let effects = send_message(&mut app, "/files src --depth 2");
+        let (request_id, request) = run_tool_effect(&effects);
+        assert_eq!(request.kind(), ToolKind::List);
+        assert!(app.tool_busy());
+        assert_eq!(app.tool_active, Some(request_id));
+        assert!(app.tool_output.as_ref().unwrap().running);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn blocked_locations_cannot_be_trusted() {
+        let mut app = chat_state();
+        app.project_blocked = Some(String::from("it is your home directory"));
+        send_message(&mut app, "/project trust");
+        assert_eq!(app.project_access, ProjectAccess::Untrusted);
+        assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Warning);
+    }
+
+    #[test]
+    fn project_panel_shows_identity_and_access() {
+        let mut app = chat_state();
+        app.project = String::from("myapp");
+        app.project_id = String::from("p-abc");
+        app.project_root = String::from("c:/work/myapp");
+        app.project_kind = Some(ProjectKind::Git);
+        send_message(&mut app, "/project");
+        let panel = app.tool_output.clone().expect("project panel");
+        let text = panel.lines.join("\n");
+        assert!(text.contains("myapp"));
+        assert!(text.contains("p-abc"));
+        assert!(text.contains("c:/work/myapp"));
+        assert!(text.contains("git root"));
+        assert!(text.contains("not authorized"));
+        assert!(text.contains("never enters the conversation"));
+        send_message(&mut app, "/project trust");
+        send_message(&mut app, "/project");
+        assert!(app
+            .tool_output
+            .as_ref()
+            .unwrap()
+            .lines
+            .join("\n")
+            .contains("authorized"));
+        send_message(&mut app, "/project untrust");
+        assert_eq!(app.project_access, ProjectAccess::Untrusted);
+    }
+
+    #[test]
+    fn tool_results_fill_the_panel_and_stale_events_are_dropped() {
+        let dir = temp_project("results");
+        let mut app = trusted_state(&dir);
+        let effects = send_message(&mut app, "/read src/main.rs");
+        let (request_id, request) = run_tool_effect(&effects);
+        // A late event for another operation changes nothing.
+        reduce(
+            &mut app,
+            AppEvent::ToolFinished {
+                request_id: request_id + 99,
+                outcome: Box::new(ToolOutcome::failed(
+                    request.operation_id(),
+                    "p-x",
+                    ToolKind::Read,
+                    crate::tools::ToolFailure::NotFound {
+                        path: String::from("late.txt"),
+                    },
+                )),
+            },
+        );
+        assert!(app.tool_busy(), "the stale event is dropped");
+        // The matching event fills the panel and clears the operation.
+        let workspace_id = app.project_id.clone();
+        reduce(
+            &mut app,
+            AppEvent::ToolFinished {
+                request_id,
+                outcome: Box::new(ToolOutcome::failed(
+                    request.operation_id(),
+                    workspace_id,
+                    ToolKind::Read,
+                    crate::tools::ToolFailure::NotFound {
+                        path: String::from("src/missing.rs"),
+                    },
+                )),
+            },
+        );
+        assert!(!app.tool_busy());
+        let panel = app.tool_output.as_ref().unwrap();
+        assert!(!panel.running);
+        assert_eq!(panel.status, Some(ToolStatus::Failed));
+        assert!(panel.lines[0].contains("does not exist"));
+        assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Error);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn escape_cancels_a_running_tool_and_late_results_stay_out() {
+        let dir = temp_project("cancel");
+        let mut app = trusted_state(&dir);
+        let (request_id, _request) = run_tool_effect(&send_message(&mut app, "/search-code main"));
+        let effects = reduce(&mut app, AppEvent::Key(Key::Esc));
+        assert_eq!(effects, vec![Effect::CancelTool { request_id }]);
+        assert!(!app.tool_busy());
+        let panel = app.tool_output.as_ref().unwrap();
+        assert_eq!(panel.status, Some(ToolStatus::Cancelled));
+        assert!(!panel.running);
+        reduce(
+            &mut app,
+            AppEvent::ToolFinished {
+                request_id,
+                outcome: Box::new(ToolOutcome::failed(
+                    "op-late",
+                    "p-x",
+                    ToolKind::Search,
+                    crate::tools::ToolFailure::Cancelled,
+                )),
+            },
+        );
+        assert!(app
+            .tool_output
+            .as_ref()
+            .unwrap()
+            .lines
+            .iter()
+            .any(|line| line.contains("cancellation")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn new_conversation_and_session_switch_wait_for_a_tool() {
+        let dir = temp_project("busy");
+        let mut app = trusted_state(&dir);
+        app.sessions = vec![stored(0, 0)];
+        send_message(&mut app, "/files");
+        assert!(app.tool_busy());
+        reduce(&mut app, AppEvent::Key(Key::CtrlN));
+        assert!(app.tool_busy(), "the tool is untouched");
+        assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Warning);
+        send_message(&mut app, "/new");
+        assert!(app.tool_busy());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn output_panel_scrolls_with_keys_and_wheel_and_closes() {
+        let mut app = chat_state();
+        app.tool_output = Some(OutputPanel::info(
+            "files",
+            (0..200).map(|index| format!("line {index}")).collect(),
+        ));
+        reduce(&mut app, AppEvent::Key(Key::Down));
+        assert_eq!(app.tool_output.as_ref().unwrap().scroll, 1);
+        reduce(&mut app, AppEvent::Key(Key::PageDown));
+        assert_eq!(app.tool_output.as_ref().unwrap().scroll, 11);
+        reduce(&mut app, AppEvent::Key(Key::End));
+        assert_eq!(
+            app.tool_output.as_ref().unwrap().scroll,
+            app.output_max_scroll()
+        );
+        reduce(&mut app, AppEvent::Key(Key::Home));
+        assert_eq!(app.tool_output.as_ref().unwrap().scroll, 0);
+        reduce(
+            &mut app,
+            AppEvent::MouseScroll {
+                column: 5,
+                row: 5,
+                up: false,
+            },
+        );
+        assert_eq!(app.tool_output.as_ref().unwrap().scroll, 3);
+        reduce(&mut app, AppEvent::Key(Key::Esc));
+        assert!(app.tool_output.is_none(), "Escape closes the panel");
+    }
+
+    #[test]
+    fn tool_commands_never_send_a_model_request_or_touch_the_transcript() {
+        let dir = temp_project("no-model");
+        let mut app = trusted_state(&dir);
+        let before_transcript = app.transcript.len();
+        for command in ["/files", "/read src/main.rs", "/search-code main"] {
+            let effects = send_message(&mut app, command);
+            assert!(
+                effects
+                    .iter()
+                    .all(|effect| !matches!(effect, Effect::SendChat { .. })),
+                "{command} must not call the model"
+            );
+            assert!(matches!(effects[0], Effect::RunTool { .. }));
+            // Finish the operation so the next command can start.
+            let request_id = app.tool_active.unwrap();
+            reduce(
+                &mut app,
+                AppEvent::ToolFinished {
+                    request_id,
+                    outcome: Box::new(ToolOutcome::failed(
+                        "op",
+                        "p",
+                        ToolKind::List,
+                        crate::tools::ToolFailure::Cancelled,
+                    )),
+                },
+            );
+        }
+        assert_eq!(app.transcript.len(), before_transcript);
+        // The conversation search command keeps its own meaning.
+        send_message(&mut app, "/search needle");
+        assert!(app.sidebar_open);
+        assert_eq!(app.sidebar_mode, SidebarMode::Search);
+        assert_eq!(app.sidebar_search.text(), "needle");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
