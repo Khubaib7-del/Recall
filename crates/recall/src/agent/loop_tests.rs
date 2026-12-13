@@ -5,9 +5,11 @@ use super::capabilities::ProviderCapabilities;
 use super::consent::{ApprovalDecision, ApprovalGate, ProviderConsent, RunConsent};
 use super::context::AgentMessage;
 use super::decision::RawToolCall;
+use super::patch_review::PatchGate;
 use super::*;
 use crate::project::{ProjectAccess, ProjectWorkspace};
 use crate::provider::ProviderError;
+use crate::tools::edit::{PatchDecision, PatchReviewAnswer};
 use crate::tools::AuthorizedScope;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -91,6 +93,19 @@ fn list_call() -> RawToolCall {
     call(
         super::decision::LIST_TOOL,
         serde_json::json!({ "path": null, "depth": 2 }),
+    )
+}
+
+fn edit_call(path: &str, content: &str, expected: Option<&str>) -> RawToolCall {
+    call(
+        super::decision::PROPOSE_EDIT_TOOL,
+        serde_json::json!({
+            "patches": [{
+                "path": path,
+                "content": content,
+                "expected_sha256": expected,
+            }]
+        }),
     )
 }
 
@@ -256,11 +271,37 @@ impl Harness {
         }
     }
 
+    fn config(&self, limits: AgentLimits) -> AgentConfig {
+        AgentConfig {
+            run_id: String::from("run-test"),
+            question: question().to_string(),
+            workspace: WorkspaceSummary {
+                id: self.scope.workspace_id().to_string(),
+                name: String::from("demo"),
+                kind: String::from("directory"),
+            },
+            history: Vec::new(),
+            limits,
+        }
+    }
+
     async fn run_with(
         &self,
         transport: &ScriptedTransport,
         consent: ProviderConsent,
         approvals: Vec<ApprovalDecision>,
+        limits: AgentLimits,
+    ) -> (AgentOutcome, Vec<AgentEvent>) {
+        self.run_with_patches(transport, consent, approvals, Vec::new(), limits)
+            .await
+    }
+
+    async fn run_with_patches(
+        &self,
+        transport: &ScriptedTransport,
+        consent: ProviderConsent,
+        approvals: Vec<ApprovalDecision>,
+        patches: Vec<Vec<PatchDecision>>,
         limits: AgentLimits,
     ) -> (AgentOutcome, Vec<AgentEvent>) {
         let (mut events_tx, mut events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(2048);
@@ -271,17 +312,7 @@ impl Harness {
             }
             events
         });
-        let config = AgentConfig {
-            run_id: String::from("run-test"),
-            question: question().to_string(),
-            workspace: WorkspaceSummary {
-                id: self.scope.workspace_id().to_string(),
-                name: String::from("demo"),
-                kind: String::from("directory"),
-            },
-            history: Vec::new(),
-            limits,
-        };
+        let config = self.config(limits);
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(60),
             run_agent(
@@ -290,6 +321,7 @@ impl Harness {
                 Arc::clone(&self.scope),
                 consent,
                 ApprovalGate::Scripted(approvals.into()),
+                PatchGate::Scripted(patches.into()),
                 self.cancel_rx.clone(),
                 &mut events_tx,
             ),
@@ -1023,4 +1055,294 @@ async fn a_revoked_one_off_grant_is_not_authorized() {
     assert!(run.is_authorized());
     consent.revoke();
     assert!(!run.is_authorized());
+}
+
+// ---- Owner-approved edits ----
+
+/// A complete, self-contained responsive login page (inline CSS and JS). Used
+/// by the scripted acceptance test; the live acceptance run is the owner's.
+const LOGIN_PAGE: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in</title>
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; font-family: system-ui, sans-serif; background: #f4f1ec; }
+    main { width: min(22rem, 92vw); padding: 2rem; border-radius: 1rem; background: #fff; box-shadow: 0 1rem 3rem rgb(0 0 0 / 0.08); }
+    h1 { margin: 0 0 1rem; font-size: 1.4rem; }
+    label { display: block; margin: 0.75rem 0 0.25rem; font-size: 0.9rem; }
+    input { width: 100%; padding: 0.6rem 0.75rem; border: 1px solid #cfc8bd; border-radius: 0.5rem; font: inherit; }
+    button { width: 100%; margin-top: 1.25rem; padding: 0.7rem; border: 0; border-radius: 0.5rem; background: #1f6f4a; color: #fff; font: inherit; cursor: pointer; }
+    button:disabled { opacity: 0.6; cursor: progress; }
+    p[role="status"] { min-height: 1.2em; margin: 0.75rem 0 0; font-size: 0.85rem; color: #8a3b2e; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Welcome back</h1>
+    <form id="login">
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" autocomplete="email" required>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <button type="submit">Sign in</button>
+      <p role="status" aria-live="polite"></p>
+    </form>
+  </main>
+  <script>
+    const form = document.getElementById('login');
+    const status = form.querySelector('[role="status"]');
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const button = form.querySelector('button');
+      button.disabled = true;
+      status.textContent = '';
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        status.textContent = `Signed in as ${form.email.value}`;
+      } catch {
+        status.textContent = 'Sign in failed; try again.';
+      } finally {
+        button.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
+"#;
+
+/// Scripted end-to-end acceptance: the model proposes one self-contained
+/// login page, the owner sees the diff first, and the file exists only after
+/// the approval reaches the engine.
+#[tokio::test]
+async fn acceptance_a_login_page_is_created_only_after_owner_approval() {
+    let harness = Harness::new("acceptance-login");
+    let target = harness.dir.join("index.html");
+    assert!(!target.exists(), "empty project before the run");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![edit_call("index.html", LOGIN_PAGE, None)]),
+        ScriptedReply::Answer(String::from("Created index.html [E1].")),
+    ]);
+    let (patch_tx, patch_rx) = tokio::sync::oneshot::channel();
+    let (approval_tx, approval_rx) = tokio::sync::oneshot::channel();
+    let _keep_alive = approval_tx;
+    let (mut events_tx, mut events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
+    let cancel_rx = harness.cancel_rx.clone();
+    let scope = Arc::clone(&harness.scope);
+    let config = harness.config(limits());
+    let run = tokio::spawn(async move {
+        run_agent(
+            config,
+            &transport,
+            scope,
+            session_consent(),
+            ApprovalGate::Channel(approval_rx),
+            PatchGate::Channel(patch_rx),
+            cancel_rx,
+            &mut events_tx,
+        )
+        .await
+    });
+    let proposal_id = loop {
+        match events_rx.recv().await {
+            Some(AgentEvent::PatchReviewNeeded { request }) => {
+                break request.proposal_id().to_string()
+            }
+            Some(_) => {}
+            None => panic!("the run ended before the review"),
+        }
+    };
+    // While the owner reviews, the checkout is untouched.
+    assert!(!target.exists(), "nothing is written before approval");
+    patch_tx
+        .send(PatchReviewAnswer {
+            proposal_id,
+            decisions: vec![PatchDecision::Apply],
+        })
+        .unwrap();
+    let outcome = run.await.unwrap();
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    let written = std::fs::read_to_string(&target).unwrap();
+    assert_eq!(written, LOGIN_PAGE);
+    assert_eq!(
+        crate::sha256::sha256_hex(written.as_bytes()),
+        outcome.observations[0]
+            .outcome
+            .edit
+            .as_ref()
+            .unwrap()
+            .apply
+            .as_ref()
+            .unwrap()
+            .applied[0]
+            .digest
+    );
+}
+
+#[tokio::test]
+async fn an_approved_create_is_written_and_reported_as_evidence() {
+    let harness = Harness::new("edit-approved");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![edit_call(
+            "notes.md",
+            "# hello\n\nsecond line\n",
+            None,
+        )]),
+        ScriptedReply::Answer(String::from("Created notes.md [E1].")),
+    ]);
+    let (outcome, events) = harness
+        .run_with_patches(
+            &transport,
+            session_consent(),
+            Vec::new(),
+            vec![vec![PatchDecision::Apply]],
+            limits(),
+        )
+        .await;
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    assert_eq!(outcome.observations.len(), 1);
+    let edit = outcome.observations[0].outcome.edit.as_ref().unwrap();
+    let report = edit.apply.as_ref().unwrap();
+    assert!(report.is_success(), "{report:?}");
+    assert_eq!(report.applied.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(harness.dir.join("notes.md")).unwrap(),
+        "# hello\n\nsecond line\n"
+    );
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::PatchReviewNeeded { .. })));
+    // The model sees the outcome of its proposal, not the file contents.
+    let requests = transport.requests();
+    let tool_result = requests[1]
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            AgentMessage::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("one tool result");
+    assert!(tool_result.contains("applied"), "{tool_result}");
+    assert!(
+        !tool_result.contains("# hello"),
+        "no raw file content: {tool_result}"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_proposal_writes_nothing_and_the_model_is_told() {
+    let harness = Harness::new("edit-rejected");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![edit_call("notes.md", "content\n", None)]),
+        ScriptedReply::Answer(String::from("The user rejected the change.")),
+    ]);
+    let (outcome, _events) = harness
+        .run_with_patches(
+            &transport,
+            session_consent(),
+            Vec::new(),
+            vec![vec![PatchDecision::Reject]],
+            limits(),
+        )
+        .await;
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    assert!(!harness.dir.join("notes.md").exists());
+    let report = outcome.observations[0]
+        .outcome
+        .edit
+        .as_ref()
+        .unwrap()
+        .apply
+        .as_ref()
+        .unwrap();
+    assert_eq!(report.rejected, vec![String::from("notes.md")]);
+    let requests = transport.requests();
+    assert!(requests[1].messages.iter().any(|message| matches!(
+        message,
+        AgentMessage::ToolResult { content, .. } if content.contains("rejected")
+    )));
+}
+
+#[tokio::test]
+async fn a_multi_patch_proposal_applies_only_the_approved_patches() {
+    let harness = Harness::new("edit-mixed");
+    let batch = call(
+        super::decision::PROPOSE_EDIT_TOOL,
+        serde_json::json!({
+            "patches": [
+                { "path": "keep.txt", "content": "keep\n", "expected_sha256": null },
+                { "path": "skip.txt", "content": "skip\n", "expected_sha256": null }
+            ]
+        }),
+    );
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![batch]),
+        ScriptedReply::Answer(String::from("One applied, one rejected [E1].")),
+    ]);
+    let (outcome, _events) = harness
+        .run_with_patches(
+            &transport,
+            session_consent(),
+            Vec::new(),
+            vec![vec![PatchDecision::Apply, PatchDecision::Reject]],
+            limits(),
+        )
+        .await;
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    assert!(harness.dir.join("keep.txt").exists());
+    assert!(!harness.dir.join("skip.txt").exists());
+}
+
+#[tokio::test]
+async fn cancelling_while_review_is_pending_writes_nothing_and_drops_a_late_answer() {
+    let harness = Harness::new("edit-cancel-review");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![edit_call("late.txt", "late\n", None)]),
+        ScriptedReply::Answer(String::from("never reached")),
+    ]);
+    let (patch_tx, patch_rx) = tokio::sync::oneshot::channel();
+    let (approval_tx, approval_rx) = tokio::sync::oneshot::channel();
+    // Consent is session-granted, so the approval gate is never asked.
+    let _keep_alive = approval_tx;
+    let (mut events_tx, mut events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
+    let cancel_rx = harness.cancel_rx.clone();
+    let scope = Arc::clone(&harness.scope);
+    let config = harness.config(limits());
+    let run = tokio::spawn(async move {
+        run_agent(
+            config,
+            &transport,
+            scope,
+            session_consent(),
+            ApprovalGate::Channel(approval_rx),
+            PatchGate::Channel(patch_rx),
+            cancel_rx,
+            &mut events_tx,
+        )
+        .await
+    });
+    // Wait until the proposal is on screen, then cancel the run.
+    loop {
+        match events_rx.recv().await {
+            Some(AgentEvent::PatchReviewNeeded { .. }) => break,
+            Some(_) => {}
+            None => panic!("the run ended before the review"),
+        }
+    }
+    harness.cancel_tx.send(true).unwrap();
+    let outcome = run.await.unwrap();
+    assert_eq!(outcome.stop, AgentStopReason::Cancelled);
+    assert!(
+        !harness.dir.join("late.txt").exists(),
+        "nothing was written"
+    );
+    // A late answer has no receiver left; it can never reach the engine.
+    let late = PatchReviewAnswer {
+        proposal_id: String::from("patch-late"),
+        decisions: vec![PatchDecision::Apply],
+    };
+    assert!(patch_tx.send(late).is_err());
 }

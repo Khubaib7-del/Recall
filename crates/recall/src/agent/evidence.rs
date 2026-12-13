@@ -43,6 +43,20 @@ impl Observation {
 
     /// Compact source reference, e.g. `read src/lib.rs:1-30`.
     pub fn reference(&self) -> String {
+        if let Some(edit) = &self.outcome.edit {
+            let first = edit
+                .proposal
+                .patches
+                .first()
+                .map(|patch| patch.path.as_str())
+                .unwrap_or(".");
+            let more = edit.proposal.patch_count().saturating_sub(1);
+            return if more > 0 {
+                format!("edit {first} +{more} more")
+            } else {
+                format!("edit {first}")
+            };
+        }
         match (&self.outcome.read, &self.outcome.search, &self.outcome.list) {
             (Some(read), _, _) => {
                 let span = read
@@ -69,14 +83,21 @@ impl Observation {
 
     /// Compact one-line label for the terminal activity group.
     pub fn activity_label(&self) -> String {
-        let detail = match (&self.outcome.read, &self.outcome.search, &self.outcome.list) {
-            (Some(read), _, _) => read
-                .returned
-                .map(|span| format!("{}:{}-{}", read.path, span.start, span.end))
-                .unwrap_or_else(|| read.path.clone()),
-            (_, Some(search), _) => format!("{} match(es)", search.matches.len()),
-            (_, _, Some(list)) => format!("{} entries", list.entries.len()),
-            _ => self.outcome.status.label().to_string(),
+        let detail = if let Some(edit) = &self.outcome.edit {
+            match &edit.apply {
+                Some(apply) => format!("{} · {}", edit.proposal.patch_count(), apply.summary()),
+                None => format!("{} patch(es) · not applied", edit.proposal.patch_count()),
+            }
+        } else {
+            match (&self.outcome.read, &self.outcome.search, &self.outcome.list) {
+                (Some(read), _, _) => read
+                    .returned
+                    .map(|span| format!("{}:{}-{}", read.path, span.start, span.end))
+                    .unwrap_or_else(|| read.path.clone()),
+                (_, Some(search), _) => format!("{} match(es)", search.matches.len()),
+                (_, _, Some(list)) => format!("{} entries", list.entries.len()),
+                _ => self.outcome.status.label().to_string(),
+            }
         };
         let marker = if self.is_success() { "✓" } else { "✗" };
         format!(
@@ -113,6 +134,13 @@ impl Observation {
                     .map(|value| value.to_string())
                     .unwrap_or_else(|| String::from("-"))
             ));
+        }
+        if let Some(edit) = &self.outcome.edit {
+            header.push_str(&format!(" · proposal {}", edit.proposal.proposal_id));
+            match &edit.apply {
+                Some(apply) => header.push_str(&format!(" · {}", apply.summary())),
+                None => header.push_str(" · not applied"),
+            }
         }
         if self.outcome.stats.truncated {
             header.push_str(" · output truncated");
@@ -282,6 +310,7 @@ mod tests {
             }),
             read: None,
             search: None,
+            edit: None,
             stats: Default::default(),
         }
     }

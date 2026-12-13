@@ -6,10 +6,12 @@
 //! the same application layer reusable by the desktop client later.
 
 use crate::agent::consent::{ApprovalDecision, ApprovalRequest, ProviderConsent};
+use crate::agent::patch_review::PatchReviewRequest;
 use crate::agent::{AgentEvent, AgentOutcome, AgentStopReason};
 use crate::auth::Secret;
 use crate::project::{ProjectAccess, ProjectKind};
 use crate::provider::Usage;
+use crate::tools::edit::{DiffLineKind, PatchDecision, PatchReviewAnswer};
 use crate::tools::{
     ListArgs, ReadArgs, SearchArgs, ToolKind, ToolOutcome, ToolRequest, ToolStatus,
 };
@@ -251,6 +253,125 @@ impl ApprovalPrompt {
         layout::approval_content_lines(&self.request, inner_width)
             .len()
             .saturating_sub(rows)
+    }
+}
+
+/// The per-patch review of a prepared edit proposal. Nothing is written until
+/// the decisions are confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchReviewPrompt {
+    pub request_id: u64,
+    pub request: PatchReviewRequest,
+    /// One decision per patch; `None` is still undecided.
+    pub decisions: Vec<Option<PatchDecision>>,
+    /// The patch the keyboard acts on.
+    pub selected: usize,
+    /// First visible display line.
+    pub scroll: usize,
+}
+
+/// One line of the patch review surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchDisplayLine {
+    /// Index of the patch this line belongs to.
+    pub patch: usize,
+    pub kind: PatchDisplayKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchDisplayKind {
+    Section,
+    Hunk,
+    Context,
+    Added,
+    Removed,
+    Note,
+}
+
+impl PatchReviewPrompt {
+    pub fn new(request_id: u64, request: PatchReviewRequest) -> Self {
+        let count = request.proposal.patch_count();
+        Self {
+            request_id,
+            request,
+            decisions: vec![None; count],
+            selected: 0,
+            scroll: 0,
+        }
+    }
+
+    pub fn proposal_id(&self) -> &str {
+        self.request.proposal_id()
+    }
+
+    pub fn patch_count(&self) -> usize {
+        self.decisions.len()
+    }
+
+    pub fn decision_label(&self, index: usize) -> &'static str {
+        match self.decisions.get(index).copied().flatten() {
+            Some(PatchDecision::Apply) => "APPLY",
+            Some(PatchDecision::Reject) => "REJECT",
+            None => "pending",
+        }
+    }
+
+    /// Whether every patch has a decision.
+    pub fn is_complete(&self) -> bool {
+        self.decisions.iter().all(Option::is_some)
+    }
+
+    pub fn approve_all(&mut self) {
+        self.decisions.fill(Some(PatchDecision::Apply));
+    }
+
+    pub fn reject_all(&mut self) {
+        self.decisions.fill(Some(PatchDecision::Reject));
+    }
+
+    /// Everything the overlay shows, in order. Pure: the renderer only styles
+    /// these lines.
+    pub fn display_lines(&self) -> Vec<PatchDisplayLine> {
+        let mut lines = Vec::new();
+        for (index, patch) in self.request.proposal.patches.iter().enumerate() {
+            lines.push(PatchDisplayLine {
+                patch: index,
+                kind: PatchDisplayKind::Section,
+                text: format!(
+                    "[{}] {} · {} · +{}/-{} · {} · {}",
+                    index + 1,
+                    patch.path,
+                    patch.kind.label(),
+                    patch.added_lines,
+                    patch.removed_lines,
+                    crate::tools::human_bytes(patch.new_bytes),
+                    self.decision_label(index),
+                ),
+            });
+            for line in &patch.diff {
+                let kind = match line.kind {
+                    DiffLineKind::File => continue,
+                    DiffLineKind::Hunk => PatchDisplayKind::Hunk,
+                    DiffLineKind::Context => PatchDisplayKind::Context,
+                    DiffLineKind::Added => PatchDisplayKind::Added,
+                    DiffLineKind::Removed => PatchDisplayKind::Removed,
+                    DiffLineKind::Note => PatchDisplayKind::Note,
+                };
+                lines.push(PatchDisplayLine {
+                    patch: index,
+                    kind,
+                    text: line.text.clone(),
+                });
+            }
+        }
+        lines
+    }
+
+    /// Largest useful scroll offset for a terminal size.
+    pub fn max_scroll(&self, width: u16, height: u16) -> usize {
+        let rows = layout::patch_visible_rows(width, height);
+        self.display_lines().len().saturating_sub(rows)
     }
 }
 
@@ -604,6 +725,11 @@ pub enum Effect {
         request_id: u64,
         decision: ApprovalDecision,
     },
+    /// Answer the pending patch review with decisions bound to its proposal.
+    ResolvePatchReview {
+        request_id: u64,
+        answer: PatchReviewAnswer,
+    },
     /// Enumerate one directory for the folder picker (user-directed, not
     /// model-authorized inspection).
     ListDirectory {
@@ -847,6 +973,8 @@ pub struct AppState {
     pub agent_answer_open: bool,
     /// Pending provider-consent prompt.
     pub approval: Option<ApprovalPrompt>,
+    /// Pending per-patch review of an edit proposal.
+    pub patch_review: Option<PatchReviewPrompt>,
     /// Evidence references from the last completed agent run, in order.
     pub last_agent_evidence: Vec<String>,
     /// Last reported engine state of the active run, for the status line.
@@ -1184,6 +1312,7 @@ impl AppState {
             agent_active: None,
             agent_answer_open: false,
             approval: None,
+            patch_review: None,
             last_agent_evidence: Vec::new(),
             agent_state: None,
             agent_started_ms: None,
@@ -1578,6 +1707,11 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     Vec::new()
                 }
                 Screen::Chat => {
+                    if state.patch_review.is_some() {
+                        // The review is modal for the keyboard; clicks never
+                        // reach the conversation underneath it.
+                        return Vec::new();
+                    }
                     if state.approval.is_some() {
                         // The consent prompt is modal: only its options react.
                         let rects = match &state.approval {
@@ -2034,6 +2168,7 @@ pub fn switch_workspace(
     state.agent_active = None;
     state.agent_answer_open = false;
     state.approval = None;
+    state.patch_review = None;
     state.agent_state = None;
     state.agent_started_ms = None;
     state.agent_usage = crate::provider::UsageAccumulator::default();
@@ -2791,6 +2926,16 @@ fn output_panel_scroll_key(state: &mut AppState, key: Key) -> Option<Vec<Effect>
 /// everything else scrolls the transcript.
 fn route_wheel(state: &mut AppState, column: u16, row: u16, up: bool) {
     let (width, height) = (state.width, state.height);
+    if let Some(prompt) = &mut state.patch_review {
+        // The review panel scrolls; nothing under it moves.
+        let max = prompt.max_scroll(width, height);
+        prompt.scroll = if up {
+            prompt.scroll.saturating_sub(3)
+        } else {
+            (prompt.scroll + 3).min(max)
+        };
+        return;
+    }
     if let Some(prompt) = &mut state.approval {
         // A long permission text scrolls; the options never move.
         let max = prompt.max_scroll(width, height);
@@ -4275,6 +4420,121 @@ fn resolve_approval(state: &mut AppState, decision: ApprovalDecision) -> Vec<Eff
     }]
 }
 
+fn patch_review_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    let Some(mut prompt) = state.patch_review.clone() else {
+        return Vec::new();
+    };
+    let last = prompt.patch_count().saturating_sub(1);
+    match key {
+        Key::Esc => {
+            prompt.reject_all();
+            state.patch_review = Some(prompt);
+            resolve_patch_review(state)
+        }
+        Key::CtrlC => {
+            state.patch_review = None;
+            cancel_active(state, CancelReason::CtrlC)
+        }
+        Key::Enter => {
+            // Undecided patches are rejected; only explicit approval applies.
+            for decision in &mut prompt.decisions {
+                if decision.is_none() {
+                    *decision = Some(PatchDecision::Reject);
+                }
+            }
+            state.patch_review = Some(prompt);
+            resolve_patch_review(state)
+        }
+        Key::Up | Key::BackTab => {
+            prompt.selected = prompt.selected.saturating_sub(1);
+            state.patch_review = Some(prompt);
+            Vec::new()
+        }
+        Key::Down | Key::Tab => {
+            prompt.selected = (prompt.selected + 1).min(last);
+            state.patch_review = Some(prompt);
+            Vec::new()
+        }
+        Key::Char('y') => {
+            if let Some(decision) = prompt.decisions.get_mut(prompt.selected) {
+                *decision = Some(PatchDecision::Apply);
+            }
+            prompt.selected = (prompt.selected + 1).min(last);
+            state.patch_review = Some(prompt);
+            Vec::new()
+        }
+        Key::Char('n') => {
+            if let Some(decision) = prompt.decisions.get_mut(prompt.selected) {
+                *decision = Some(PatchDecision::Reject);
+            }
+            prompt.selected = (prompt.selected + 1).min(last);
+            state.patch_review = Some(prompt);
+            Vec::new()
+        }
+        Key::Char('a') => {
+            prompt.approve_all();
+            state.patch_review = Some(prompt);
+            Vec::new()
+        }
+        Key::Char('r') => {
+            prompt.reject_all();
+            state.patch_review = Some(prompt);
+            Vec::new()
+        }
+        Key::PageUp => {
+            prompt.scroll = prompt.scroll.saturating_sub(10);
+            state.patch_review = Some(prompt);
+            Vec::new()
+        }
+        Key::PageDown => {
+            let max = prompt.max_scroll(state.width, state.height);
+            prompt.scroll = (prompt.scroll + 10).min(max);
+            state.patch_review = Some(prompt);
+            Vec::new()
+        }
+        Key::Home => {
+            prompt.scroll = 0;
+            state.patch_review = Some(prompt);
+            Vec::new()
+        }
+        Key::End => {
+            prompt.scroll = prompt.max_scroll(state.width, state.height);
+            state.patch_review = Some(prompt);
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn resolve_patch_review(state: &mut AppState) -> Vec<Effect> {
+    let Some(prompt) = state.patch_review.take() else {
+        return Vec::new();
+    };
+    let decisions: Vec<PatchDecision> = prompt
+        .decisions
+        .iter()
+        .map(|decision| decision.unwrap_or(PatchDecision::Reject))
+        .collect();
+    let approved = decisions
+        .iter()
+        .filter(|decision| **decision == PatchDecision::Apply)
+        .count();
+    state.notify(
+        NoticeKind::Info,
+        format!(
+            "Patch review: {approved} approved, {} rejected.",
+            decisions.len().saturating_sub(approved)
+        ),
+    );
+    vec![Effect::ResolvePatchReview {
+        request_id: prompt.request_id,
+        answer: PatchReviewAnswer {
+            proposal_id: prompt.proposal_id().to_string(),
+            decisions,
+        },
+    }]
+}
+
 fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<Effect> {
     // Late events from a cancelled or replaced run change nothing.
     if state.agent_active != Some(request_id) {
@@ -4378,6 +4638,12 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
             });
             Vec::new()
         }
+        AgentEvent::PatchReviewNeeded { request } => {
+            state.agent_answer_open = false;
+            state.agent_state = Some(crate::agent::AgentState::AwaitingPatchReview);
+            state.patch_review = Some(PatchReviewPrompt::new(request_id, *request));
+            Vec::new()
+        }
         AgentEvent::Usage(usage) => {
             // One add per provider response; the engine never re-sends the
             // same response's usage, so this cannot double count.
@@ -4392,6 +4658,7 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
 fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -> Vec<Effect> {
     state.agent_active = None;
     state.approval = None;
+    state.patch_review = None;
     state.agent_answer_open = false;
     state.agent_state = Some(outcome.state);
     state.agent_started_ms = None;
@@ -4575,6 +4842,9 @@ fn cancel_active(state: &mut AppState, reason: CancelReason) -> Vec<Effect> {
     let Some(request_id) = state.chat_phase.request_id() else {
         return Vec::new();
     };
+    // An open review belongs to the run being cancelled; close it and let the
+    // engine's gate resolve as a rejection.
+    state.patch_review = None;
     state.chat_phase = ChatPhase::Cancelled { request_id, reason };
     // Only the entry this request owns: an earlier completed answer keeps its
     // state no matter where it sits in the transcript.
@@ -4766,6 +5036,9 @@ fn palette_key(state: &mut AppState, key: Key) -> Vec<Effect> {
 }
 
 fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    if state.patch_review.is_some() {
+        return patch_review_key(state, key);
+    }
     if state.approval.is_some() {
         return approval_key(state, key);
     }
@@ -6710,6 +6983,119 @@ mod tests {
     }
 
     #[test]
+    fn patch_review_is_modal_and_binds_decisions_to_the_proposal() {
+        let mut app = agent_state(11);
+        let request =
+            PatchReviewRequest::new("demo", crate::tools::edit::sample_proposal("app-review"));
+        let proposal_id = request.proposal.proposal_id.clone();
+        feed_agent(
+            &mut app,
+            11,
+            AgentEvent::PatchReviewNeeded {
+                request: Box::new(request),
+            },
+        );
+        assert!(app.patch_review.is_some());
+        // Ordinary typing cannot reach the composer while the review is open.
+        let before = app.composer.text();
+        reduce(&mut app, AppEvent::Key(Key::Char('x')));
+        assert_eq!(app.composer.text(), before);
+        // y applies the first patch and moves to the second; n rejects it.
+        reduce(&mut app, AppEvent::Key(Key::Char('y')));
+        assert_eq!(app.patch_review.as_ref().unwrap().selected, 1);
+        assert_eq!(
+            app.patch_review.as_ref().unwrap().decision_label(0),
+            "APPLY"
+        );
+        reduce(&mut app, AppEvent::Key(Key::Char('n')));
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        match &effects[0] {
+            Effect::ResolvePatchReview { request_id, answer } => {
+                assert_eq!(*request_id, 11);
+                assert_eq!(answer.proposal_id, proposal_id);
+                assert_eq!(
+                    answer.decisions,
+                    vec![PatchDecision::Apply, PatchDecision::Reject]
+                );
+            }
+            other => panic!("expected a review resolution, got {other:?}"),
+        }
+        assert!(app.patch_review.is_none());
+    }
+
+    #[test]
+    fn undecided_patches_are_rejected_on_confirm_and_escape_rejects_all() {
+        let mut app = agent_state(12);
+        feed_agent(
+            &mut app,
+            12,
+            AgentEvent::PatchReviewNeeded {
+                request: Box::new(PatchReviewRequest::new(
+                    "demo",
+                    crate::tools::edit::sample_proposal("app-undecided"),
+                )),
+            },
+        );
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        match &effects[0] {
+            Effect::ResolvePatchReview { answer, .. } => {
+                assert_eq!(
+                    answer.decisions,
+                    vec![PatchDecision::Reject, PatchDecision::Reject]
+                );
+            }
+            other => panic!("expected a review resolution, got {other:?}"),
+        }
+
+        feed_agent(
+            &mut app,
+            12,
+            AgentEvent::PatchReviewNeeded {
+                request: Box::new(PatchReviewRequest::new(
+                    "demo",
+                    crate::tools::edit::sample_proposal("app-escape"),
+                )),
+            },
+        );
+        reduce(&mut app, AppEvent::Key(Key::Char('a')));
+        assert_eq!(
+            app.patch_review.as_ref().unwrap().decision_label(0),
+            "APPLY"
+        );
+        let effects = reduce(&mut app, AppEvent::Key(Key::Esc));
+        match &effects[0] {
+            Effect::ResolvePatchReview { answer, .. } => {
+                assert_eq!(
+                    answer.decisions,
+                    vec![PatchDecision::Reject, PatchDecision::Reject]
+                );
+            }
+            other => panic!("expected a review resolution, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_patch_review_event_for_a_finished_run_is_dropped() {
+        let mut app = agent_state(13);
+        feed_agent(
+            &mut app,
+            13,
+            AgentEvent::Finished(Box::new(answer_outcome("done"))),
+        );
+        feed_agent(
+            &mut app,
+            13,
+            AgentEvent::PatchReviewNeeded {
+                request: Box::new(PatchReviewRequest::new(
+                    "demo",
+                    crate::tools::edit::sample_proposal("app-late"),
+                )),
+            },
+        );
+        assert!(app.patch_review.is_none(), "late proposals are dropped");
+    }
+
+    #[test]
     fn agent_events_build_one_activity_group_and_stream_the_answer() {
         let mut app = agent_state(7);
         feed_agent(
@@ -7113,6 +7499,7 @@ mod tests {
             }),
             read: None,
             search: None,
+            edit: None,
             stats: Default::default(),
         }
     }
@@ -7150,6 +7537,7 @@ mod tests {
                 revision: SourceRevision::new(12, None),
             }),
             search: None,
+            edit: None,
             stats: Default::default(),
         }
     }

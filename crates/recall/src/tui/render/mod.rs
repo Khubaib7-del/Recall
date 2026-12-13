@@ -10,6 +10,7 @@ mod launch;
 pub mod notice;
 mod offline;
 pub mod output;
+pub mod patch;
 pub mod picker;
 pub mod popup;
 pub mod preferences;
@@ -58,6 +59,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut chat
             preferences::draw(frame, state, theme, area);
             output::draw(frame, state, theme, area);
             approval::draw(frame, state, theme, area);
+            patch::draw(frame, state, theme, area);
         }
     }
 }

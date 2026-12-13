@@ -77,6 +77,24 @@ the owner approved. Treat a workspace as data you are willing to share before
 approving, and report any case where excluded content, credentials or content
 from outside the workspace reaches an outgoing request.
 
+### File edits
+
+The agent can propose creating or replacing files, but it cannot write them.
+A proposal is prepared read-only and staged in a disposable copy; the exact
+diff is reviewed in the terminal and each patch is approved or rejected
+individually. Before writing an approved patch, the engine re-checks the
+workspace identity, the canonical path, the exclusion policy, symlink aliases,
+overwrite rules and the base SHA-256 bound at review time, and it verifies the
+written digest afterwards. A failure rolls back the patches already written by
+the same proposal, and a rollback never overwrites a concurrent change. Edits
+are limited to UTF-8 text files whose parent directory already exists; there is
+no shell, compiler or test execution in this capability.
+
+Report any way to write a file without an explicit approval, to write bytes
+that differ from the approved digest, to reach an excluded path, to escape the
+workspace, to bypass the overwrite rule, or to make rollback destroy someone
+else's change.
+
 ### Workspace references and navigation
 
 Recent projects keep only the workspace identity, display name, root and last-seen time in the local

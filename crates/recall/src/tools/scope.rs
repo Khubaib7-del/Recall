@@ -143,6 +143,98 @@ impl AuthorizedScope {
             .map_err(|error| self.classify(relative, error))
     }
 
+    /// Refuse a path the exclusion policy covers. Public so the edit module
+    /// can check a path before it exists and again after resolution.
+    pub fn check_not_excluded(&self, relative: &Path) -> Result<(), ToolFailure> {
+        self.refuse_excluded(relative)
+    }
+
+    /// Metadata of a workspace-relative path without following a final
+    /// symlink. `None` when nothing exists there.
+    pub fn entry_metadata(
+        &self,
+        relative: &Path,
+    ) -> Result<Option<cap_std::fs::Metadata>, ToolFailure> {
+        self.refuse_excluded(relative)?;
+        match self.dir.symlink_metadata(relative) {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(self.classify(relative, error)),
+        }
+    }
+
+    /// Create a brand-new regular file. Fails if anything already exists at
+    /// the path, so a create can never overwrite.
+    pub fn create_file_new(&self, relative: &Path) -> Result<cap_std::fs::File, ToolFailure> {
+        self.refuse_excluded(relative)?;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let file = self
+            .dir
+            .open_with(relative, &options)
+            .map_err(|error| self.classify(relative, error))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| self.classify(relative, error))?;
+        if !metadata.is_file() {
+            return Err(ToolFailure::NotAFile {
+                path: relative_display(relative),
+            });
+        }
+        Ok(file)
+    }
+
+    /// Open an existing regular file for writing, without truncating it until
+    /// the caller decides to. The type check uses the opened handle.
+    pub fn open_file_for_write(
+        &self,
+        relative: &Path,
+    ) -> Result<(cap_std::fs::File, cap_std::fs::Metadata), ToolFailure> {
+        self.refuse_excluded(relative)?;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.write(true);
+        let file = self
+            .dir
+            .open_with(relative, &options)
+            .map_err(|error| self.classify(relative, error))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| self.classify(relative, error))?;
+        if !metadata.is_file() {
+            return Err(ToolFailure::NotAFile {
+                path: relative_display(relative),
+            });
+        }
+        Ok((file, metadata))
+    }
+
+    /// Rename one entry inside the scope. Both paths are exclusion-checked.
+    pub fn rename_within(&self, from: &Path, to: &Path) -> Result<(), ToolFailure> {
+        self.refuse_excluded(from)?;
+        self.refuse_excluded(to)?;
+        self.dir
+            .rename(from, &self.dir, to)
+            .map_err(|error| self.classify(from, error))
+    }
+
+    /// Remove a regular file inside the scope. Directories, symlinks and
+    /// excluded paths are refused.
+    pub fn remove_regular_file(&self, relative: &Path) -> Result<(), ToolFailure> {
+        self.refuse_excluded(relative)?;
+        let metadata = self
+            .dir
+            .symlink_metadata(relative)
+            .map_err(|error| self.classify(relative, error))?;
+        if !metadata.is_file() || metadata.is_symlink() {
+            return Err(ToolFailure::NotAFile {
+                path: relative_display(relative),
+            });
+        }
+        self.dir
+            .remove_file(relative)
+            .map_err(|error| self.classify(relative, error))
+    }
+
     fn refuse_excluded(&self, relative: &Path) -> Result<(), ToolFailure> {
         if let Some(kind) = self.exclusions.exclusion(relative) {
             return Err(ToolFailure::Excluded {

@@ -22,3 +22,4 @@ not rewritten later: a superseding decision gets a new number.
 | [0014](0014-agent-runtime-and-provider-data-authorization.md) | Agent runtime, provider decision protocol and provider-data authorization | Accepted |
 | [0015](0015-workspace-home-and-navigation.md) | Workspace home, switching and navigation | Accepted |
 | [0016](0016-agent-run-telemetry-and-consent.md) | Request-owned transcripts, run telemetry and consent presentation | Accepted |
+| [0017](0017-bounded-edit-proposals-and-owner-approval.md) | Bounded edit proposals, exact diff review and owner-approved application | Accepted |

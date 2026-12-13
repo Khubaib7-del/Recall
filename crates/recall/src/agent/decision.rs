@@ -6,13 +6,14 @@
 //! becomes a typed [`AgentToolCall`]. Nothing here knows a provider's wire
 //! format - adapters translate to and from these types.
 
-use crate::tools::{ListArgs, ReadArgs, SearchArgs};
+use crate::tools::{edit::EditArgs, ListArgs, ReadArgs, SearchArgs};
 use serde::Deserialize;
 
 /// Tool names exposed to models. Fixed by the engine, never by the model.
 pub const LIST_TOOL: &str = "list_project_files";
 pub const SEARCH_TOOL: &str = "search_project_source";
 pub const READ_TOOL: &str = "read_project_file";
+pub const PROPOSE_EDIT_TOOL: &str = "propose_file_edits";
 pub const CLARIFY_TOOL: &str = "ask_clarification";
 pub const INSUFFICIENT_TOOL: &str = "report_insufficient_evidence";
 
@@ -22,6 +23,8 @@ pub const MAX_CALLS_PER_TURN: usize = 3;
 pub const MAX_PATH_CHARS: usize = 1024;
 /// Longest accepted free-text argument.
 pub const MAX_TEXT_CHARS: usize = 8_000;
+/// Longest accepted proposed file content, in characters.
+pub const MAX_EDIT_CHARS: usize = 60_000;
 
 /// One tool definition in provider-neutral JSON Schema form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +83,31 @@ pub fn tool_catalog() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: PROPOSE_EDIT_TOOL,
+            description: "Propose creating or editing project files. Nothing is written until the user reviews the exact diff and approves each patch. Content is the complete new file text. For an existing file, expected_sha256 must be the whole-file digest from a prior read; for a new file it must be null.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "patches": {
+                        "type": "array",
+                        "description": "One to three file patches.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Workspace-relative file path." },
+                                "content": { "type": "string", "description": "Complete new file content." },
+                                "expected_sha256": { "type": ["string", "null"], "description": "Whole-file SHA-256 observed earlier, or null for a new file." }
+                            },
+                            "required": ["path", "content", "expected_sha256"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["patches"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
             name: CLARIFY_TOOL,
             description: "Ask the user one precise question instead of guessing. Ends the current run.",
             parameters: serde_json::json!({
@@ -108,8 +136,8 @@ pub fn tool_catalog() -> Vec<ToolSpec> {
 
 /// Native tool names only (the control tools are also functions, so this is
 /// the whole catalog minus nothing; kept for clarity at call sites).
-pub fn project_tool_names() -> [&'static str; 3] {
-    [LIST_TOOL, SEARCH_TOOL, READ_TOOL]
+pub fn project_tool_names() -> [&'static str; 4] {
+    [LIST_TOOL, SEARCH_TOOL, READ_TOOL, PROPOSE_EDIT_TOOL]
 }
 
 /// One raw tool call exactly as the model produced it. The arguments string
@@ -127,6 +155,7 @@ pub enum AgentToolCall {
     List(ListArgs),
     Search(SearchArgs),
     Read(ReadArgs),
+    ProposeEdits(EditArgs),
     Clarify { question: String },
     Insufficient { summary: String },
 }
@@ -137,6 +166,7 @@ impl AgentToolCall {
             AgentToolCall::List(_) => LIST_TOOL,
             AgentToolCall::Search(_) => SEARCH_TOOL,
             AgentToolCall::Read(_) => READ_TOOL,
+            AgentToolCall::ProposeEdits(_) => PROPOSE_EDIT_TOOL,
             AgentToolCall::Clarify { .. } => CLARIFY_TOOL,
             AgentToolCall::Insufficient { .. } => INSUFFICIENT_TOOL,
         }
@@ -160,6 +190,7 @@ impl AgentToolCall {
                 (Some(start), Some(end)) => format!("reading {}:{start}-{end}", args.path),
                 _ => format!("reading {}", args.path),
             },
+            AgentToolCall::ProposeEdits(args) => args.summary(),
             AgentToolCall::Clarify { .. } => String::from("asking a clarifying question"),
             AgentToolCall::Insufficient { .. } => String::from("reporting insufficient evidence"),
         }
@@ -189,6 +220,18 @@ impl AgentToolCall {
                 args.start_line.map(|v| v.to_string()).unwrap_or_default(),
                 args.end_line.map(|v| v.to_string()).unwrap_or_default()
             ),
+            AgentToolCall::ProposeEdits(args) => {
+                let mut key = String::from("edit");
+                for patch in &args.patches {
+                    key.push_str(&format!(
+                        "|{}|{}|{}",
+                        patch.path,
+                        patch.expected_sha256.as_deref().unwrap_or(""),
+                        crate::sha256::sha256_hex(patch.content.as_bytes())
+                    ));
+                }
+                key
+            }
             AgentToolCall::Clarify { question } => format!("clarify|{question}"),
             AgentToolCall::Insufficient { summary } => format!("insufficient|{summary}"),
         }
@@ -200,6 +243,7 @@ impl AgentToolCall {
             AgentToolCall::List(_) => Some(crate::tools::ToolKind::List),
             AgentToolCall::Search(_) => Some(crate::tools::ToolKind::Search),
             AgentToolCall::Read(_) => Some(crate::tools::ToolKind::Read),
+            AgentToolCall::ProposeEdits(_) => Some(crate::tools::ToolKind::Edit),
             AgentToolCall::Clarify { .. } | AgentToolCall::Insufficient { .. } => None,
         }
     }
@@ -223,6 +267,12 @@ impl AgentToolCall {
                 args.clone(),
                 ToolLimits::reading(),
             )),
+            AgentToolCall::ProposeEdits(args) => Some(crate::tools::ToolRequest::edit(
+                operation_id,
+                args.clone(),
+                ToolLimits::editing(),
+                crate::tools::edit::EditLimits::defaults(),
+            )),
             _ => None,
         }
     }
@@ -245,8 +295,8 @@ impl std::fmt::Display for DecisionError {
             DecisionError::UnknownTool(name) => write!(
                 f,
                 "unknown tool {name:?}; available tools are list_project_files, \
-                 search_project_source, read_project_file, ask_clarification, \
-                 report_insufficient_evidence"
+                 search_project_source, read_project_file, propose_file_edits, \
+                 ask_clarification, report_insufficient_evidence"
             ),
             DecisionError::InvalidArguments { tool, message } => {
                 write!(f, "invalid arguments for {tool}: {message}")
@@ -297,6 +347,20 @@ struct ReadCall {
     path: String,
     start_line: Option<usize>,
     end_line: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditCall {
+    patches: Vec<EditPatchCall>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditPatchCall {
+    path: String,
+    content: String,
+    expected_sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -411,6 +475,63 @@ fn validate_one(call: &RawToolCall) -> Result<AgentToolCall, DecisionError> {
                 start_line: parsed.start_line,
                 end_line: parsed.end_line,
             }))
+        }
+        PROPOSE_EDIT_TOOL => {
+            let parsed: EditCall =
+                typed(value).map_err(|error| DecisionError::InvalidArguments {
+                    tool: name.to_string(),
+                    message: error.to_string(),
+                })?;
+            if parsed.patches.is_empty() {
+                return Err(DecisionError::InvalidArguments {
+                    tool: name.to_string(),
+                    message: String::from("at least one patch is required"),
+                });
+            }
+            if parsed.patches.len() > crate::tools::edit::MAX_PATCHES_PER_PROPOSAL {
+                return Err(DecisionError::InvalidArguments {
+                    tool: name.to_string(),
+                    message: format!(
+                        "{} patches; at most {} are accepted",
+                        parsed.patches.len(),
+                        crate::tools::edit::MAX_PATCHES_PER_PROPOSAL
+                    ),
+                });
+            }
+            let mut patches = Vec::with_capacity(parsed.patches.len());
+            for patch in parsed.patches {
+                check_path(Some(&patch.path))?;
+                if patch.content.chars().count() > MAX_EDIT_CHARS {
+                    return Err(DecisionError::InvalidArguments {
+                        tool: name.to_string(),
+                        message: format!(
+                            "content for {:?} is longer than {MAX_EDIT_CHARS} characters",
+                            patch.path
+                        ),
+                    });
+                }
+                if let Some(digest) = &patch.expected_sha256 {
+                    let valid = digest.len() == 64
+                        && digest
+                            .chars()
+                            .all(|character| character.is_ascii_hexdigit());
+                    if !valid {
+                        return Err(DecisionError::InvalidArguments {
+                            tool: name.to_string(),
+                            message: format!(
+                                "expected_sha256 for {:?} is not a 64-character hexadecimal SHA-256",
+                                patch.path
+                            ),
+                        });
+                    }
+                }
+                patches.push(crate::tools::edit::PatchArgs {
+                    path: patch.path,
+                    content: patch.content,
+                    expected_sha256: patch.expected_sha256,
+                });
+            }
+            Ok(AgentToolCall::ProposeEdits(EditArgs { patches }))
         }
         CLARIFY_TOOL => {
             let parsed: ClarifyCall =

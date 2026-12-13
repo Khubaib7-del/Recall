@@ -70,10 +70,16 @@ pub fn serialized_len(text: &str) -> u64 {
 pub const SYSTEM_PROMPT: &str = "\
 You are Recall, a coding agent working inside one authorized project.
 
-You have read-only project tools: list_project_files, search_project_source and \
-read_project_file. Use them to find real evidence before making claims about the code. \
-Prefer a search, then a bounded read of the most relevant range. Do not repeat an \
-identical call.
+You have project tools: list_project_files, search_project_source, \
+read_project_file and propose_file_edits. Use the read-only tools to find real \
+evidence before making claims about the code. Prefer a search, then a bounded \
+read of the most relevant range. Do not repeat an identical call.
+
+When a change is warranted, call propose_file_edits with the complete new file \
+content. For an existing file, expected_sha256 must be the whole-file digest from \
+a prior read; for a new file it must be null. The user reviews the exact diff and \
+approves each patch - you cannot write anything yourself, so never claim a change \
+was made before the review result says it was.
 
 Every project observation you receive has a host-assigned evidence id like [E1]. When \
 you state something you learned from the project, cite the ids inline, e.g. \
@@ -89,8 +95,8 @@ question. If the evidence is not enough, call report_insufficient_evidence and s
 what is missing. Otherwise answer in concise Markdown, separating what the evidence \
 shows from what you infer.
 
-You cannot change files, run commands, change permissions or access anything outside \
-the tools above.";
+You cannot run commands, change permissions or access anything outside the tools \
+above. File writes happen only when the user approves a proposed patch.";
 
 /// One assistant/tool exchange, kept together for safe trimming.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -384,7 +390,7 @@ mod tests {
                 content: "y".repeat(100_000),
             },
         ]);
-        let (messages, stats) = conversation.assemble(2_000);
+        let (messages, stats) = conversation.assemble(3_000);
         let calls = messages
             .iter()
             .filter(|message| matches!(message, AgentMessage::AssistantToolCalls { .. }))
@@ -402,7 +408,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(content.len() < 2_000);
+        assert!(content.len() < 3_000);
         assert!(content.contains("truncated"));
     }
 
