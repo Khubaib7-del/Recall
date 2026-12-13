@@ -410,12 +410,18 @@ struct Stage {
 
 impl Stage {
     fn new() -> Result<Self, ToolFailure> {
+        // Clock nanos alone can collide between concurrently prepared
+        // proposals (a coarse clock, or two threads in one tick), and one
+        // Stage's drop would then delete another's files. The counter makes
+        // the name unique within this process.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
         let root = std::env::temp_dir().join(format!(
-            "recall-edit-stage-{}-{nanos:x}",
+            "recall-edit-stage-{}-{nanos:x}-{counter}",
             std::process::id()
         ));
         std::fs::create_dir_all(&root).map_err(|error| ToolFailure::Io {
