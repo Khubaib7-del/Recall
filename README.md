@@ -1,178 +1,244 @@
 <p align="center">
-  <img src="docs/brand/recall-banner.svg" alt="Recall: a coding agent with project memory" width="100%">
+  <img src="docs/brand/recall-banner.svg" alt="Recall" width="100%">
 </p>
 
-# Recall
-
-**A model-independent AI agent harness built around memory you can trust.**
-
-Recall is a Rust-first agent runtime that connects a project's decisions to its
-code, checks whether those decisions still apply, and tests a proposed change
-before it lands. The goal: a developer can change clients or models mid-task,
-resume work safely, and always see which evidence justified a result.
-
-<p>
-  <img src="docs/brand/recall-black.svg" alt="Recall logo on black" width="96" valign="middle">
-  <img src="docs/brand/recall-white.svg" alt="Recall logo on white" width="96" valign="middle">
+<p align="center">
+  <a href="https://github.com/Khubaib7-del/Recall/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Khubaib7-del/Recall/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+  <a href="https://github.com/Khubaib7-del/Recall/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/Khubaib7-del/Recall?include_prereleases&label=release"></a>
+  <img alt="Rust 1.85+" src="https://img.shields.io/badge/rust-1.85%2B-orange.svg">
 </p>
 
-> **Project status: early.** This repository is the foundation of the project.
-> The engine is not implemented yet, there are no releases and no benchmark
-> results. Nothing here should be read as a performance claim.
+**A coding agent with project memory.**
 
-## The problem
+Recall is a Rust-first agent harness that connects a project's decisions to its code, checks whether those decisions still apply, and tests a proposed change before it lands. The terminal workspace is the first surface: a conversation with SubQ Savant, a project-scoped session sidebar, and durable local history. The engine underneath is model-independent - a task is meant to continue under a different model without restarting completed work.
 
-Teams use several coding agents on the same long-lived repository. Each new
-session re-derives context, repeats tool calls, and can silently inherit a rule
-that was superseded months ago. A chat transcript records what a model *said*,
-not what actually *happened*: which commands ran, which tests passed on which
-snapshot, which decisions are still in force.
+Recall is early-stage software. Claims in this README are limited to what the repository actually implements and verifies.
 
-Recall treats that as an engineering problem, not a prompting problem.
+## Demonstration
 
-## What Recall is
+<p align="center">
+  <img src="docs/media/demo-poster.png" alt="Recall's terminal workspace: conversation, sidebar and composer (frame from the demonstration recording)" width="100%">
+</p>
 
-- **Model-independent.** The engine owns runs, context, permissions and
-  verification. Models are interchangeable adapters, so a task can continue
-  under a different model without restarting completed work.
-- **Memory with provenance.** Requirements, decisions, exceptions and
-  supporting evidence are stored as scoped records with time and source
-  references, so an outdated rule can be detected and invalidated instead of
-  silently reused.
-- **Verified completion.** "Done" means independent checks passed on the exact
-  snapshot that was reviewed: no stale test receipts, no model-reported
-  success, no unresolved external effects.
-- **Cost-aware.** Usage is recorded per run, including failed attempts, so an
-  expensive retry cannot hide inside an average.
+<p align="center"><sub>Interactive terminal workspace demonstration · 72 s · recorded from a real session</sub></p>
 
-## Architecture
+<!--
+  Once the recording is hosted (see docs/media/README.md), make the poster a
+  clickable preview by replacing the image above with:
 
-Recall is one engine with several surfaces. The engine owns state; clients only
-display and command it.
+  [![Interactive terminal workspace demonstration](docs/media/demo-poster.png)](VIDEO_URL)
+-->
 
-```mermaid
-flowchart TD
-  Clients[CLI / Desktop / Editor / CI] --> Runs[Run service and event journal]
-  Runs --> Context[Context builder and decision graph]
-  Context --> Model[Provider adapter]
-  Model --> Proposal[Proposed action]
-  Proposal --> Policy[Policy and budget checks]
-  Policy --> Review[Human decision when required]
-  Review --> Policy
-  Policy --> Worker[Isolated worker or MCP broker]
-  Worker --> Result[Result and evidence store]
-  Result --> Runs
-  Result --> Verify[Independent verifier]
-  Verify --> Runs
+## Why Recall exists
+
+Teams use several coding agents on the same long-lived repository. Each new session re-derives context, repeats tool calls, and can silently inherit a rule that was superseded months ago. A chat transcript records what a model *said*, not what actually *happened*: which commands ran, which tests passed on which snapshot, which decisions are still in force.
+
+Recall treats that as an engineering problem: decisions become scoped records with provenance, evidence is tied to the exact snapshot it was produced on, and a result is only "done" when independent checks agree.
+
+## Current capabilities
+
+Statuses are explicit: **implemented** (in the code, tested), **experimental** (exists but not yet verified in the real world), **planned** (designed only).
+
+| Capability | Status | Notes |
+|---|---|---|
+| Terminal workspace (Ratatui) | Implemented | Streaming chat, Markdown and code highlighting, mouse, notifications, preferences |
+| Local conversation history | Implemented | SQLite, per-workspace identity, sidebar search/resume/rename/delete, session-only mode |
+| SubQ Savant adapter | Implemented | Direct HTTPS request and stream; live results are not published |
+| Cancellable async transport | Implemented | Per-request cancellation, explicit timeouts, bounded queues |
+| Credential storage | Implemented | OS credential store or session-only; no plaintext fallback |
+| Offline evidence tooling | Implemented | Fixture demo, decision requests, bounded edit loop, three-arm comparison, durable journal |
+| Live model evidence | Experimental | Needs your own `SUBQ_API_KEY`; no live receipt is published |
+| Real code editing and project tools | Planned | The edit loop runs on an in-memory fixture today |
+| Sandboxing, Atlas graph memory, skills, MCP, routing, desktop | Planned | See the [roadmap](docs/ROADMAP.md) |
+
+## Installation
+
+Recall builds from source today. There is no published package on crates.io, Homebrew or npm, and releases carry no prebuilt binaries.
+
+Requirements:
+
+- Rust 1.85 or newer ([rustup](https://rustup.rs)).
+- An interactive terminal for the workspace; the CLI commands also work piped.
+- No native build dependencies: SQLite is bundled and TLS is pure Rust.
+
+Build and install (identical on Windows, macOS and Linux):
+
+```sh
+git clone https://github.com/Khubaib7-del/Recall.git
+cd Recall
+cargo install --locked --path crates/recall
 ```
 
-Core state the engine owns: runs, requests, observations, decisions,
-operations, evidence and usage. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-for the full description.
+`cargo install` puts `recall` in `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on Windows) - make sure that directory is on `PATH`.
 
-**Planned stack:** Rust engine and CLI, SQLite for durable state, a local
-socket-based service, and a Tauri desktop client once the engine protocol is
-stable. The terminal interface comes first; the desktop follows the same
-engine.
+Update an existing installation:
 
-## SubQ Contextmaxxing Competition
+```sh
+git pull --ff-only
+cargo install --locked --path crates/recall --force
+```
 
-Recall is being built for the
-[SubQ Contextmaxxing Competition](https://subq.ai/contextmax), which asks what
-an agent can do when it can genuinely use a very large context window.
+Run without installing:
 
-- **Savant 1.4** does the long-context work at runtime: it reads a project's
-  eligible decision history and source evidence to reconstruct which rules
-  apply to a change, citing the spans it used.
-- **Snap 1.3** is evaluated as a bounded routing assistant through the
-  Decisions API, initially in shadow mode only. It never authorizes actions.
-- **The host** does everything deterministic: policy, arithmetic, checksums,
-  process control, verification and grading.
-
-The competition entry is one demonstration of the broader goal. The repository
-will contain the actual evaluation code and recorded results; nothing is
-claimed before it is measured.
+```sh
+cargo run --locked --bin recall --
+```
 
 ## Quickstart
 
-Requires a Rust toolchain (1.85 or newer). There are no native build
-dependencies:
-
-```powershell
-cargo install --locked --path crates/recall   # installs `recall`
-recall                                       # interactive session on a terminal
-recall chat                                  # same session, explicit
-recall demo                                  # offline fixture report
+```sh
+recall               # workspace-first: the TUI on a terminal, demo output when piped
+recall tui           # force the full-screen workspace
+recall chat --plain  # line-based REPL
+recall demo          # offline fixture report, no network
+recall support       # platform support matrix
 ```
 
-The first build may download crates; runtime and the demo stay fully offline
-unless you use a live mode.
+On first launch the welcome screen offers **Connect SubQ**, **Explore offline demo** and **Quit**. Once a credential exists, `recall` opens the workspace directly.
 
-In the interactive session, the first launch offers **Connect SubQ**,
-**Explore offline demo** or **Quit**. A SubQ key is read with a hidden prompt
-and can be saved in the OS credential store (Windows Credential Manager, macOS
-Keychain, Linux keyring) or used for the session only. Commands: `/login`,
-`/status`, `/logout`, `/help`, `/clear`, `/quit`. Conversation text is the only
-thing sent to the model - no repository files are uploaded.
+## Authentication and model configuration
 
-Platform support is tracked explicitly (`recall support` prints the matrix):
+- The SubQ key is read with a hidden prompt (`Connect SubQ` or `/login`).
+- It is saved in the OS credential store (Windows Credential Manager, macOS Keychain, Linux Secret Service) or, when that is unavailable or locked, kept for the session only. There is no plaintext fallback.
+- `SUBQ_API_KEY` is supported for automation. It is inherited by child processes, so prefer the credential store for interactive use.
+- Requests go to SubQ (`subq-savant-1.4` by default) over HTTPS. `/status` shows the connection state, model and last reported usage; `/logout` forgets the local credential without revoking it remotely.
+- A rejected key (401) is not reused; rate limits and timeouts do not invalidate a saved key.
+- No credential ever appears in logs, receipts, history or the interface (there are tests for this).
 
-| Target | CLI | Desktop |
-|---|---|---|
-| Windows x64 | CI-tested | Pending |
-| macOS | CI-tested | Pending |
-| Linux x64 | CI-tested | Pending |
+## Terminal interface
 
-Details: [docs/ROADMAP.md](docs/ROADMAP.md).
+`recall` / `recall tui` open the workspace: header with project and branch, streaming conversation, composer, and a collapsible sidebar.
 
-## Evidence tooling
+- **Sidebar** - docked on wide terminals, an opaque overlay drawer on narrow ones. Date-grouped conversations with search, resume, rename, delete-with-confirmation, its own bounded scrolling, and mouse hover/click. `Ctrl+B` toggles it.
+- **Sessions** - saved locally per workspace identity (the normalized Git root), so two projects with the same folder name never share history. `/new` starts a clean conversation; the previous one is detached, never appended to.
+- **Markdown** - headings, lists, tables, quotes, links and fenced code with syntax highlighting; code blocks copy by clicking their header or with `/copy`.
+- **Streaming** - replies stream in; `Esc` cancels the request and the partial answer is marked cancelled and excluded from later context.
+- **Notifications** - one row above the composer: success/info expire after 3 seconds, warnings and errors stay until `Esc`.
+- **Preferences** - `/settings` toggles history storage (local SQLite or session-only) and reduced motion. Choices persist in `preferences.conf`; an environment variable overrides them on launch.
 
-The engine also exposes the measurable pieces behind the competition work:
+Environment variables:
 
-```powershell
-cargo run --bin recall -- decide --case A --offline   # scripted transport
-cargo run --bin recall -- decide --case A --dry-run   # request manifest only
-cargo run --bin recall -- decide --case A --live      # SubQ API; needs SUBQ_API_KEY
+| Variable | Meaning |
+|---|---|
+| `SUBQ_API_KEY` | Provider key for automation (prefer the credential store interactively) |
+| `RECALL_HISTORY` | `off`, `0` or `false` forces session-only history |
+| `RECALL_REDUCED_MOTION` | `1` or `true` disables animation |
+| `RECALL_THEME` | `graphite` (default), `limited` (16 colors) or `mono` |
+| `RECALL_GRAPHICS` | `auto`, `truecolor`, `limited`, `mono` or `none` for the silk mark |
+| `NO_COLOR` | Forces monochrome output |
+| `RECALL_CONFIG_DIR`, `RECALL_DATA_DIR` | Override the platform config and data directories |
+
+## Commands and keyboard shortcuts
+
+CLI:
+
+| Command | Purpose |
+|---|---|
+| `recall`, `recall tui` | Interactive terminal workspace |
+| `recall chat [--plain]` | Same session; `--plain` keeps the line REPL |
+| `recall demo` | Offline fixture report |
+| `recall decide --case A\|B\|C [--offline\|--dry-run\|--live]` | One decision request |
+| `recall run --case A\|B\|C [--offline\|--live]` | Full edit loop, saved under `runs/` |
+| `recall replay <run-id>` | Print a saved run record |
+| `recall compare [--offline]` | Three-arm context comparison |
+| `recall journal` | Crash/recover demonstration |
+| `recall support` | Platform support matrix |
+
+Slash commands in the workspace: `/new` `/clear` `/chats` `/resume` `/search` `/rename` `/history` `/settings` `/copy [n]` `/legacy` `/status` `/login` `/logout` `/demo` `/help` `/quit` (alias `/exit`).
+
+Keyboard:
+
+- **Composer** - `Enter` send, `Alt+Enter` / `Shift+Enter` newline, `Ctrl+V` paste, `Ctrl+X` cut, `Ctrl+Z` undo, `Ctrl+Y` redo, `Ctrl+A` select all, `Shift+arrows` select, `Ctrl+arrows` words, `Ctrl+Home/End` draft boundaries.
+- **Workspace** - `Ctrl+K` command palette, `Ctrl+N` new chat, `Ctrl+B` sidebar, `PgUp/PgDn` scroll, `Ctrl+L` jump to latest, `Esc` cancel or close, `Ctrl+C` copy selection, else cancel, else quit with an empty draft.
+- **Sidebar** - `Up/Down` (`k`/`j`), `Enter` open, `r`/`F2` rename, `d`/`Delete` delete, `n` new chat, `/` or `Ctrl+F` search, `Esc` close.
+- **Mouse** - wheel routes by pointer position (sidebar, composer or transcript); clicks open sidebar rows, the New chat entry, palette rows and code headers; the composer supports click, drag and double-click.
+
+## Architecture
+
+One engine, several surfaces. The engine owns state; clients display and command it.
+
+```mermaid
+flowchart TB
+  subgraph Surface["Terminal surface (Ratatui + Crossterm)"]
+    Input["input translation"]
+    Reducer["pure reducer (AppState)"]
+    Render["renderers"]
+    Effects["effects"]
+  end
+  Reducer --> Effects
+  Reducer --> Render
+  subgraph Engine["Shared engine (Rust)"]
+    Store["SessionStore (SQLite)"]
+    Auth["AuthState (OS credential store or session)"]
+    Worker["Worker: cancellable async transport"]
+    Evidence["Fixtures, grader, workspace, harness, Atlas, comparison, journal"]
+  end
+  Effects --> Store
+  Effects --> Auth
+  Effects --> Worker
+  Worker --> Savant["SubQ Savant 1.4 (HTTPS)"]
+  Render --> Terminal["terminal"]
 ```
 
-`--live` is the only mode that opens a network connection, and it reads
-`SUBQ_API_KEY` from the environment at runtime. Offline and dry-run modes never
-send anything.
+How it is built today:
 
-The full working loop (observe, decide, edit, verify, repair once) runs on a
-disposable copy and saves its record locally:
+- **Implemented** - terminal workspace, SQLite session history, SubQ chat adapter with streaming and cancellation, credential handling, the offline evidence pipeline.
+- **Experimental** - live provider use (needs a key; unverified in public evidence), the bounded edit loop on in-memory fixtures, the scripted three-arm comparison.
+- **Planned** - real project tools (list/search/read), compiler- and test-verified edits on real code, sandboxed workers, Atlas graph memory, skills and MCP, model routing, the desktop client.
 
-```powershell
-cargo run --bin recall -- run --case A --offline   # edit loop, saved under runs/
-cargo run --bin recall -- replay offline-A-ef0e98eb # inspect without a key
-cargo run --bin recall -- compare                  # three-arm scorecard, saved under runs/
-cargo run --bin recall -- journal                  # crash, reopen, recover once
-```
+Full detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Decisions: [docs/adr](docs/adr).
+
+## Project memory and context philosophy
+
+Recall distinguishes *what was said* from *what was verified*. Requirements, decisions, exceptions and their evidence are meant to be stored as scoped records with time and source references, so a superseded rule can be detected and invalidated instead of quietly reused. A completion is only reported when independent checks pass on the exact snapshot that was reviewed - never because a model reported success.
+
+Long context matters here because the useful decision history of a real project does not fit a prompt by hand: reconstructing which rules still apply is exactly what a long-context model can do well, while the host does the deterministic bookkeeping.
+
+## SubQ integration
+
+Recall is built for the [SubQ Contextmaxxing Competition](https://subq.ai/contextmax), and continues beyond it.
+
+- **Savant 1.4** does the long-context work at runtime: it reads eligible decision history and source evidence to reconstruct which rules apply to a change, citing the spans it used. Structured output is validated locally; malformed, truncated or stale decisions are rejected.
+- **Snap 1.3** is planned as a bounded routing assistant through the Decisions API, initially in shadow mode. It never authorizes actions. It is not integrated in the engine today.
+- **The host** performs all deterministic work: arithmetic, lookups, checksums, policy, process control, verification and grading.
+
+No large-context workload, benchmark number or competition result is claimed here - none has been measured and published in this repository.
+
+## Privacy and security
+
+- Conversation history is local (SQLite on this machine) and can be turned off; session-only mode keeps it in memory.
+- No analytics, telemetry or training data collection. Nothing is sent anywhere except the model provider you configured, and only conversation text.
+- Credentials live in the OS store or the session; they are never written to history or output.
+- Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## Roadmap
 
-The engine is being built in small, verified milestones: offline foundations
-(merged), the Savant boundary and bounded edit loop (merged, live evidence
-pending), the interactive session (in progress), then real project tools,
-compiler-verified edits, memory and recovery, sandboxing, skills and MCP,
-routing, the mouse-first terminal and the desktop app.
+The project advances in small, verified milestones: the offline foundations and evidence pipeline, the Savant boundary, the terminal workspace with sessions and preferences, then real project tools, compiler-verified edits, memory and recovery, sandboxing, skills and MCP, routing, and the desktop client.
 
-The full milestone table and platform support matrix live in
-[docs/ROADMAP.md](docs/ROADMAP.md).
+The milestone table and platform support matrix are in [docs/ROADMAP.md](docs/ROADMAP.md). Progress between sessions is recorded in [PROGRESS.md](PROGRESS.md).
+
+## Development and testing
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo run --locked --bin recall -- demo
+```
+
+CI runs the same checks on Windows, Ubuntu and macOS, plus a Markdown link check. The first build downloads crates; the demo and tests stay fully offline.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for branch, commit and review expectations.
 
 ## Contributing
 
-We welcome issues and focused pull requests. Read
-[CONTRIBUTING.md](CONTRIBUTING.md) first. Every pull request is reviewed and
-merged by the maintainer; nothing is auto-merged.
-
-## Security
-
-Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
-Never include API keys, tokens or customer data in an issue, a commit or a
-prompt.
+Issues and focused pull requests are welcome. Every pull request is reviewed and merged by the maintainer; nothing is auto-merged.
 
 ## License
 
-Recall is licensed under the [MIT License](LICENSE). Copyright (c) 2026
-Khubaib Nazeer.
+[MIT](LICENSE) © 2026 Khubaib Nazeer.
+
+## Acknowledgements
+
+Built on [Ratatui](https://ratatui.rs) and [Crossterm](https://github.com/crossterm-rs/crossterm) for the terminal, [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) and [syntect](https://github.com/trishume/syntect) for Markdown and highlighting, [rusqlite](https://github.com/rusqlite/rusqlite) for local history, [Tokio](https://tokio.rs) and [reqwest](https://github.com/seanmonstar/reqwest) for transport, [arboard](https://github.com/1Password/arboard) for the clipboard and [keyring](https://github.com/hwchen/keyring-rs) for OS credential storage. Thanks to the SubQ team for the API and the Contextmaxxing Competition.
