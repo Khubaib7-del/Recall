@@ -1,14 +1,16 @@
 //! Engine-owned project tool contracts.
 //!
-//! Three read-only capabilities - list, search and read - share one typed
-//! request/outcome shape. The contracts are the engine's internal
-//! representation; a provider tool schema is a later projection of the same
-//! types, so the execution path never depends on a model's response format.
+//! Read-only capabilities - list, search and read - and the reviewed edit
+//! proposal share one typed request/outcome shape. The contracts are the
+//! engine's internal representation; a provider tool schema is a later
+//! projection of the same types, so the execution path never depends on a
+//! model's response format.
 //!
 //! Every request carries its operation identity, validated arguments and an
 //! explicit resource budget. Every outcome reports a lifecycle status, the
 //! workspace identity, bounded statistics and source-addressable evidence.
 
+pub mod edit;
 pub mod list;
 pub mod read;
 pub mod scope;
@@ -47,12 +49,14 @@ impl Cancellation {
     }
 }
 
-/// The three initial read-only tools.
+/// The engine's project tools: three read-only inspectors and one reviewed
+/// edit proposer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolKind {
     List,
     Read,
     Search,
+    Edit,
 }
 
 impl ToolKind {
@@ -61,14 +65,18 @@ impl ToolKind {
             ToolKind::List => "list",
             ToolKind::Read => "read",
             ToolKind::Search => "search",
+            ToolKind::Edit => "edit",
         }
     }
 
     /// The authority every tool of this kind needs. The host grants it by
-    /// handing out an [`AuthorizedScope`]; a model can never grant it.
+    /// handing out an [`AuthorizedScope`]; a model can never grant it. Write
+    /// authority is narrowed further: one edit proposal is applied only after
+    /// the owner approves each patch.
     pub fn required_capability(self) -> &'static str {
         match self {
             ToolKind::List | ToolKind::Read | ToolKind::Search => "filesystem:project-read",
+            ToolKind::Edit => "filesystem:project-write",
         }
     }
 }
@@ -136,6 +144,21 @@ impl ToolLimits {
             max_line_width: 500,
         }
     }
+
+    /// Bounded edit proposal preparation and application.
+    pub fn editing() -> Self {
+        let edit = edit::EditLimits::defaults();
+        Self {
+            deadline: edit.deadline,
+            max_bytes_scanned: edit.max_base_bytes,
+            max_bytes_returned: edit.max_total_bytes,
+            max_files: edit.max_patches,
+            max_results: edit.max_patches,
+            max_depth: 0,
+            max_lines: edit.max_diff_lines,
+            max_line_width: 2_000,
+        }
+    }
 }
 
 /// Validated arguments for a directory listing.
@@ -177,6 +200,7 @@ pub enum ToolArguments {
     List(ListArgs),
     Read(ReadArgs),
     Search(SearchArgs),
+    Edit(edit::EditArgs),
 }
 
 impl ToolArguments {
@@ -185,6 +209,7 @@ impl ToolArguments {
             ToolArguments::List(_) => ToolKind::List,
             ToolArguments::Read(_) => ToolKind::Read,
             ToolArguments::Search(_) => ToolKind::Search,
+            ToolArguments::Edit(_) => ToolKind::Edit,
         }
     }
 }
@@ -195,6 +220,8 @@ pub struct ToolRequest {
     operation_id: String,
     arguments: ToolArguments,
     limits: ToolLimits,
+    /// Edit-specific envelope; only the edit tool uses it.
+    edit_limits: Option<edit::EditLimits>,
 }
 
 impl ToolRequest {
@@ -203,6 +230,7 @@ impl ToolRequest {
             operation_id: operation_id.into(),
             arguments: ToolArguments::List(args),
             limits,
+            edit_limits: None,
         }
     }
 
@@ -211,6 +239,7 @@ impl ToolRequest {
             operation_id: operation_id.into(),
             arguments: ToolArguments::Read(args),
             limits,
+            edit_limits: None,
         }
     }
 
@@ -219,6 +248,23 @@ impl ToolRequest {
             operation_id: operation_id.into(),
             arguments: ToolArguments::Search(args),
             limits,
+            edit_limits: None,
+        }
+    }
+
+    /// An edit proposal. It prepares and stages only; writing happens after
+    /// the owner approves individual patches.
+    pub fn edit(
+        operation_id: impl Into<String>,
+        args: edit::EditArgs,
+        limits: ToolLimits,
+        edit_limits: edit::EditLimits,
+    ) -> Self {
+        Self {
+            operation_id: operation_id.into(),
+            arguments: ToolArguments::Edit(args),
+            limits,
+            edit_limits: Some(edit_limits),
         }
     }
 
@@ -234,18 +280,30 @@ impl ToolRequest {
         &self.limits
     }
 
+    pub fn edit_limits(&self) -> Option<&edit::EditLimits> {
+        self.edit_limits.as_ref()
+    }
+
     pub fn kind(&self) -> ToolKind {
         self.arguments.kind()
     }
 
-    /// Execute against an authorized scope. Read-only: no tool writes,
-    /// creates or deletes anything.
+    /// Execute against an authorized scope. Preparation is read-only: an edit
+    /// proposal stages its bytes and reports a preview, but never writes to
+    /// the checkout. Application is a separate, approval-bound step
+    /// ([`edit::apply`]).
     pub fn execute(&self, scope: &AuthorizedScope, cancel: &Cancellation) -> ToolOutcome {
         let started = Instant::now();
         let result = match &self.arguments {
             ToolArguments::List(args) => list::execute(scope, args, &self.limits, cancel),
             ToolArguments::Read(args) => read::execute(scope, args, &self.limits, cancel),
             ToolArguments::Search(args) => search::execute(scope, args, &self.limits, cancel),
+            ToolArguments::Edit(args) => edit::execute(
+                scope,
+                args,
+                self.edit_limits.as_ref().unwrap_or(&EDIT_LIMITS_FALLBACK),
+                cancel,
+            ),
         };
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let mut outcome = ToolOutcome {
@@ -257,6 +315,7 @@ impl ToolRequest {
             list: None,
             read: None,
             search: None,
+            edit: None,
             stats: ToolStats::default(),
         };
         match result {
@@ -266,6 +325,7 @@ impl ToolRequest {
                 outcome.list = executed.list;
                 outcome.read = executed.read;
                 outcome.search = executed.search;
+                outcome.edit = executed.edit;
                 outcome.stats = executed.stats;
             }
             Err(failure) => {
@@ -280,6 +340,11 @@ impl ToolRequest {
         outcome
     }
 }
+
+/// Used only if a caller constructs an edit request without its envelope;
+/// the public constructor always supplies one.
+static EDIT_LIMITS_FALLBACK: std::sync::LazyLock<edit::EditLimits> =
+    std::sync::LazyLock::new(edit::EditLimits::defaults);
 
 /// Lifecycle state of one operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,6 +410,12 @@ pub enum ToolFailure {
         size: u64,
         limit: u64,
     },
+    /// The source changed, appeared or vanished since it was observed, so the
+    /// proposed change no longer binds to it.
+    Conflict {
+        path: String,
+        message: String,
+    },
     DeadlineExceeded,
     Cancelled,
     Io {
@@ -365,6 +436,7 @@ impl ToolFailure {
             ToolFailure::BinaryFile { .. } => "binary file",
             ToolFailure::UnsupportedEncoding { .. } => "unsupported encoding",
             ToolFailure::TooLarge { .. } => "too large",
+            ToolFailure::Conflict { .. } => "conflict",
             ToolFailure::DeadlineExceeded => "deadline exceeded",
             ToolFailure::Cancelled => "cancelled",
             ToolFailure::Io { .. } => "io error",
@@ -399,6 +471,9 @@ impl std::fmt::Display for ToolFailure {
                 f,
                 "{path:?} is {size} bytes, above the {limit}-byte limit for this operation"
             ),
+            ToolFailure::Conflict { path, message } => {
+                write!(f, "conflict for {path:?}: {message}")
+            }
             ToolFailure::DeadlineExceeded => write!(f, "the operation ran out of time"),
             ToolFailure::Cancelled => write!(f, "the operation was cancelled"),
             ToolFailure::Io { path, message } => match path {
@@ -530,6 +605,7 @@ pub struct ToolOutcome {
     pub list: Option<list::ListResult>,
     pub read: Option<read::ReadResult>,
     pub search: Option<search::SearchResult>,
+    pub edit: Option<edit::EditOutcome>,
     pub stats: ToolStats,
 }
 
@@ -555,6 +631,7 @@ impl ToolOutcome {
             list: None,
             read: None,
             search: None,
+            edit: None,
             stats: ToolStats::default(),
         }
     }
@@ -587,6 +664,9 @@ impl ToolOutcome {
         }
         if let Some(search) = &self.search {
             lines.extend(search.lines());
+        }
+        if let Some(edit) = &self.edit {
+            lines.extend(edit.lines());
         }
         lines
     }
@@ -629,6 +709,7 @@ pub(crate) struct Executed {
     pub list: Option<list::ListResult>,
     pub read: Option<read::ReadResult>,
     pub search: Option<search::SearchResult>,
+    pub edit: Option<edit::EditOutcome>,
     pub stats: ToolStats,
 }
 
@@ -640,6 +721,7 @@ impl Executed {
             list: None,
             read: None,
             search: None,
+            edit: None,
             stats,
         }
     }

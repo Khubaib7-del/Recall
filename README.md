@@ -50,9 +50,10 @@ Statuses are explicit: **implemented** (in the code, tested), **experimental** (
 | Offline evidence tooling | Implemented | Fixture demo, decision requests, bounded edit loop, three-arm comparison, durable journal |
 | Project tools (list/search/read) | Implemented | Read-only, capability-scoped filesystem access after explicit trust; runs fully offline |
 | Model-driven project Q&A | Implemented (offline-verified) | The engine agent loop decides which read-only tools to run, with separate consent before any project content goes to a provider; no live run is published |
+| Owner-approved file edits | Implemented (offline-verified) | The agent proposes bounded create/update patches; the exact diff is reviewed patch by patch and written only after approval, with drift checks and rollback. No compiler or test verification yet |
 | Workspace management | Implemented | Workspace home, in-session project switching, folder picker, recent projects, account screen, Files explorer |
 | Live model evidence | Experimental | Needs your own `SUBQ_API_KEY`; no live receipt is published |
-| Real code editing and verification | Planned | The edit loop runs on an in-memory fixture today |
+| Compiler- and test-verified edits | Planned | The reviewed write path exists; running the project's checks on the result is the next milestone |
 | Sandboxing, Atlas graph memory, skills, MCP, routing, desktop | Planned | See the [roadmap](docs/ROADMAP.md) |
 
 ## Installation
@@ -132,6 +133,7 @@ The workspace home offers Continue in current folder, Open folder, Recent projec
 - **Preferences** - `/settings` toggles history storage (local SQLite or session-only) and reduced motion. Choices persist in `preferences.conf`; an environment variable overrides them on launch.
 - **Project tools** - `/project` shows the workspace and its access state; `/project trust` authorizes read-only inspection for the session. `/files`, `/search-code <query>` and `/read <path> [start end]` run fully offline and show results in a scrollable panel. Tool output never enters the conversation, history or model context, and no provider request is made. `/search` still searches conversations.
 - **Agent questions** - once a project is trusted, an ordinary question about it runs through the engine agent loop: the model chooses read-only tools, the host enforces scope, exclusions and budgets, and the answer cites host-assigned evidence ids like `[E1]`. Before any project content is sent to the provider, a separate approval prompt names the workspace, provider and host; allow once, allow for the session or deny. `/project share off` revokes consent immediately, `/evidence` shows the last run's references. Activity lines are real events only and are never persisted; the run reports measured duration, provider/tool/approval time and cumulative token usage.
+- **Edit review** - the agent may also propose creating or editing files (`propose_file_edits`). Nothing is written during the proposal: the engine validates the paths, binds each patch to the current file digest and stages the bytes in a disposable copy to render the exact diff. A modal review lists every patch with its diff and one decision each; only the confirmed approvals are written, and every approved patch is re-checked first (workspace, path, exclusions, symlink aliases, overwrites, base digest). A failure rolls back the patches already written. The review is keyboard-driven and the checkout is never changed before it.
 
 Environment variables:
 
@@ -174,6 +176,7 @@ Keyboard:
 - **Composer** - `Enter` send, `Alt+Enter` / `Shift+Enter` newline, `Ctrl+V` paste, `Ctrl+X` cut, `Ctrl+Z` undo, `Ctrl+Y` redo, `Ctrl+A` select all, `Shift+arrows` select, `Ctrl+arrows` words, `Ctrl+Home/End` draft boundaries.
 - **Workspace** - `Ctrl+K` command palette, `Ctrl+O` open folder, `Ctrl+N` new chat, `Ctrl+B` sidebar, `PgUp/PgDn` scroll, `Ctrl+L` jump to latest, `Esc` cancel or close, `Ctrl+C` copy selection, else cancel, else quit with an empty draft.
 - **Sidebar** - `Up/Down` (`k`/`j`), `Enter` open, `r`/`F2` rename, `d`/`Delete` delete, `n` new chat, `/` or `Ctrl+F` search, `Esc` close.
+- **Edit review** - `Up/Down` select a patch, `y` apply, `n` reject, `a`/`r` decide all, `Enter` confirm (undecided patches are rejected), `Esc` reject all, `PgUp/PgDn`/wheel scroll, `Ctrl+C` cancel the run.
 - **Mouse** - wheel routes by pointer position (sidebar, composer or transcript); clicks open sidebar rows, the New chat entry, palette rows and code headers; the composer supports click, drag and double-click.
 
 ## Architecture
@@ -205,7 +208,7 @@ flowchart TB
 
 How it is built today:
 
-- **Implemented** - terminal workspace, workspace home and switching, SQLite session history, SubQ chat adapter with streaming and cancellation, credential handling, the offline evidence pipeline, read-only project tools, the provider-neutral agent runtime.
+- **Implemented** - terminal workspace, workspace home and switching, SQLite session history, SubQ chat adapter with streaming and cancellation, credential handling, the offline evidence pipeline, read-only project tools, the provider-neutral agent runtime, owner-reviewed edit proposals with bound approval and rollback.
 - **Experimental** - live provider use (needs a key; unverified in public evidence), the bounded edit loop on in-memory fixtures, the scripted three-arm comparison, live model-driven project answers.
 - **Planned** - compiler- and test-verified edits on real code, sandboxed workers, Atlas graph memory, skills and MCP, model routing, the desktop client.
 
@@ -233,6 +236,7 @@ No large-context workload, benchmark number or competition result is claimed her
 - No analytics, telemetry or training data collection. Nothing is sent anywhere except the model provider you configured, and only conversation text.
 - Project tools stay local: they read files only after explicit trust, never write, and their output is never added to conversation history or sent to a provider. Credential stores, environment files, private keys and internal research material are excluded even when named directly.
 - Project content reaches a provider only after a separate approval (once or for the session), and only the selected excerpts and workspace-relative paths the tools returned. Revoking consent stops a running agent before its next transfer. Exclusion is name- and scope-based; it cannot recognize every possible secret.
+- File writes are a further, per-patch step: the agent can only propose, the exact diff is shown, and a patch is written only after the owner approves it and the engine re-checks the workspace, path, exclusions and base digest. Nothing is written before that, and a later failure rolls back earlier writes of the same proposal.
 - Credentials live in the OS store or the session; they are never written to history or output.
 - Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 

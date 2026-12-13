@@ -601,6 +601,30 @@ pub fn approval_detail_rows(area: Rect, request: &ApprovalRequest) -> usize {
         .saturating_sub(2 + APPROVAL_OPTIONS + 1) as usize
 }
 
+// ---- Patch review ----
+
+/// Widest the patch review panel gets.
+pub const PATCH_WIDTH: u16 = 110;
+
+/// Centered review panel: nearly the whole terminal, bounded.
+pub fn patch_rect(area: Rect) -> Rect {
+    let width = PATCH_WIDTH.min(area.width.saturating_sub(2)).max(24);
+    let height = area.height.saturating_sub(2).max(6);
+    Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    }
+}
+
+/// Rows available for review lines (borders and two footer rows are fixed).
+pub fn patch_visible_rows(width: u16, height: u16) -> usize {
+    patch_rect(Rect::new(0, 0, width, height))
+        .height
+        .saturating_sub(4) as usize
+}
+
 // ---- Folder picker ----
 
 /// Nearly full-screen panel so long paths and listings fit.

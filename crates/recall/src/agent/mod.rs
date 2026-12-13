@@ -12,6 +12,7 @@ pub mod consent;
 pub mod context;
 pub mod decision;
 pub mod evidence;
+pub mod patch_review;
 pub mod protocol;
 
 #[cfg(test)]
@@ -19,7 +20,7 @@ mod loop_tests;
 
 use crate::provider::{ProviderError, Usage};
 use crate::tools::{
-    new_operation_id, AuthorizedScope, Cancellation, ToolFailure, ToolOutcome, ToolStatus,
+    edit, new_operation_id, AuthorizedScope, Cancellation, ToolFailure, ToolOutcome, ToolStatus,
 };
 use capabilities::ProviderProfile;
 use consent::{ApprovalDecision, ApprovalGate, ApprovalRequest, ProviderConsent, RunConsent};
@@ -28,6 +29,7 @@ use decision::{
     resolve_answer, validate_calls, AgentAnswer, AgentToolCall, AnswerKind, RawToolCall,
 };
 use evidence::{is_authorization_failure, Observation};
+use patch_review::{PatchGate, PatchReviewRequest};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
@@ -91,6 +93,8 @@ pub enum AgentState {
     WaitingForProvider,
     ReceivingDecision,
     AwaitingAuthorization,
+    /// A prepared edit proposal waits for the owner's per-patch decision.
+    AwaitingPatchReview,
     ExecutingTool,
     ReceivingObservation,
     GeneratingAnswer,
@@ -108,6 +112,7 @@ impl AgentState {
             AgentState::WaitingForProvider => "waiting for provider",
             AgentState::ReceivingDecision => "receiving decision",
             AgentState::AwaitingAuthorization => "awaiting authorization",
+            AgentState::AwaitingPatchReview => "awaiting patch review",
             AgentState::ExecutingTool => "executing tool",
             AgentState::ReceivingObservation => "receiving observation",
             AgentState::GeneratingAnswer => "generating answer",
@@ -190,6 +195,8 @@ pub struct AgentStats {
     pub tool_ms: u64,
     /// Time spent waiting for the user's consent decision.
     pub approval_ms: u64,
+    /// Time spent waiting for the user's patch review decisions.
+    pub review_ms: u64,
     /// One entry per successful provider response, in order.
     pub per_request: Vec<RequestStat>,
 }
@@ -223,6 +230,9 @@ impl AgentStats {
         ];
         if self.approval_ms > 0 {
             parts.push(format!("approval {:.1}s", self.approval_ms as f64 / 1000.0));
+        }
+        if self.review_ms > 0 {
+            parts.push(format!("review {:.1}s", self.review_ms as f64 / 1000.0));
         }
         if self.usage.prompt_tokens.is_some() || self.usage.completion_tokens.is_some() {
             let in_tokens = self
@@ -322,6 +332,11 @@ pub enum AgentEvent {
     /// The run needs the user's consent before sending project content.
     ApprovalNeeded {
         request: Box<ApprovalRequest>,
+    },
+    /// A prepared edit proposal needs the user's per-patch decision. Nothing
+    /// has been written at this point.
+    PatchReviewNeeded {
+        request: Box<PatchReviewRequest>,
     },
     Usage(Usage),
     /// Terminal event. Always last.
@@ -480,6 +495,7 @@ pub async fn run_agent<T: AgentTransport>(
     scope: Arc<AuthorizedScope>,
     consent: ProviderConsent,
     mut approvals: ApprovalGate,
+    mut patches: PatchGate,
     cancel: watch::Receiver<bool>,
     events: &mut Sender<AgentEvent>,
 ) -> AgentOutcome {
@@ -885,6 +901,80 @@ pub async fn run_agent<T: AgentTransport>(
             progress.stats.tool_calls += 1;
             emit(events, AgentEvent::State(AgentState::ReceivingObservation)).await;
 
+            // A prepared edit proposal is reviewed by the owner before any
+            // write. The engine keeps the exact proposed bytes and applies
+            // only the approved patches, re-checking each binding first.
+            let mut outcome = outcome;
+            if outcome.status.is_success() {
+                if let Some(proposal) = outcome.edit.as_ref().map(|edit| edit.proposal.clone()) {
+                    let request = PatchReviewRequest::new(config.workspace.name.clone(), proposal);
+                    emit(
+                        events,
+                        AgentEvent::PatchReviewNeeded {
+                            request: Box::new(request.clone()),
+                        },
+                    )
+                    .await;
+                    emit(events, AgentEvent::State(AgentState::AwaitingPatchReview)).await;
+                    if *cancel.borrow() {
+                        return progress
+                            .finish(events, AgentStopReason::Cancelled, None)
+                            .await;
+                    }
+                    let mut cancel_wait = cancel.clone();
+                    let review_started = std::time::Instant::now();
+                    let answer = tokio::select! {
+                        biased;
+                        _ = cancel_wait.changed() => {
+                            return progress.finish(events, AgentStopReason::Cancelled, None).await;
+                        }
+                        _ = until_deadline(progress.deadline) => {
+                            return progress.finish(events, AgentStopReason::BudgetExhausted(String::from("run deadline reached")), None).await;
+                        }
+                        answer = patches.ask(&request.proposal) => answer,
+                    };
+                    progress.stats.review_ms += review_started.elapsed().as_millis() as u64;
+                    if *cancel.borrow() {
+                        return progress
+                            .finish(events, AgentStopReason::Cancelled, None)
+                            .await;
+                    }
+                    let proposal = request.proposal;
+                    let apply_token = Cancellation::new();
+                    let token_for_apply = apply_token.clone();
+                    let scope_for_apply = Arc::clone(&scope);
+                    let applying = tokio::task::spawn_blocking(move || {
+                        edit::apply(&scope_for_apply, &proposal, &answer, &token_for_apply)
+                    });
+                    let mut cancel_apply = cancel.clone();
+                    let report = tokio::select! {
+                        biased;
+                        _ = cancel_apply.changed() => {
+                            apply_token.cancel();
+                            return progress.finish(events, AgentStopReason::Cancelled, None).await;
+                        }
+                        _ = until_deadline(progress.deadline) => {
+                            apply_token.cancel();
+                            return progress.finish(events, AgentStopReason::BudgetExhausted(String::from("run deadline reached")), None).await;
+                        }
+                        result = applying => match result {
+                            Ok(report) => report,
+                            Err(error) => edit::ApplyReport::failed(
+                                outcome.edit.as_ref().map(|edit| edit.proposal.proposal_id.clone()).unwrap_or_default(),
+                                ToolFailure::Io { path: None, message: format!("apply task failed: {error}") },
+                            ),
+                        },
+                    };
+                    if let Some(edit) = &mut outcome.edit {
+                        if !report.is_success() {
+                            outcome.status = ToolStatus::Failed;
+                            outcome.failure = report.failure.clone();
+                        }
+                        edit.apply = Some(report);
+                    }
+                }
+            }
+
             if is_authorization_failure(&outcome) {
                 authorization_streak += 1;
                 if authorization_streak >= 3 {
@@ -998,6 +1088,7 @@ mod tests {
             AgentState::WaitingForProvider,
             AgentState::ReceivingDecision,
             AgentState::AwaitingAuthorization,
+            AgentState::AwaitingPatchReview,
             AgentState::ExecutingTool,
             AgentState::ReceivingObservation,
             AgentState::GeneratingAnswer,

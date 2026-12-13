@@ -185,6 +185,7 @@ pub fn agent_activity_label(state: crate::agent::AgentState) -> &'static str {
         AgentState::Preparing => "Connecting",
         AgentState::WaitingForProvider | AgentState::ReceivingDecision => "Waiting for model",
         AgentState::AwaitingAuthorization => "Awaiting your approval",
+        AgentState::AwaitingPatchReview => "Awaiting your review",
         AgentState::ExecutingTool | AgentState::ReceivingObservation => "Inspecting project",
         AgentState::GeneratingAnswer => "Generating answer",
         AgentState::Completed => "Completed",

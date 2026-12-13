@@ -697,7 +697,10 @@ mod tests {
         };
         let body = transport.agent_body_json(&request);
         assert_eq!(body["tool_choice"], "auto");
-        assert_eq!(body["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            body["tools"].as_array().unwrap().len(),
+            crate::agent::decision::tool_catalog().len()
+        );
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["function"]["strict"], true);
         assert_eq!(body["prompt_cache_key"], "recall-run-1");

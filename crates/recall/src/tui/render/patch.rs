@@ -1,0 +1,153 @@
+//! Owner review of a prepared edit proposal.
+//!
+//! The overlay shows the exact diff of every patch and one decision per patch.
+//! It is presentation only: keys are reduced in [`crate::tui::app`], and the
+//! engine applies nothing until the decisions are sent back.
+
+use crate::tui::app::{AppState, PatchDisplayKind};
+use crate::tui::layout;
+use crate::tui::theme::Theme;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::Frame;
+
+fn line_style(kind: PatchDisplayKind, selected: bool, theme: &Theme) -> Style {
+    match kind {
+        PatchDisplayKind::Section if selected => Style::default()
+            .fg(theme.ink)
+            .bg(theme.peach)
+            .add_modifier(Modifier::BOLD),
+        PatchDisplayKind::Section => Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        PatchDisplayKind::Hunk => Style::default().fg(theme.iris),
+        PatchDisplayKind::Context => Style::default().fg(theme.muted),
+        PatchDisplayKind::Added => Style::default().fg(theme.mint),
+        PatchDisplayKind::Removed => Style::default().fg(theme.rose),
+        PatchDisplayKind::Note => Style::default().fg(theme.peach),
+    }
+}
+
+pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
+    let Some(prompt) = &state.patch_review else {
+        return;
+    };
+    let rect = layout::patch_rect(area);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.iris))
+        .style(Style::default().bg(theme.slate))
+        .title(Span::styled(
+            format!(" Review changes in {} ", prompt.request.workspace),
+            Style::default()
+                .fg(theme.peach)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let rows = inner.height.saturating_sub(2) as usize;
+    let all = prompt.display_lines();
+    let max_scroll = all.len().saturating_sub(rows);
+    let scroll = prompt.scroll.min(max_scroll);
+    let mut lines: Vec<Line> = Vec::new();
+    for line in all.iter().skip(scroll).take(rows) {
+        let selected = line.patch == prompt.selected && line.kind == PatchDisplayKind::Section;
+        lines.push(Line::from(Span::styled(
+            line.text.clone(),
+            line_style(line.kind, selected, theme),
+        )));
+    }
+    while lines.len() < rows {
+        lines.push(Line::from(""));
+    }
+
+    let current = prompt
+        .request
+        .proposal
+        .patches
+        .get(prompt.selected)
+        .map(|patch| patch.path.clone())
+        .unwrap_or_default();
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(
+                " [{}/{}] {} · {} ",
+                prompt.selected + 1,
+                prompt.patch_count().max(1),
+                current,
+                prompt.decision_label(prompt.selected)
+            ),
+            Style::default().fg(theme.text),
+        ),
+        Span::styled(
+            " y apply · n reject · a all · r none ",
+            Style::default().fg(theme.muted),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        format!(
+            " Enter confirm · Esc reject all · PgUp/PgDn scroll · {}/{} ",
+            scroll + 1,
+            max_scroll + 1
+        ),
+        Style::default().fg(theme.muted),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme.slate)),
+        inner,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::patch_review::PatchReviewRequest;
+    use crate::tui::app::PatchReviewPrompt;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn prompt() -> PatchReviewPrompt {
+        PatchReviewPrompt::new(
+            1,
+            PatchReviewRequest::new("demo", crate::tools::edit::sample_proposal("render")),
+        )
+    }
+
+    fn screen(prompt: PatchReviewPrompt, width: u16, height: u16) -> String {
+        let mut state = AppState::new(true, width, height);
+        state.patch_review = Some(prompt);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        terminal
+            .draw(|frame| draw(frame, &state, &Theme::graphite(), frame.area()))
+            .expect("draw");
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn shows_the_diff_and_the_decision_state() {
+        let text = screen(prompt(), 100, 30);
+        assert!(text.contains("Review changes in demo"), "{text}");
+        assert!(text.contains("a.txt"));
+        assert!(text.contains("-old a"));
+        assert!(text.contains("+new a"));
+        assert!(text.contains("pending"));
+        assert!(text.contains("y apply"));
+    }
+
+    #[test]
+    fn renders_at_every_supported_size() {
+        for (width, height) in [(61, 19), (80, 24), (100, 30), (140, 40)] {
+            let text = screen(prompt(), width, height);
+            assert!(text.contains("a.txt"), "{width}x{height}");
+            assert!(text.contains("Enter confirm"), "{width}x{height}");
+        }
+    }
+}

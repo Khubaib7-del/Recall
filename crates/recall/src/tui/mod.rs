@@ -23,6 +23,7 @@ pub mod text;
 pub mod theme;
 
 use crate::agent::consent::{ApprovalDecision, ApprovalGate, ProviderConsent};
+use crate::agent::patch_review::PatchGate;
 use crate::agent::{
     run_agent, AgentConfig, AgentEvent, AgentLimits, AgentOutcome, AgentStopReason, HistoryMessage,
     HistoryRole, WorkspaceSummary,
@@ -108,6 +109,11 @@ struct Worker {
     tool_cancel: Option<(u64, crate::tools::Cancellation)>,
     /// Pending provider-consent answer for the active agent run.
     approval: Option<(u64, tokio::sync::oneshot::Sender<ApprovalDecision>)>,
+    /// Pending patch-review answer for the active agent run.
+    patch_review: Option<(
+        u64,
+        tokio::sync::oneshot::Sender<crate::tools::edit::PatchReviewAnswer>,
+    )>,
 }
 
 impl Worker {
@@ -124,6 +130,7 @@ impl Worker {
             cancel: None,
             tool_cancel: None,
             approval: None,
+            patch_review: None,
         }
     }
 
@@ -188,6 +195,9 @@ impl Worker {
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(true);
         }
+        // Dropping a pending prompt sender resolves it as a rejection.
+        self.approval = None;
+        self.patch_review = None;
     }
 
     /// Run one read-only project tool on the blocking pool with cooperative
@@ -236,6 +246,21 @@ impl Worker {
         if matches {
             if let Some((_, sender)) = self.approval.take() {
                 let _ = sender.send(decision);
+            }
+        }
+    }
+
+    /// Answer the pending patch review of one run. A stale id is ignored, and
+    /// the answer stays bound to its proposal inside the engine.
+    fn resolve_patch_review(
+        &mut self,
+        request_id: u64,
+        answer: crate::tools::edit::PatchReviewAnswer,
+    ) {
+        let matches = matches!(&self.patch_review, Some((active, _)) if *active == request_id);
+        if matches {
+            if let Some((_, sender)) = self.patch_review.take() {
+                let _ = sender.send(answer);
             }
         }
     }
@@ -311,6 +336,8 @@ impl Worker {
         self.cancel = Some(cancel_tx);
         let (approval_tx, approval_rx) = tokio::sync::oneshot::channel();
         self.approval = Some((request_id, approval_tx));
+        let (patch_tx, patch_rx) = tokio::sync::oneshot::channel();
+        self.patch_review = Some((request_id, patch_tx));
         let ui = self.ui.clone();
         let transport = SubqAgentTransport::new(self.transport.clone(), key);
         self.runtime
@@ -364,6 +391,7 @@ impl Worker {
                             std::sync::Arc::new(scope),
                             consent,
                             ApprovalGate::Channel(approval_rx),
+                            PatchGate::Channel(patch_rx),
                             cancel_rx,
                             &mut event_tx,
                         )
@@ -592,6 +620,9 @@ fn execute(
             request_id,
             decision,
         } => worker.resolve_approval(request_id, decision),
+        Effect::ResolvePatchReview { request_id, answer } => {
+            worker.resolve_patch_review(request_id, answer)
+        }
         Effect::ListDirectory { request_id, path } => {
             worker.dispatch_directory_listing(request_id, path)
         }
