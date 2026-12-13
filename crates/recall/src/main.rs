@@ -41,6 +41,8 @@ const USAGE: &str =
                               read a file or line range (offline)
   project search <query> [--regex] [-i] [--glob G] [--context N] [--root DIR]
                               search project text (offline)
+  atlas stats|symbols [query]|inspect <symbol>|dependencies <symbol>|references <symbol>|duplicates [--root DIR]
+                              inspect the source graph (offline, read-only)
   support                     print the platform support matrix";
 
 fn main() -> ExitCode {
@@ -67,6 +69,7 @@ fn main() -> ExitCode {
         Some("compare") => compare(),
         Some("journal") => journal_demo(),
         Some("project") => project(&args[1..]),
+        Some("atlas") => atlas(&args[1..]),
         Some("support") => support(),
         Some("--version") | Some("-V") => {
             println!("recall {}", env!("CARGO_PKG_VERSION"));
@@ -277,6 +280,246 @@ fn project(args: &[String]) -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// Atlas source-graph inspection. Like `project`, naming an explicit `--root`
+/// (or relying on the current directory) is the owner's authorization for a
+/// command-line invocation; broad locations stay refused by the workspace model.
+fn atlas(args: &[String]) -> ExitCode {
+    use recall::project::{ProjectAccess, ProjectWorkspace};
+    use recall::source_graph::{SourceIndex, SourceIndexLimits, SymbolNode};
+    use recall::tools::{AuthorizedScope, Cancellation};
+
+    let mut root: Option<std::path::PathBuf> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--root" => match args.get(index + 1) {
+                Some(value) => {
+                    root = Some(std::path::PathBuf::from(value));
+                    index += 2;
+                }
+                None => {
+                    eprintln!("--root needs a value");
+                    return ExitCode::from(2);
+                }
+            },
+            other if other.starts_with("--") => {
+                eprintln!("atlas: unknown option {other:?}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+            other => {
+                positional.push(other.to_string());
+                index += 1;
+            }
+        }
+    }
+    let Some(action) = positional.first().cloned() else {
+        eprintln!(
+            "atlas requires an action: stats, symbols, inspect, dependencies, references or duplicates\n{USAGE}"
+        );
+        return ExitCode::from(2);
+    };
+    let root = root.unwrap_or_else(|| {
+        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+    });
+    let workspace = match ProjectWorkspace::open(&root) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            eprintln!("atlas: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let authorized = match workspace.authorize(ProjectAccess::Trusted) {
+        Ok(authorized) => authorized,
+        Err(error) => {
+            eprintln!("atlas: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let scope = match AuthorizedScope::open(&authorized) {
+        Ok(scope) => scope,
+        Err(failure) => {
+            eprintln!("atlas: {failure}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut source_index = SourceIndex::new(scope.workspace_id());
+    let report = match source_index.index_scope(
+        &scope,
+        &SourceIndexLimits::defaults(),
+        &Cancellation::new(),
+    ) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("atlas: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let graph = source_index.graph();
+
+    let resolve = |query: &str| -> Result<&SymbolNode, ExitCode> {
+        let exact: Vec<&SymbolNode> = graph
+            .nodes()
+            .filter(|node| {
+                node.qualified_path == query && recall::source_graph::is_declaration(node.kind)
+            })
+            .collect();
+        if exact.len() == 1 {
+            return Ok(exact[0]);
+        }
+        let by_name = graph.find_symbols(query, 50);
+        if by_name.len() == 1 {
+            return Ok(by_name[0]);
+        }
+        if by_name.is_empty() {
+            eprintln!("atlas: no symbol matches {query:?}");
+        } else {
+            eprintln!("atlas: {query:?} is ambiguous; name one of:");
+            for node in by_name {
+                eprintln!("  {}", node.summary());
+            }
+        }
+        Err(ExitCode::FAILURE)
+    };
+
+    match action.as_str() {
+        "stats" => {
+            let stats = source_index.stats();
+            println!("workspace {} · {}", workspace.name(), stats.files);
+            println!(
+                "files {} · symbols {} · external targets {} · edges {}",
+                stats.files, stats.symbols, stats.external_targets, stats.edges
+            );
+            let kinds: Vec<String> = stats
+                .edges_by_kind
+                .iter()
+                .map(|(kind, count)| format!("{} {count}", kind.label()))
+                .collect();
+            println!("edges: {}", kinds.join(" · "));
+            let confidence: Vec<String> = stats
+                .edges_by_confidence
+                .iter()
+                .map(|(confidence, count)| format!("{} {count}", confidence.label()))
+                .collect();
+            println!("confidence: {}", confidence.join(" · "));
+            println!(
+                "unresolved references {} · ambiguous references {} · recovered files {}",
+                stats.unresolved_references, stats.ambiguous_references, stats.recovered_files
+            );
+            println!(
+                "duplicate candidates {} (exact {} · structural {} · unresolved semantic {})",
+                stats.duplicate_candidates,
+                stats.exact_duplicates,
+                stats.structural_similarities,
+                stats.unresolved_semantic_similarities
+            );
+            println!("{}", report.summary());
+        }
+        "symbols" => {
+            let limit = 200;
+            let mut shown = 0;
+            let nodes: Vec<&SymbolNode> = match positional.get(1) {
+                Some(query) => graph.search_symbols(query, limit),
+                None => graph
+                    .nodes()
+                    .filter(|node| recall::source_graph::is_declaration(node.kind))
+                    .take(limit)
+                    .collect(),
+            };
+            for node in &nodes {
+                println!("{}", node.summary());
+                shown += 1;
+            }
+            if shown == 0 {
+                println!("no symbols");
+            } else if shown >= limit {
+                println!("… bounded at {limit}; refine the query");
+            }
+        }
+        "inspect" => {
+            let Some(query) = positional.get(1) else {
+                eprintln!("atlas inspect requires a symbol\n{USAGE}");
+                return ExitCode::from(2);
+            };
+            let node = match resolve(query) {
+                Ok(node) => node,
+                Err(code) => return code,
+            };
+            println!("{}", node.summary());
+            println!(
+                "id {} · digest {}",
+                node.id,
+                &node.file_digest[..12.min(node.file_digest.len())]
+            );
+            for edge in graph.incoming(&node.id) {
+                println!("  ← {}", edge.summary());
+            }
+            for edge in graph.outgoing(&node.id) {
+                println!("  → {}", edge.summary());
+            }
+        }
+        "dependencies" => {
+            let Some(query) = positional.get(1) else {
+                eprintln!("atlas dependencies requires a symbol\n{USAGE}");
+                return ExitCode::from(2);
+            };
+            let node = match resolve(query) {
+                Ok(node) => node,
+                Err(code) => return code,
+            };
+            println!("{}", node.summary());
+            let edges = graph.dependencies_of(&node.id, 100);
+            if edges.is_empty() {
+                println!("no outgoing dependencies");
+            }
+            for edge in edges {
+                println!("  → {}", edge.summary());
+            }
+        }
+        "references" => {
+            let Some(query) = positional.get(1) else {
+                eprintln!("atlas references requires a symbol\n{USAGE}");
+                return ExitCode::from(2);
+            };
+            let node = match resolve(query) {
+                Ok(node) => node,
+                Err(code) => return code,
+            };
+            println!("{}", node.summary());
+            let edges = graph.references_to(&node.id, 100);
+            if edges.is_empty() {
+                println!("no references");
+            }
+            for edge in edges {
+                println!("  ← {}", edge.summary());
+            }
+        }
+        "duplicates" => {
+            let candidates = source_index.duplicate_candidates();
+            if candidates.is_empty() {
+                println!("no duplicate candidates");
+            }
+            for candidate in candidates {
+                println!("{}", candidate.summary());
+                println!(
+                    "  lines {}–{} ↔ {}–{}",
+                    candidate.left_span.start_line,
+                    candidate.left_span.end_line,
+                    candidate.right_span.start_line,
+                    candidate.right_span.end_line
+                );
+            }
+        }
+        other => {
+            eprintln!(
+                "atlas: unknown action {other:?}; use stats, symbols, inspect, dependencies, references or duplicates\n{USAGE}"
+            );
+            return ExitCode::from(2);
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn demo() -> ExitCode {
