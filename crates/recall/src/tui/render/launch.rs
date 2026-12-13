@@ -62,6 +62,22 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         .alignment(Alignment::Center),
         caption_area,
     );
+
+    // The release is identifiable from the first screen.
+    let version_area = Rect {
+        x: area.x,
+        y: area.y + area.height.saturating_sub(1),
+        width: area.width,
+        height: 1,
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(ratatui::text::Span::styled(
+            format!("v{}", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(theme.muted),
+        )))
+        .alignment(Alignment::Center),
+        version_area,
+    );
 }
 
 #[cfg(test)]
@@ -101,6 +117,12 @@ mod tests {
     fn caption_is_always_visible() {
         let state = AppState::new(false, 100, 30);
         assert!(render(&state).contains("a coding agent with project memory"));
+    }
+
+    #[test]
+    fn version_is_displayed() {
+        let state = AppState::new(false, 100, 30);
+        assert!(render(&state).contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
     }
 
     #[test]
