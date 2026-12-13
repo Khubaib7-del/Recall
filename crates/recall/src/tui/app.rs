@@ -5,6 +5,8 @@
 //! terminal, the network, the filesystem or the credential store. This keeps
 //! the same application layer reusable by the desktop client later.
 
+use crate::agent::consent::{ApprovalDecision, ApprovalRequest, ProviderConsent};
+use crate::agent::{AgentEvent, AgentOutcome, AgentStopReason};
 use crate::auth::Secret;
 use crate::project::{ProjectAccess, ProjectKind};
 use crate::provider::Usage;
@@ -171,6 +173,32 @@ pub enum AppEvent {
         /// Boxed: the structured outcome is much larger than other events.
         outcome: Box<ToolOutcome>,
     },
+    /// An engine agent event for one run. Dropped unless the run is current.
+    Agent {
+        request_id: u64,
+        event: Box<AgentEvent>,
+    },
+}
+
+/// The consent prompt shown while a run waits for provider authorization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalPrompt {
+    pub request_id: u64,
+    pub request: ApprovalRequest,
+    pub selected: usize,
+}
+
+impl ApprovalPrompt {
+    pub fn options(&self) -> [(&'static str, ApprovalDecision); 3] {
+        ApprovalDecision::options()
+    }
+
+    pub fn selected_decision(&self) -> ApprovalDecision {
+        self.options()
+            .get(self.selected.min(2))
+            .map(|(_, decision)| *decision)
+            .unwrap_or(ApprovalDecision::Deny)
+    }
 }
 
 /// Scrollable read-only output panel for project tool results and project
@@ -372,6 +400,9 @@ impl ChatPhase {
 pub enum ChatRole {
     User,
     Assistant,
+    /// Engine activity for one agent run: compact operation lines. Never a
+    /// model message and never persisted.
+    Activity,
 }
 
 impl ChatRole {
@@ -379,6 +410,7 @@ impl ChatRole {
         match self {
             ChatRole::User => "user",
             ChatRole::Assistant => "assistant",
+            ChatRole::Activity => "activity",
         }
     }
 }
@@ -477,6 +509,17 @@ pub enum Effect {
     /// Ask the worker to stop the active project tool.
     CancelTool {
         request_id: u64,
+    },
+    /// Start one model-driven read-only agent run off the interface thread.
+    StartAgent {
+        request_id: u64,
+        question: String,
+        history: Vec<crate::chat::Message>,
+    },
+    /// Answer the pending provider-consent prompt.
+    ResolveApproval {
+        request_id: u64,
+        decision: ApprovalDecision,
     },
 }
 
@@ -669,6 +712,18 @@ pub struct AppState {
     pub tool_active: Option<u64>,
     /// Scrollable output of the last tool or project information.
     pub tool_output: Option<OutputPanel>,
+
+    // ---- Agent ----
+    /// Consent to send selected project content to the configured provider.
+    pub provider_consent: ProviderConsent,
+    /// Request identity of the active agent run.
+    pub agent_active: Option<u64>,
+    /// The current answer entry is open and can receive deltas.
+    pub agent_answer_open: bool,
+    /// Pending provider-consent prompt.
+    pub approval: Option<ApprovalPrompt>,
+    /// Evidence references from the last completed agent run, in order.
+    pub last_agent_evidence: Vec<String>,
 }
 
 /// What the sidebar is doing with keyboard input.
@@ -764,6 +819,11 @@ impl AppState {
             project_access: ProjectAccess::Untrusted,
             tool_active: None,
             tool_output: None,
+            provider_consent: ProviderConsent::new(),
+            agent_active: None,
+            agent_answer_open: false,
+            approval: None,
+            last_agent_evidence: Vec::new(),
         }
     }
 
@@ -995,6 +1055,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     state.auth_input.insert(&text);
                     state.auth_error = None;
                 }
+                Screen::Chat if state.approval.is_some() => {}
                 Screen::Chat if state.preferences_open => {}
                 Screen::Chat if state.palette_open => state.palette_query.insert(&text),
                 Screen::Chat => state.composer.insert(&text),
@@ -1081,6 +1142,34 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     Vec::new()
                 }
                 Screen::Chat => {
+                    if state.approval.is_some() {
+                        // The consent prompt is modal: only its options react.
+                        let rects = match &state.approval {
+                            Some(prompt) => layout::approval_option_rects(
+                                state.width,
+                                state.height,
+                                &prompt.request,
+                            ),
+                            None => Vec::new(),
+                        };
+                        if let Some(index) = rects.iter().position(|rect| {
+                            column >= rect.x
+                                && column < rect.x + rect.width
+                                && row >= rect.y
+                                && row < rect.y + rect.height
+                        }) {
+                            if let Some(prompt) = &mut state.approval {
+                                prompt.selected = index;
+                            }
+                            let decision = state
+                                .approval
+                                .as_ref()
+                                .map(ApprovalPrompt::selected_decision)
+                                .unwrap_or(ApprovalDecision::Deny);
+                            return resolve_approval(state, decision);
+                        }
+                        return Vec::new();
+                    }
                     if state.preferences_open {
                         let rects = state.workspace_rects();
                         return match layout::preferences_row_at(
@@ -1261,6 +1350,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             request_id,
             outcome,
         } => tool_finished(state, request_id, &outcome),
+        AppEvent::Agent { request_id, event } => agent_event(state, request_id, *event),
         AppEvent::Key(key) => match state.screen {
             Screen::Chat => chat_key(state, key),
             Screen::Launch => {
@@ -1380,7 +1470,7 @@ fn activate_welcome(state: &mut AppState, index: usize) -> Vec<Effect> {
 /// controls; the composer scrolls the draft; the sidebar scrolls its list;
 /// everything else scrolls the transcript.
 fn route_wheel(state: &mut AppState, column: u16, row: u16, up: bool) {
-    if state.preferences_open {
+    if state.approval.is_some() || state.preferences_open {
         return;
     }
     if state.tool_output.is_some() {
@@ -1866,11 +1956,11 @@ fn history_messages(state: &AppState) -> Vec<crate::chat::Message> {
     state
         .transcript
         .iter()
-        .filter(|entry| !entry.cancelled)
+        .filter(|entry| !entry.cancelled && entry.role != ChatRole::Activity)
         .map(|entry| crate::chat::Message {
             role: match entry.role {
                 ChatRole::User => crate::chat::Role::User,
-                ChatRole::Assistant => crate::chat::Role::Assistant,
+                ChatRole::Assistant | ChatRole::Activity => crate::chat::Role::Assistant,
             },
             content: entry.text.clone(),
         })
@@ -1917,26 +2007,63 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
     let request_id = state.next_request_id;
     state.next_request_id += 1;
     state.turn_id += 1;
-    let mut messages = history_messages(state);
-    messages.push(crate::chat::Message {
-        role: crate::chat::Role::User,
-        content: text.clone(),
-    });
+    // With an authorized project, an ordinary question runs through the
+    // engine agent loop (the model decides whether tools are useful).
+    // Without one, it stays a plain chat request.
+    let agent = state.project_access == ProjectAccess::Trusted;
+    let history = history_messages(state);
+    if !agent {
+        let mut messages = history.clone();
+        messages.push(crate::chat::Message {
+            role: crate::chat::Role::User,
+            content: text.clone(),
+        });
+        state
+            .transcript
+            .push(TranscriptEntry::new(ChatRole::User, &text));
+        state
+            .transcript
+            .push(TranscriptEntry::new(ChatRole::Assistant, ""));
+        state.composer.clear();
+        state.slash_selected = 0;
+        state.chat_phase = ChatPhase::Connecting { request_id };
+        state.follow_tail = true;
+        let mut effects = vec![Effect::SendChat {
+            request_id,
+            messages,
+        }];
+        // Local history only; a session is created on first use by the loop.
+        if state.history_mode == crate::session_store::HistoryMode::Local {
+            effects.push(Effect::AppendHistory {
+                session_id: state
+                    .active_session
+                    .as_ref()
+                    .map(|session| session.id.clone()),
+                title: Some(crate::session_store::title_from_message(&text)),
+                turn: state.turn_id as u32,
+                role: "user",
+                content: text,
+                state: crate::session_store::MessageState::Completed,
+                usage_json: None,
+            });
+        }
+        return effects;
+    }
+
     state
         .transcript
         .push(TranscriptEntry::new(ChatRole::User, &text));
-    state
-        .transcript
-        .push(TranscriptEntry::new(ChatRole::Assistant, ""));
     state.composer.clear();
     state.slash_selected = 0;
     state.chat_phase = ChatPhase::Connecting { request_id };
+    state.agent_active = Some(request_id);
+    state.agent_answer_open = false;
     state.follow_tail = true;
-    let mut effects = vec![Effect::SendChat {
+    let mut effects = vec![Effect::StartAgent {
         request_id,
-        messages,
+        question: text.clone(),
+        history,
     }];
-    // Local history only; a session is created on first use by the loop.
     if state.history_mode == crate::session_store::HistoryMode::Local {
         effects.push(Effect::AppendHistory {
             session_id: state
@@ -2095,6 +2222,20 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
         Some("/files") => files_command(state, text),
         Some("/read") => read_command(state, text),
         Some("/search-code") => search_code_command(state, text),
+        Some("/evidence") => {
+            if state.last_agent_evidence.is_empty() {
+                state.notify(
+                    NoticeKind::Info,
+                    "No agent evidence yet. Trust a project and ask a project question first.",
+                );
+            } else {
+                state.tool_output = Some(OutputPanel::info(
+                    "evidence · last agent run",
+                    state.last_agent_evidence.clone(),
+                ));
+            }
+            Vec::new()
+        }
         Some("/chats") => toggle_sidebar(state),
         Some("/resume") => {
             if !state.sidebar_open {
@@ -2284,6 +2425,39 @@ fn project_command(state: &mut AppState, text: &str) -> Vec<Effect> {
             );
             Vec::new()
         }
+        share if share == "share" || share.starts_with("share ") => {
+            let mode = share.strip_prefix("share").unwrap_or("").trim();
+            match mode {
+                "" => state.notify(
+                    NoticeKind::Info,
+                    format!(
+                        "Provider sharing: {}. Sending project excerpts to the model requires an approval per run or /project share session.",
+                        state.provider_consent.label()
+                    ),
+                ),
+                "session" | "on" => {
+                    state.provider_consent.grant_session();
+                    state.notify(
+                        NoticeKind::Info,
+                        "Provider sharing allowed for this session. Excluded files are still never read.",
+                    );
+                }
+                "off" | "revoke" => {
+                    state.provider_consent.revoke();
+                    state.notify(
+                        NoticeKind::Warning,
+                        "Provider sharing revoked. An active run stops before its next transfer.",
+                    );
+                }
+                other => state.notify(
+                    NoticeKind::Error,
+                    format!(
+                        "Unknown /project share argument {other:?}. Use /project share, /project share session or /project share off."
+                    ),
+                ),
+            }
+            Vec::new()
+        }
         other => {
             state.notify(
                 NoticeKind::Error,
@@ -2300,8 +2474,7 @@ fn project_details(state: &AppState) -> Vec<String> {
     let mut lines = vec![
         format!("name       {}", state.project),
         format!("identity   {}", state.project_id),
-        format!("root       {}", state.project_root),
-        format!("directory  {}", state.project_dir.display()),
+        format!("root       {}", state.project_dir.display()),
     ];
     match (&state.project_kind, &state.project_blocked) {
         (_, Some(reason)) => lines.push(format!("workspace  unavailable: {reason}")),
@@ -2323,6 +2496,10 @@ fn project_details(state: &AppState) -> Vec<String> {
     }
     lines.push(String::from(
         "privacy    tool output stays local; it never enters the conversation or model context",
+    ));
+    lines.push(format!(
+        "sharing    provider content: {} - ask a project question to approve per run",
+        state.provider_consent.label()
     ));
     lines
 }
@@ -2556,6 +2733,295 @@ fn tool_finished(state: &mut AppState, request_id: u64, outcome: &ToolOutcome) -
     Vec::new()
 }
 
+// ---- Agent run events ----
+
+/// The activity group for the current run, created on first use.
+fn activity_entry(state: &mut AppState) -> &mut TranscriptEntry {
+    let existing = state
+        .transcript
+        .iter()
+        .rposition(|entry| entry.role == ChatRole::Activity);
+    match existing {
+        Some(index) => &mut state.transcript[index],
+        None => {
+            state.transcript.push(TranscriptEntry::new(
+                ChatRole::Activity,
+                "Inspecting project…",
+            ));
+            state.transcript.last_mut().expect("just pushed")
+        }
+    }
+}
+
+fn approval_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    let Some(mut prompt) = state.approval.clone() else {
+        return Vec::new();
+    };
+    match key {
+        Key::Esc | Key::Char('n') | Key::Char('N') => {
+            resolve_approval(state, ApprovalDecision::Deny)
+        }
+        Key::Enter => {
+            let decision = prompt.selected_decision();
+            resolve_approval(state, decision)
+        }
+        Key::Left | Key::Up | Key::BackTab => {
+            prompt.selected = prompt.selected.saturating_sub(1);
+            state.approval = Some(prompt);
+            Vec::new()
+        }
+        Key::Right | Key::Down | Key::Tab => {
+            prompt.selected = (prompt.selected + 1).min(2);
+            state.approval = Some(prompt);
+            Vec::new()
+        }
+        Key::Char('y') | Key::Char('1') => resolve_approval(state, ApprovalDecision::AllowOnce),
+        Key::Char('Y') | Key::Char('2') => resolve_approval(state, ApprovalDecision::AllowSession),
+        Key::Char('3') => resolve_approval(state, ApprovalDecision::Deny),
+        Key::CtrlC => {
+            state.approval = None;
+            cancel_active(state, CancelReason::CtrlC)
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn resolve_approval(state: &mut AppState, decision: ApprovalDecision) -> Vec<Effect> {
+    let Some(prompt) = state.approval.take() else {
+        return Vec::new();
+    };
+    state.notify(
+        NoticeKind::Info,
+        format!("Project content sharing: {}.", decision.label()),
+    );
+    vec![Effect::ResolveApproval {
+        request_id: prompt.request_id,
+        decision,
+    }]
+}
+
+fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<Effect> {
+    // Late events from a cancelled or replaced run change nothing.
+    if state.agent_active != Some(request_id) {
+        return Vec::new();
+    }
+    match event {
+        AgentEvent::State(agent_state) => {
+            use crate::agent::AgentState;
+            match agent_state {
+                AgentState::ExecutingTool
+                | AgentState::ReceivingObservation
+                | AgentState::AwaitingAuthorization => {
+                    if matches!(state.chat_phase, ChatPhase::Connecting { .. }) {
+                        state.chat_phase = ChatPhase::Waiting {
+                            request_id,
+                            started_ms: state.elapsed_ms,
+                        };
+                    }
+                }
+                AgentState::GeneratingAnswer => {
+                    if matches!(
+                        state.chat_phase,
+                        ChatPhase::Connecting { .. } | ChatPhase::Waiting { .. }
+                    ) {
+                        state.chat_phase = ChatPhase::Generating {
+                            request_id,
+                            started_ms: state.elapsed_ms,
+                        };
+                    }
+                }
+                _ => {}
+            }
+            Vec::new()
+        }
+        AgentEvent::ToolStarted { label, .. } => {
+            let entry = activity_entry(state);
+            if entry.text == "Inspecting project…" {
+                entry.text.clear();
+            }
+            if !entry.text.is_empty() {
+                entry.text.push('\n');
+            }
+            entry.text.push_str(&format!("  … {label}"));
+            state.agent_answer_open = false;
+            Vec::new()
+        }
+        AgentEvent::ToolFinished { activity, .. } => {
+            let entry = activity_entry(state);
+            let mut lines: Vec<String> = entry.text.lines().map(str::to_string).collect();
+            if lines.last().is_some_and(|line| line.starts_with("  …")) {
+                lines.pop();
+            }
+            lines.push(format!("  {activity}"));
+            entry.text = lines.join("\n");
+            state.agent_answer_open = false;
+            Vec::new()
+        }
+        AgentEvent::AnswerDelta(text) => {
+            if !state.agent_answer_open {
+                state
+                    .transcript
+                    .push(TranscriptEntry::new(ChatRole::Assistant, ""));
+                state.agent_answer_open = true;
+                if matches!(
+                    state.chat_phase,
+                    ChatPhase::Connecting { .. } | ChatPhase::Waiting { .. }
+                ) {
+                    state.chat_phase = ChatPhase::Generating {
+                        request_id,
+                        started_ms: state.elapsed_ms,
+                    };
+                }
+            }
+            if let Some(entry) = state
+                .transcript
+                .iter_mut()
+                .rev()
+                .find(|entry| entry.role == ChatRole::Assistant)
+            {
+                entry.text.push_str(&text);
+            }
+            Vec::new()
+        }
+        AgentEvent::ApprovalNeeded { request } => {
+            state.agent_answer_open = false;
+            state.approval = Some(ApprovalPrompt {
+                request_id,
+                request: *request,
+                selected: 0,
+            });
+            Vec::new()
+        }
+        AgentEvent::Usage(usage) => {
+            state.last_usage = Some(usage);
+            Vec::new()
+        }
+        AgentEvent::Finished(outcome) => finish_agent(state, request_id, &outcome),
+    }
+}
+
+fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -> Vec<Effect> {
+    state.agent_active = None;
+    state.approval = None;
+    state.agent_answer_open = false;
+    state.last_agent_evidence = outcome
+        .observations
+        .iter()
+        .map(|observation| {
+            format!(
+                "{} = {} · {}",
+                observation.evidence_id,
+                observation.reference(),
+                observation.outcome.summary()
+            )
+        })
+        .collect();
+    if !outcome.observations.is_empty() {
+        state.last_agent_evidence.push(String::from(
+            "note: a citation proves the source was observed, not that the interpretation is correct",
+        ));
+    }
+    if !matches!(outcome.stop, AgentStopReason::Completed) {
+        let entry = activity_entry(state);
+        if entry.text == "Inspecting project…" {
+            entry.text.clear();
+        }
+        if !entry.text.is_empty() {
+            entry.text.push('\n');
+        }
+        entry
+            .text
+            .push_str(&format!("  stopped: {}", outcome.summary()));
+    }
+    state.chat_phase = match &outcome.stop {
+        AgentStopReason::Completed => ChatPhase::Completed {
+            request_id,
+            elapsed_ms: 0,
+        },
+        AgentStopReason::Cancelled => ChatPhase::Cancelled {
+            request_id,
+            reason: CancelReason::Escape,
+        },
+        other => ChatPhase::Failed {
+            request_id,
+            message: format!("run {}: {}", other.label(), other.detail().unwrap_or("")),
+        },
+    };
+    // The streamed answer is already visible; only the final text is stored.
+    let mut effects = Vec::new();
+    if let Some(answer) = &outcome.answer {
+        let last = state
+            .transcript
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.role == ChatRole::Assistant);
+        match last {
+            Some(entry) if entry.text.ends_with(&answer.text) => {}
+            _ if !answer.text.is_empty() => {
+                state
+                    .transcript
+                    .push(TranscriptEntry::new(ChatRole::Assistant, &answer.text));
+            }
+            _ => {}
+        }
+        if state.history_mode == crate::session_store::HistoryMode::Local && !answer.text.is_empty()
+        {
+            effects.push(Effect::AppendHistory {
+                session_id: state
+                    .active_session
+                    .as_ref()
+                    .map(|session| session.id.clone()),
+                title: None,
+                turn: state.turn_id as u32,
+                role: "assistant",
+                content: answer.text.clone(),
+                state: crate::session_store::MessageState::Completed,
+                usage_json: state
+                    .last_usage
+                    .as_ref()
+                    .and_then(|usage| serde_json::to_string(usage).ok()),
+            });
+        }
+        if !answer.invalid_citations.is_empty() {
+            state.notify(
+                NoticeKind::Warning,
+                format!(
+                    "The answer cites evidence that was not observed: {}.",
+                    answer.invalid_citations.join(", ")
+                ),
+            );
+        } else if answer.ungrounded {
+            state.notify(
+                NoticeKind::Warning,
+                "The answer cites no observed project evidence; treat it as unverified.",
+            );
+        }
+    }
+    match &outcome.stop {
+        AgentStopReason::ProviderAccessDenied => state.notify(
+            NoticeKind::Info,
+            "Project content was not sent to the provider; the answer used the conversation only.",
+        ),
+        AgentStopReason::ProviderAccessRevoked => state.notify(
+            NoticeKind::Warning,
+            "Project content sharing was revoked; the run stopped before the next transfer.",
+        ),
+        AgentStopReason::BudgetExhausted(detail) => state.notify(
+            NoticeKind::Warning,
+            format!("Run stopped by its budget: {detail}. Observed evidence is kept."),
+        ),
+        AgentStopReason::NoProgress(detail) => state.notify(
+            NoticeKind::Warning,
+            format!("Run stopped to avoid a loop: {detail}."),
+        ),
+        AgentStopReason::Failed(detail) => {
+            state.notify(NoticeKind::Error, format!("Run failed: {detail}."))
+        }
+        _ => {}
+    }
+    effects
+}
+
 fn cancel_active(state: &mut AppState, reason: CancelReason) -> Vec<Effect> {
     if !state.chat_phase.is_active() {
         return Vec::new();
@@ -2751,6 +3217,9 @@ fn palette_key(state: &mut AppState, key: Key) -> Vec<Effect> {
 }
 
 fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    if state.approval.is_some() {
+        return approval_key(state, key);
+    }
     if state.preferences_open {
         return preferences_key(state, key);
     }
@@ -4371,6 +4840,7 @@ mod tests {
         let mut app = chat_state();
         app.project = String::from("myapp");
         app.project_id = String::from("p-abc");
+        app.project_dir = std::path::PathBuf::from("c:/work/myapp");
         app.project_root = String::from("c:/work/myapp");
         app.project_kind = Some(ProjectKind::Git);
         send_message(&mut app, "/project");
@@ -4378,7 +4848,14 @@ mod tests {
         let text = panel.lines.join("\n");
         assert!(text.contains("myapp"));
         assert!(text.contains("p-abc"));
-        assert!(text.contains("c:/work/myapp"));
+        assert!(
+            text.matches("myapp").count() >= 2,
+            "the project is named and located"
+        );
+        assert!(
+            text.matches("c:/work/myapp").count() + text.matches("c:\\work\\myapp").count() == 1,
+            "one path representation, not two: {text}"
+        );
         assert!(text.contains("git root"));
         assert!(text.contains("not authorized"));
         assert!(text.contains("never enters the conversation"));
@@ -4556,6 +5033,265 @@ mod tests {
         assert!(app.sidebar_open);
         assert_eq!(app.sidebar_mode, SidebarMode::Search);
         assert_eq!(app.sidebar_search.text(), "needle");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- Agent runs ----
+
+    fn agent_state(request_id: u64) -> AppState {
+        let mut app = chat_state();
+        app.agent_active = Some(request_id);
+        app.chat_phase = ChatPhase::Connecting { request_id };
+        app
+    }
+
+    fn feed_agent(app: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<Effect> {
+        reduce(
+            app,
+            AppEvent::Agent {
+                request_id,
+                event: Box::new(event),
+            },
+        )
+    }
+
+    fn answer_outcome(text: &str) -> AgentOutcome {
+        AgentOutcome {
+            run_id: String::from("run-1"),
+            state: crate::agent::AgentState::Completed,
+            stop: AgentStopReason::Completed,
+            answer: Some(crate::agent::decision::AgentAnswer {
+                kind: crate::agent::decision::AnswerKind::Answer,
+                text: text.to_string(),
+                citations: Vec::new(),
+                invalid_citations: Vec::new(),
+                ungrounded: false,
+            }),
+            observations: Vec::new(),
+            stats: crate::agent::AgentStats::default(),
+            partial_text: String::new(),
+        }
+    }
+
+    #[test]
+    fn approval_prompt_is_modal_and_resolves_a_decision() {
+        let mut app = agent_state(5);
+        let request = ApprovalRequest::new(
+            "demo",
+            "SubQ Savant 1.4",
+            "api.subq.ai",
+            "searching for \"x\"",
+        );
+        feed_agent(
+            &mut app,
+            5,
+            AgentEvent::ApprovalNeeded {
+                request: Box::new(request.clone()),
+            },
+        );
+        assert!(app.approval.is_some());
+        // Ordinary typing cannot reach the composer while the prompt is open.
+        let before = app.composer.text();
+        reduce(&mut app, AppEvent::Key(Key::Char('x')));
+        assert_eq!(app.composer.text(), before);
+        // Navigation and confirmation produce the typed decision.
+        reduce(&mut app, AppEvent::Key(Key::Right));
+        assert_eq!(app.approval.as_ref().unwrap().selected, 1);
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert_eq!(
+            effects,
+            vec![Effect::ResolveApproval {
+                request_id: 5,
+                decision: ApprovalDecision::AllowSession,
+            }]
+        );
+        assert!(app.approval.is_none());
+
+        // A mouse click on an option resolves it too.
+        feed_agent(
+            &mut app,
+            5,
+            AgentEvent::ApprovalNeeded {
+                request: Box::new(request),
+            },
+        );
+        let rects = layout::approval_option_rects(
+            app.width,
+            app.height,
+            &app.approval.as_ref().unwrap().request,
+        );
+        let deny = rects[2];
+        let effects = reduce(
+            &mut app,
+            AppEvent::Mouse {
+                column: deny.x + 1,
+                row: deny.y,
+                pressed: true,
+            },
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::ResolveApproval {
+                request_id: 5,
+                decision: ApprovalDecision::Deny,
+            }]
+        );
+    }
+
+    #[test]
+    fn agent_events_build_one_activity_group_and_stream_the_answer() {
+        let mut app = agent_state(7);
+        feed_agent(
+            &mut app,
+            7,
+            AgentEvent::ToolStarted {
+                call_id: String::from("c1"),
+                label: String::from("searching for \"x\""),
+            },
+        );
+        feed_agent(
+            &mut app,
+            7,
+            AgentEvent::ToolFinished {
+                call_id: String::from("c1"),
+                activity: String::from("✓ search · 2 match(es) · 4 ms [E1]"),
+                evidence_id: String::from("E1"),
+            },
+        );
+        let activity: Vec<&TranscriptEntry> = app
+            .transcript
+            .iter()
+            .filter(|entry| entry.role == ChatRole::Activity)
+            .collect();
+        assert_eq!(activity.len(), 1, "one compact group per run");
+        assert!(activity[0].text.contains("✓ search"));
+        assert!(
+            !activity[0].text.contains('…'),
+            "the pending line is replaced"
+        );
+
+        feed_agent(
+            &mut app,
+            7,
+            AgentEvent::AnswerDelta(String::from("Found [E1].")),
+        );
+        let last = app.transcript.last().unwrap();
+        assert_eq!(last.role, ChatRole::Assistant);
+        assert_eq!(last.text, "Found [E1].");
+        assert!(matches!(app.chat_phase, ChatPhase::Generating { .. }));
+    }
+
+    #[test]
+    fn finishing_an_agent_run_persists_only_the_final_answer() {
+        let mut app = agent_state(9);
+        feed_agent(
+            &mut app,
+            9,
+            AgentEvent::ToolFinished {
+                call_id: String::from("c1"),
+                activity: String::from("✓ list · 3 entries [E1]"),
+                evidence_id: String::from("E1"),
+            },
+        );
+        feed_agent(
+            &mut app,
+            9,
+            AgentEvent::AnswerDelta(String::from("Final [E1].")),
+        );
+        let effects = feed_agent(
+            &mut app,
+            9,
+            AgentEvent::Finished(Box::new(answer_outcome("Final [E1]."))),
+        );
+        let persisted: Vec<&Effect> = effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::AppendHistory { .. }))
+            .collect();
+        assert_eq!(persisted.len(), 1);
+        match persisted[0] {
+            Effect::AppendHistory { role, content, .. } => {
+                assert_eq!(*role, "assistant");
+                assert_eq!(content, "Final [E1].");
+                assert!(!content.contains("✓ list"), "activity is not persisted");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(app.agent_active.is_none());
+        assert!(matches!(app.chat_phase, ChatPhase::Completed { .. }));
+        // A late delta after the terminal event is dropped by identity.
+        let len = app.transcript.len();
+        feed_agent(&mut app, 9, AgentEvent::AnswerDelta(String::from("late")));
+        assert_eq!(app.transcript.len(), len);
+    }
+
+    #[test]
+    fn session_only_history_persists_no_agent_answer() {
+        let mut app = agent_state(9);
+        app.history_mode = crate::session_store::HistoryMode::SessionOnly;
+        let effects = feed_agent(
+            &mut app,
+            9,
+            AgentEvent::Finished(Box::new(answer_outcome("Answer."))),
+        );
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::AppendHistory { .. })));
+    }
+
+    #[test]
+    fn activity_entries_never_enter_model_history() {
+        let mut app = chat_state();
+        app.transcript
+            .push(TranscriptEntry::new(ChatRole::User, "question"));
+        app.transcript
+            .push(TranscriptEntry::new(ChatRole::Activity, "✓ list [E1]"));
+        app.transcript
+            .push(TranscriptEntry::new(ChatRole::Assistant, "answer"));
+        let history = history_messages(&app);
+        assert_eq!(history.len(), 2);
+        assert!(history
+            .iter()
+            .all(|message| !message.content.contains("✓ list")));
+    }
+
+    #[test]
+    fn new_conversation_waits_for_an_agent_run() {
+        let mut app = agent_state(3);
+        reduce(&mut app, AppEvent::Key(Key::CtrlN));
+        assert_eq!(app.agent_active, Some(3));
+        assert!(matches!(app.chat_phase, ChatPhase::Connecting { .. }));
+        assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Warning);
+    }
+
+    #[test]
+    fn revocation_updates_consent_immediately() {
+        let mut app = chat_state();
+        app.provider_consent.grant_session();
+        assert!(app.provider_consent.session_granted());
+        send_message(&mut app, "/project share off");
+        assert!(!app.provider_consent.session_granted());
+        let epoch = app.provider_consent.epoch();
+        send_message(&mut app, "/project share session");
+        assert!(app.provider_consent.session_granted());
+        assert!(app.provider_consent.epoch() >= epoch);
+    }
+
+    #[test]
+    fn trusted_projects_route_questions_through_the_agent() {
+        let dir = temp_project("routing");
+        let mut app = trusted_state(&dir);
+        let effects = send_message(&mut app, "Where is history stored?");
+        assert!(
+            matches!(effects[0], Effect::StartAgent { .. }),
+            "an authorized project runs the agent loop: {effects:?}"
+        );
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::SendChat { .. })));
+        // Untrusted projects keep plain chat.
+        let mut plain = chat_state();
+        let effects = send_message(&mut plain, "hello");
+        assert!(matches!(effects[0], Effect::SendChat { .. }));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

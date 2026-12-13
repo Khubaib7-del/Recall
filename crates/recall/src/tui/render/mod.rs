@@ -1,5 +1,6 @@
 //! Frame rendering. Pure: reads [`AppState`], writes to the frame buffer.
 
+pub mod approval;
 pub mod auth;
 pub mod chat;
 pub mod components;
@@ -48,6 +49,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut chat
             sidebar::draw(frame, state, theme);
             preferences::draw(frame, state, theme, area);
             output::draw(frame, state, theme, area);
+            approval::draw(frame, state, theme, area);
         }
     }
 }

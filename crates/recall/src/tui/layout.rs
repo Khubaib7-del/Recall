@@ -3,6 +3,7 @@
 //! Mouse hit-testing and drawing must agree on where things are, so the
 //! layout math lives here, independent of both.
 
+use crate::agent::consent::ApprovalRequest;
 use crate::tui::app::AuthFocus;
 use ratatui::layout::Rect;
 
@@ -507,6 +508,46 @@ pub fn output_rect(conversation: Rect) -> Rect {
 /// Content rows inside the output panel's border.
 pub fn output_inner_rows(conversation: Rect) -> usize {
     output_rect(conversation).height.saturating_sub(2) as usize
+}
+
+// ---- Provider-consent approval prompt ----
+
+/// Widest the approval panel gets.
+pub const APPROVAL_WIDTH: u16 = 76;
+/// Number of approval options.
+pub const APPROVAL_OPTIONS: u16 = 3;
+
+/// Centered consent panel sized to the request details plus the options.
+pub fn approval_rect(area: Rect, request: &ApprovalRequest) -> Rect {
+    let width = APPROVAL_WIDTH.min(area.width.saturating_sub(4)).max(24);
+    // One row per detail line, one gap, the options, and two borders.
+    let content = request.lines().len() as u16 + 1 + APPROVAL_OPTIONS;
+    let height = (content + 2).min(area.height.saturating_sub(2)).max(6);
+    Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    }
+}
+
+/// Option rows at the bottom of the panel, one full-width row each.
+pub fn approval_option_rects(width: u16, height: u16, request: &ApprovalRequest) -> Vec<Rect> {
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    let rect = approval_rect(area, request);
+    (0..APPROVAL_OPTIONS as usize)
+        .map(|index| Rect {
+            x: rect.x + 2,
+            y: rect.y + rect.height - 1 - APPROVAL_OPTIONS + index as u16,
+            width: rect.width.saturating_sub(4),
+            height: 1,
+        })
+        .collect()
 }
 
 #[cfg(test)]
