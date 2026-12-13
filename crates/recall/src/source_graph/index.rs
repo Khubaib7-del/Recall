@@ -8,12 +8,14 @@
 //! Updates are incremental by content digest: an unchanged file is not
 //! reparsed, a changed file has its previous nodes and edges removed before
 //! the new ones are inserted, a deleted file is removed entirely, and a file
-//! whose digest reappears at another path is reported as a rename. Edges that
-//! pointed into removed or renamed symbols are dropped, so no stale
-//! relationship survives. Resolution is name-and-path based: an edge is
-//! `resolved` only when exactly one local definition matched, `ambiguous` when
-//! several did (with the candidates recorded), and `candidate` for external
-//! import targets. Nothing here claims compiler-level understanding.
+//! whose digest reappears at another path is reported as a rename. When a
+//! file's declarations change, the unchanged files are re-resolved from their
+//! kept pending references (never re-parsed), so a caller still points at a
+//! renamed-and-restored definition and no stale relationship survives.
+//! Resolution is name-and-path based: an edge is `resolved` only when exactly
+//! one local definition matched, `ambiguous` when several did (with the
+//! candidates recorded), and `candidate` for external import targets. Nothing
+//! here claims compiler-level understanding.
 
 use super::duplicates::{self, DuplicateCandidate, Fingerprint};
 use super::graph::{Confidence, EdgeKind, SourceGraph, SymbolEdge, SymbolNode};
@@ -160,6 +162,9 @@ pub struct IndexReport {
     pub files_indexed: usize,
     pub files_unchanged: usize,
     pub files_removed: usize,
+    /// Unchanged files whose references were re-resolved (not re-parsed)
+    /// because another file's declarations changed.
+    pub files_re_resolved: usize,
     pub files_skipped: usize,
     /// Bounded detail for skipped files (the count above is exact).
     pub skipped: Vec<SkippedFile>,
@@ -191,6 +196,9 @@ impl IndexReport {
         );
         if !self.renames.is_empty() {
             text.push_str(&format!(" · {} rename(s)", self.renames.len()));
+        }
+        if self.files_re_resolved > 0 {
+            text.push_str(&format!(" · {} re-resolved", self.files_re_resolved));
         }
         if self.stale_edges_removed > 0 {
             text.push_str(&format!(" · {} stale edge(s)", self.stale_edges_removed));
@@ -246,8 +254,14 @@ pub struct SourceIndex {
     workspace_id: String,
     graph: SourceGraph,
     files: BTreeMap<String, FileRecord>,
+    /// Pending references per file, kept so an unchanged file can be
+    /// re-resolved against a changed set of definitions without reparsing it.
+    refs: BTreeMap<String, Vec<PendingRef>>,
     fingerprints: BTreeMap<String, Fingerprint>,
     duplicates: Vec<DuplicateCandidate>,
+    /// A stopped operation may have left part of the graph unresolved; the
+    /// next operation re-resolves everything once before trusting the index.
+    dirty: bool,
 }
 
 /// Content read from one file through the authorized scope.
@@ -601,9 +615,12 @@ impl SourceIndex {
         renames.sort_by(|a, b| a.to.cmp(&b.to));
         report.renames = renames;
 
-        // Invalidate removed files completely.
+        // Invalidate removed files completely. A removed declaration can
+        // invalidate references held by unchanged files, so note it.
+        let mut structure_changed = std::mem::take(&mut self.dirty);
         for path in &removed {
-            self.remove_file(path);
+            let (nodes, _edges) = self.remove_file(path);
+            structure_changed |= nodes > 0;
             report.files_removed += 1;
         }
 
@@ -617,14 +634,19 @@ impl SourceIndex {
                 *stop = Some(reason);
                 break;
             }
+            let before = self.graph.file_symbol_keys(&path);
             self.remove_file(&path);
             let extraction = parse::parse_rust(&path, &source.digest, &source.text);
             let (inserted, truncated) = self.insert_nodes(&extraction, limits);
+            if before != self.graph.file_symbol_keys(&path) {
+                structure_changed = true;
+            }
             node_counts.insert(path.clone(), inserted);
             report.truncated |= truncated;
             parsed.push((path, source, extraction));
         }
         let tables = ResolutionTables::build(&self.graph);
+        let mut resolved_now: BTreeSet<String> = BTreeSet::new();
         for (path, source, extraction) in parsed {
             if let Some(reason) = check_stop(cancel, deadline) {
                 *stop = Some(reason);
@@ -649,6 +671,7 @@ impl SourceIndex {
             report.ambiguous_references += ambiguous;
             let symbols = node_counts.get(&path).copied().unwrap_or(0);
             report.symbols += symbols;
+            resolved_now.insert(path.clone());
             self.files.insert(
                 path.clone(),
                 FileRecord {
@@ -665,15 +688,62 @@ impl SourceIndex {
             );
         }
 
+        // A declaration that appeared, disappeared or changed shape can change
+        // how unchanged files resolve. Their pending references are re-resolved
+        // against the new graph - no file is parsed again.
+        if structure_changed {
+            let unchanged: Vec<String> = self
+                .files
+                .keys()
+                .filter(|path| !resolved_now.contains(*path))
+                .cloned()
+                .collect();
+            for path in unchanged {
+                if let Some(reason) = check_stop(cancel, deadline) {
+                    *stop = Some(reason);
+                    break;
+                }
+                let refs = self.refs.remove(&path).unwrap_or_default();
+                let digest = self.files.get(&path).map(|record| record.digest.clone());
+                let Some(digest) = digest else {
+                    self.refs.insert(path, refs);
+                    continue;
+                };
+                if refs.is_empty() {
+                    self.refs.insert(path, refs);
+                    continue;
+                }
+                self.graph.remove_edges_of_file(&path);
+                let (edges, unresolved, ambiguous, truncated) =
+                    self.resolve_refs(&path, &digest, &refs, limits, &tables);
+                self.refs.insert(path.clone(), refs);
+                report.truncated |= truncated;
+                report.files_re_resolved += 1;
+                if let Some(record) = self.files.get_mut(&path) {
+                    record.edges = edges;
+                    record.unresolved_refs = unresolved;
+                    record.ambiguous_refs = ambiguous;
+                }
+            }
+        }
+
+        // A stopped operation may leave files resolved against a partial
+        // graph; the next one starts by re-resolving them.
+        if stop.is_some() {
+            self.dirty = true;
+        }
+
         // A removed or renamed symbol leaves edges pointing at nothing.
         report.stale_edges_removed = self.graph.drop_dangling_edges();
+        self.graph.drop_orphan_externals();
         self.duplicates = duplicates::candidates(&self.fingerprints, limits.max_duplicate_pairs);
         report.duplicate_candidates = self.duplicates.len();
     }
 
-    /// Remove one file's nodes, edges and fingerprints.
-    fn remove_file(&mut self, path: &str) {
-        self.graph.remove_file(path);
+    /// Remove one file's nodes, edges, references and fingerprints. Returns
+    /// the removed node and edge counts.
+    fn remove_file(&mut self, path: &str) -> (usize, usize) {
+        let counts = self.graph.remove_file(path);
         let removed_nodes: Vec<String> = self
             .fingerprints
             .keys()
@@ -683,7 +753,9 @@ impl SourceIndex {
         for id in removed_nodes {
             self.fingerprints.remove(&id);
         }
+        self.refs.remove(path);
         self.files.remove(path);
+        counts
     }
 
     /// Insert one parsed file and resolve its pending references.
@@ -711,13 +783,35 @@ impl SourceIndex {
     }
 
     /// Phase B: resolve one parsed file's pending references now that every
-    /// changed file's nodes exist. Returns (edges, unresolved, ambiguous,
-    /// truncated).
+    /// changed file's nodes exist, and keep those references for later
+    /// re-resolution. Returns (edges, unresolved, ambiguous, truncated).
     fn resolve_extraction(
         &mut self,
         path: &str,
         digest: &str,
         extraction: FileExtraction,
+        limits: &SourceIndexLimits,
+        tables: &ResolutionTables,
+    ) -> (usize, usize, usize, bool) {
+        let FileExtraction {
+            refs, fingerprints, ..
+        } = extraction;
+        let outcome = self.resolve_refs(path, digest, &refs, limits, tables);
+        self.refs.insert(path.to_string(), refs);
+        for fingerprint in fingerprints {
+            self.fingerprints
+                .insert(fingerprint.node.clone(), fingerprint);
+        }
+        outcome
+    }
+
+    /// Resolve one file's pending references against the current graph.
+    /// Returns (edges, unresolved, ambiguous, truncated).
+    fn resolve_refs(
+        &mut self,
+        path: &str,
+        digest: &str,
+        refs: &[PendingRef],
         limits: &SourceIndexLimits,
         tables: &ResolutionTables,
     ) -> (usize, usize, usize, bool) {
@@ -727,8 +821,7 @@ impl SourceIndex {
         let mut ambiguous = 0;
         let mut imports: BTreeMap<String, ImportBinding> = BTreeMap::new();
         // Imports first: their targets are what local names resolve to.
-        for pending in extraction
-            .refs
+        for pending in refs
             .iter()
             .filter(|pending| pending.kind == EdgeKind::Imports)
         {
@@ -754,8 +847,7 @@ impl SourceIndex {
                 }
             }
         }
-        for pending in extraction
-            .refs
+        for pending in refs
             .iter()
             .filter(|pending| pending.kind != EdgeKind::Imports)
         {
@@ -796,10 +888,6 @@ impl SourceIndex {
                 }
                 Resolution::None => unresolved += 1,
             }
-        }
-        for fingerprint in extraction.fingerprints {
-            self.fingerprints
-                .insert(fingerprint.node.clone(), fingerprint);
         }
         (edges, unresolved, ambiguous, truncated)
     }
@@ -1096,7 +1184,13 @@ impl ResolutionTables {
     fn build(graph: &SourceGraph) -> Self {
         let mut by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for node in graph.nodes() {
+        // External targets are outcomes of resolution, never inputs to it:
+        // counting them here would make a later file resolve against an
+        // earlier file's placeholder, which a fresh scan never does.
+        for node in graph
+            .nodes()
+            .filter(|node| node.kind != SymbolKind::External)
+        {
             by_name
                 .entry(node.name.clone())
                 .or_default()
