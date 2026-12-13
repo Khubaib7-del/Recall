@@ -58,6 +58,7 @@ pub enum Key {
     CtrlL,
     CtrlB,
     CtrlF,
+    CtrlN,
     CtrlA,
     CtrlV,
     CtrlX,
@@ -141,7 +142,10 @@ pub enum AppEvent {
         elapsed_ms: u64,
     },
     /// A short status message for the user (copy results, command notes).
-    Notice(String),
+    Notice {
+        kind: NoticeKind,
+        text: String,
+    },
     /// Copy the code block at this index of the last rendered frame.
     CopyCode {
         index: usize,
@@ -184,6 +188,58 @@ pub enum CancelReason {
     Escape,
     CtrlC,
     Superseded,
+}
+
+/// Severity of a transient interface notification. It is presentation only:
+/// notices never enter the transcript, model context or storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    Success,
+    Info,
+    Warning,
+    Error,
+}
+
+impl NoticeKind {
+    /// Ordinary confirmations expire; actionable problems stay.
+    pub fn expires(self) -> bool {
+        matches!(self, NoticeKind::Success | NoticeKind::Info)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NoticeKind::Success => "success",
+            NoticeKind::Info => "info",
+            NoticeKind::Warning => "warning",
+            NoticeKind::Error => "error",
+        }
+    }
+}
+
+/// How long an ordinary confirmation stays on screen.
+pub const NOTICE_TTL_MS: u64 = 3_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    pub text: String,
+    /// Auto-dismiss deadline in milliseconds since launch; `None` stays until
+    /// the user dismisses it.
+    pub expires_at: Option<u64>,
+}
+
+impl Notice {
+    pub fn new(kind: NoticeKind, text: impl Into<String>, now_ms: u64) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+            expires_at: kind.expires().then(|| now_ms + NOTICE_TTL_MS),
+        }
+    }
+
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        self.expires_at.is_some_and(|at| now_ms >= at)
+    }
 }
 
 impl CancelReason {
@@ -461,7 +517,7 @@ pub struct AppState {
     pub hover: Option<usize>,
     pub width: u16,
     pub height: u16,
-    pub notice: Option<String>,
+    pub notice: Option<Notice>,
     pub offline_report: Option<String>,
     pub offline_details: bool,
     pub auth_input: MaskedInput,
@@ -539,6 +595,13 @@ pub struct AppState {
     pub preferences_open: bool,
     pub preferences_selected: usize,
     pub preferences_hover: Option<usize>,
+
+    // ---- Conversation lifecycle ----
+    /// Viewport of each stored conversation, saved when switching away so a
+    /// switch never inherits another conversation's offset.
+    pub saved_viewports: std::collections::HashMap<String, (usize, bool)>,
+    /// Keyboard focus on the temporary New chat entry in the sidebar.
+    pub sidebar_new_selected: bool,
 }
 
 /// What the sidebar is doing with keyboard input.
@@ -626,7 +689,25 @@ impl AppState {
             preferences_open: false,
             preferences_selected: 0,
             preferences_hover: None,
+            saved_viewports: std::collections::HashMap::new(),
+            sidebar_new_selected: false,
         }
+    }
+
+    /// Show a notification. Presentation only: never a transcript entry.
+    pub fn notify(&mut self, kind: NoticeKind, text: impl Into<String>) {
+        self.notice = Some(Notice::new(kind, text, self.elapsed_ms));
+    }
+
+    pub fn notice_text(&self) -> Option<&str> {
+        self.notice.as_ref().map(|notice| notice.text.as_str())
+    }
+
+    /// A notice with a deadline still needs ticks so it can expire.
+    pub fn notice_pending(&self) -> bool {
+        self.notice
+            .as_ref()
+            .is_some_and(|notice| notice.expires_at.is_some())
     }
 
     /// The sidebar is docked on wide terminals and an overlay on narrow ones.
@@ -705,6 +786,9 @@ impl AppState {
             Some(std::time::Duration::from_millis(250))
         } else if self.screen == Screen::Chat && self.chat_phase.is_active() {
             // Elapsed time and batching while a request is in flight.
+            Some(std::time::Duration::from_millis(100))
+        } else if self.notice_pending() {
+            // A transient notice needs ticks to expire.
             Some(std::time::Duration::from_millis(100))
         } else {
             None
@@ -789,6 +873,13 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
         }
         AppEvent::Tick { elapsed_ms } => {
             state.elapsed_ms = elapsed_ms;
+            if state
+                .notice
+                .as_ref()
+                .is_some_and(|notice| notice.is_expired(elapsed_ms))
+            {
+                state.notice = None;
+            }
             if state.screen == Screen::Launch && state.elapsed_ms >= REVEAL_TOTAL_MS {
                 enter_welcome(state);
             }
@@ -921,6 +1012,9 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                             && row < sidebar.y + sidebar.height;
                         if inside_sidebar {
                             state.composer_focused = false;
+                            if row == crate::tui::render::sidebar::NEW_CHAT_ROW {
+                                return new_chat_from_sidebar(state);
+                            }
                             if let Some(index) =
                                 crate::tui::render::sidebar::session_row_at(state, column, row)
                             {
@@ -993,8 +1087,8 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             }
             Vec::new()
         }
-        AppEvent::Notice(text) => {
-            state.notice = Some(text);
+        AppEvent::Notice { kind, text } => {
+            state.notify(kind, text);
             Vec::new()
         }
         AppEvent::SessionsLoaded(sessions) => {
@@ -1003,6 +1097,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             Vec::new()
         }
         AppEvent::SessionRestored { session, messages } => {
+            remember_viewport(state);
             state.conversation_generation += 1;
             // Park the current draft so switching conversations never loses it.
             if !state.composer.is_empty() {
@@ -1025,7 +1120,9 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             state.turn_id = (state.transcript.len() as u64) + 1;
             state.active_session = Some(session);
             state.chat_phase = ChatPhase::Idle;
-            state.follow_tail = true;
+            state.last_usage = None;
+            state.sidebar_new_selected = false;
+            restore_viewport(state);
             state.composer = state
                 .parked_draft
                 .take()
@@ -1035,6 +1132,8 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
         }
         AppEvent::SessionAssigned(session) => {
             state.active_session = Some(session);
+            // The temporary New chat entry became a real conversation.
+            state.sidebar_new_selected = false;
             Vec::new()
         }
         AppEvent::CopyCode {
@@ -1133,7 +1232,16 @@ fn activate_welcome_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             Vec::new()
         }
         Key::Enter | Key::Char(' ') => activate_welcome(state, state.selected),
-        Key::Esc | Key::CtrlC | Key::Char('q') => vec![Effect::Quit],
+        Key::Esc => {
+            // A visible notification is dismissed first; with none, Esc quits.
+            if state.notice.is_some() {
+                state.notice = None;
+                Vec::new()
+            } else {
+                vec![Effect::Quit]
+            }
+        }
+        Key::CtrlC | Key::Char('q') => vec![Effect::Quit],
         _ => Vec::new(),
     }
 }
@@ -1284,11 +1392,14 @@ fn toggle_sidebar(state: &mut AppState) -> Vec<Effect> {
     state.sidebar_mode = SidebarMode::Browse;
     state.composer_focused = !state.sidebar_open;
     if state.sidebar_open {
+        // An unsaved conversation is the temporary New chat entry.
+        state.sidebar_new_selected = state.active_session.is_none();
         keep_sidebar_selection_visible(state);
         vec![Effect::RefreshSessions {
             query: state.sidebar_search.trimmed(),
         }]
     } else {
+        state.sidebar_new_selected = false;
         Vec::new()
     }
 }
@@ -1320,11 +1431,20 @@ fn keep_sidebar_selection_visible(state: &mut AppState) {
 }
 
 /// Re-clamp selection, scroll and hover after the list content changes.
-fn normalize_sidebar(state: &mut AppState) {
+pub fn normalize_sidebar(state: &mut AppState) {
     let count = state.filtered_sessions().len();
     state.sidebar_selected = state.sidebar_selected.min(count.saturating_sub(1));
     state.sidebar_hover = state.sidebar_hover.filter(|index| *index < count);
     keep_sidebar_selection_visible(state);
+}
+
+/// Start a new conversation from the sidebar; the sidebar stays open so the
+/// temporary entry is visible.
+fn new_chat_from_sidebar(state: &mut AppState) -> Vec<Effect> {
+    if start_new_conversation(state) {
+        state.notify(NoticeKind::Info, "New conversation.");
+    }
+    Vec::new()
 }
 
 fn open_selected_session(state: &mut AppState) -> Vec<Effect> {
@@ -1336,9 +1456,10 @@ fn open_selected_session(state: &mut AppState) -> Vec<Effect> {
     // A switch during streaming is refused: a late response must never land
     // in another conversation.
     if state.chat_phase.is_active() {
-        state.notice = Some(String::from(
+        state.notify(
+            NoticeKind::Warning,
             "Cancel the active request before switching conversations.",
-        ));
+        );
         return Vec::new();
     }
     vec![Effect::OpenSession { id }]
@@ -1409,8 +1530,10 @@ fn sidebar_key(state: &mut AppState, key: Key) -> Vec<Effect> {
                 if state.active_session.as_ref().map(|active| active.id == id) == Some(true)
                     && state.chat_phase.is_active()
                 {
-                    state.notice =
-                        Some(String::from("Cannot delete the active streaming session."));
+                    state.notify(
+                        NoticeKind::Warning,
+                        "Cannot delete the active streaming session.",
+                    );
                     return Vec::new();
                 }
                 vec![Effect::DeleteSession { id }]
@@ -1427,19 +1550,39 @@ fn sidebar_key(state: &mut AppState, key: Key) -> Vec<Effect> {
                 Vec::new()
             }
             Key::Up | Key::Char('k') => {
-                state.sidebar_selected = state.sidebar_selected.saturating_sub(1);
-                keep_sidebar_selection_visible(state);
+                if !state.sidebar_new_selected {
+                    if state.sidebar_selected == 0 {
+                        state.sidebar_new_selected = true;
+                        state.sidebar_scroll = 0;
+                    } else {
+                        state.sidebar_selected -= 1;
+                        keep_sidebar_selection_visible(state);
+                    }
+                }
                 Vec::new()
             }
             Key::Down | Key::Char('j') => {
-                let count = state.filtered_sessions().len();
-                if state.sidebar_selected + 1 < count {
-                    state.sidebar_selected += 1;
+                if state.sidebar_new_selected {
+                    state.sidebar_new_selected = false;
+                    state.sidebar_selected = 0;
+                    keep_sidebar_selection_visible(state);
+                } else {
+                    let count = state.filtered_sessions().len();
+                    if state.sidebar_selected + 1 < count {
+                        state.sidebar_selected += 1;
+                    }
+                    keep_sidebar_selection_visible(state);
                 }
-                keep_sidebar_selection_visible(state);
                 Vec::new()
             }
-            Key::Enter => open_selected_session(state),
+            Key::Enter => {
+                if state.sidebar_new_selected {
+                    new_chat_from_sidebar(state)
+                } else {
+                    open_selected_session(state)
+                }
+            }
+            Key::Char('n') => new_chat_from_sidebar(state),
             Key::Char('r') | Key::F2 => {
                 if let Some(session) = state
                     .filtered_sessions()
@@ -1521,6 +1664,70 @@ pub fn enter_chat(state: &mut AppState) {
     state.screen = Screen::Chat;
     state.palette_open = false;
     state.follow_tail = true;
+}
+
+/// Save the current viewport under the active session, if any.
+fn remember_viewport(state: &mut AppState) {
+    if let Some(session) = &state.active_session {
+        state
+            .saved_viewports
+            .insert(session.id.clone(), (state.scroll_top, state.follow_tail));
+    }
+}
+
+/// Load the viewport of the current conversation, or a clean one. The last
+/// frame's measurement belonged to the previous conversation and is dropped.
+fn restore_viewport(state: &mut AppState) {
+    let saved = state
+        .active_session
+        .as_ref()
+        .and_then(|session| state.saved_viewports.get(&session.id).copied());
+    match saved {
+        Some((scroll_top, follow_tail)) => {
+            state.scroll_top = scroll_top;
+            state.follow_tail = follow_tail;
+        }
+        None => {
+            state.scroll_top = 0;
+            state.follow_tail = true;
+        }
+    }
+    state.max_scroll = 0;
+}
+
+/// The one transition for starting a new conversation, shared by `/new`, the
+/// sidebar's New chat entry and its keyboard action.
+///
+/// It detaches the previous session so nothing can append to or rename it,
+/// resets conversation-scoped state and keeps process-wide state: credential,
+/// monotonic request IDs, project identity and preferences. Returns `false`
+/// (changing nothing) while a request is active.
+pub fn start_new_conversation(state: &mut AppState) -> bool {
+    if state.chat_phase.is_active() {
+        state.notify(
+            NoticeKind::Warning,
+            "Cancel the active request before starting a new conversation.",
+        );
+        return false;
+    }
+    remember_viewport(state);
+    state.conversation_generation += 1;
+    state.active_session = None;
+    state.transcript.clear();
+    state.chat_phase = ChatPhase::Idle;
+    state.turn_id = 1;
+    state.last_usage = None;
+    state.scroll_top = 0;
+    state.max_scroll = 0;
+    state.follow_tail = true;
+    state.composer.clear();
+    state.parked_draft = None;
+    state.slash_selected = 0;
+    state.suggestions_dismissed = false;
+    state.palette_open = false;
+    state.last_click = None;
+    state.sidebar_new_selected = state.sidebar_open;
+    true
 }
 
 /// Conversation context for the next provider request. Cancelled partial
@@ -1623,27 +1830,33 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
     match commands::find(name).map(|command| command.name) {
         Some("/quit") => vec![Effect::Quit],
         Some("/clear") => {
-            state.conversation_generation += 1;
-            state.transcript.clear();
-            state.notice = Some(String::from("Conversation cleared."));
+            // Refused mid-request for the same reason as /new: a late stream
+            // must never land in a conversation it did not start in.
+            if state.chat_phase.is_active() {
+                state.notify(
+                    NoticeKind::Warning,
+                    "Cancel the active request before clearing the conversation.",
+                );
+            } else {
+                state.conversation_generation += 1;
+                state.transcript.clear();
+                state.notify(NoticeKind::Success, "Conversation cleared.");
+            }
             Vec::new()
         }
         Some("/new") => {
             // Never submits a pending draft and never mixes request histories:
             // the request ID keeps increasing and the transcript restarts.
-            if state.chat_phase.is_active() {
-                state.notice = Some(String::from(
-                    "Cancel the active request before starting a new conversation.",
-                ));
-            } else {
-                state.conversation_generation += 1;
-                state.transcript.clear();
-                state.chat_phase = ChatPhase::Idle;
-                state.follow_tail = true;
-                state.scroll_top = 0;
-                state.notice = Some(String::from(
-                    "New conversation. Any trailing text was not sent.",
-                ));
+            let had_text = !state.composer.is_empty();
+            if start_new_conversation(state) {
+                state.notify(
+                    NoticeKind::Info,
+                    if had_text {
+                        "New conversation. The draft was cleared, not sent."
+                    } else {
+                        "New conversation."
+                    },
+                );
             }
             Vec::new()
         }
@@ -1665,12 +1878,15 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
                     )
                 })
                 .unwrap_or_else(|| String::from("no usage recorded"));
-            state.notice = Some(format!(
-                "connection: {} | request: {} | model: {} | usage: {usage}",
-                state.connection.label,
-                state.chat_phase.label(),
-                state.last_model.as_deref().unwrap_or("subq-savant-1.4")
-            ));
+            state.notify(
+                NoticeKind::Info,
+                format!(
+                    "connection: {} | request: {} | model: {} | usage: {usage}",
+                    state.connection.label,
+                    state.chat_phase.label(),
+                    state.last_model.as_deref().unwrap_or("subq-savant-1.4")
+                ),
+            );
             Vec::new()
         }
         Some("/login") => {
@@ -1688,10 +1904,23 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
             // Keyboard equivalent of clicking a code block header. The raw
             // transcript text is re-rendered, and the exact original source
             // is copied - never the display formatting.
-            let requested = text
-                .split_whitespace()
-                .nth(1)
-                .and_then(|value| value.parse::<usize>().ok());
+            let argument = text.split_once(' ').map(|pair| pair.1).unwrap_or("").trim();
+            let requested = if argument.is_empty() {
+                None
+            } else {
+                match argument.parse::<usize>() {
+                    Ok(number) => Some(number),
+                    Err(_) => {
+                        state.notify(
+                            NoticeKind::Error,
+                            format!(
+                                "Not a code block number: {argument:?}. Use /copy or /copy <n>."
+                            ),
+                        );
+                        return Vec::new();
+                    }
+                }
+            };
             let blocks: Vec<crate::tui::markdown::CodeBlock> = state
                 .transcript
                 .iter()
@@ -1708,16 +1937,16 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
                 })
                 .unwrap_or_default();
             if blocks.is_empty() {
-                state.notice = Some(String::from("No code block to copy yet."));
+                state.notify(NoticeKind::Warning, "No code block to copy yet.");
                 return Vec::new();
             }
             let index = match requested {
                 Some(number) if number >= 1 && number <= blocks.len() => number - 1,
                 Some(_) => {
-                    state.notice = Some(format!(
-                        "Code block number out of range (1..{}).",
-                        blocks.len()
-                    ));
+                    state.notify(
+                        NoticeKind::Error,
+                        format!("Code block number out of range (1..{}).", blocks.len()),
+                    );
                     return Vec::new();
                 }
                 None => blocks.len() - 1,
@@ -1732,6 +1961,7 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
         Some("/resume") => {
             if !state.sidebar_open {
                 state.sidebar_open = true;
+                state.composer_focused = false;
                 return vec![Effect::RefreshSessions {
                     query: String::new(),
                 }];
@@ -1749,7 +1979,7 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
                     }]
                 }
                 (None, _) => {
-                    state.notice = Some(String::from("No active conversation to rename."));
+                    state.notify(NoticeKind::Warning, "No active conversation to rename.");
                     Vec::new()
                 }
                 (_, true) => {
@@ -1762,6 +1992,7 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
         Some("/search") => {
             let query = text.split_once(' ').map(|pair| pair.1).unwrap_or("").trim();
             state.sidebar_open = true;
+            state.composer_focused = false;
             state.sidebar_mode = SidebarMode::Search;
             state.sidebar_search = TextBuffer::with_text(query);
             vec![Effect::RefreshSessions {
@@ -1784,23 +2015,68 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
         Some("/history") => {
             let argument = text.split_once(' ').map(|pair| pair.1).unwrap_or("").trim();
             use crate::session_store::HistoryMode;
-            let mode = match argument {
-                "on" => Some(HistoryMode::Local),
-                "off" => Some(HistoryMode::SessionOnly),
-                _ => None,
-            };
-            match mode {
-                Some(mode) => vec![Effect::SetHistoryMode(mode)],
-                None => {
-                    state.notice = Some(format!(
-                        "Conversation history: {}. Local only - never used for training or sent anywhere.",
-                        state.history_mode.label()
-                    ));
+            match argument {
+                "" => {
+                    // The sidebar is where storage status is visible.
+                    state.sidebar_open = true;
+                    state.composer_focused = false;
+                    let (history_override, _) =
+                        crate::tui::preferences::Preferences::env_overridden();
+                    let override_note = if history_override {
+                        " RECALL_HISTORY is set and overrides the saved preference on launch."
+                    } else {
+                        ""
+                    };
+                    let location = match state.history_mode {
+                        HistoryMode::Local => format!(
+                            "Saved at {}.",
+                            crate::platform::PlatformPaths::resolve()
+                                .history_db()
+                                .display()
+                        ),
+                        HistoryMode::SessionOnly => {
+                            String::from("Kept in memory for this session.")
+                        }
+                    };
+                    state.notify(
+                        NoticeKind::Info,
+                        format!(
+                            "History: {}. {location} Local only - never used for training or sent anywhere.{override_note}",
+                            state.history_mode.label()
+                        ),
+                    );
+                    vec![Effect::RefreshSessions {
+                        query: state.sidebar_search.trimmed(),
+                    }]
+                }
+                "on" => vec![
+                    Effect::SetHistoryMode(HistoryMode::Local),
+                    Effect::SavePreferences,
+                ],
+                "off" => vec![
+                    Effect::SetHistoryMode(HistoryMode::SessionOnly),
+                    Effect::SavePreferences,
+                ],
+                other => {
+                    state.notify(
+                        NoticeKind::Error,
+                        format!(
+                            "Unknown /history argument {other:?}. Use /history, /history on or /history off."
+                        ),
+                    );
                     Vec::new()
                 }
             }
         }
         Some("/settings") => {
+            let argument = text.split_once(' ').map(|pair| pair.1).unwrap_or("").trim();
+            if !argument.is_empty() {
+                state.notify(
+                    NoticeKind::Error,
+                    format!("/settings takes no arguments (got {argument:?})."),
+                );
+                return Vec::new();
+            }
             state.preferences_open = true;
             state.preferences_selected = 0;
             state.preferences_hover = None;
@@ -1812,12 +2088,15 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
                 help.push_str(command.name);
                 help.push(' ');
             }
-            help.push_str("| Enter send · Alt+Enter/Shift+Enter newline · Esc cancel or close popup · Ctrl+K palette · PgUp/PgDn scroll · Ctrl+L latest · Ctrl+V paste · Ctrl+Z undo · /copy copies the last code block");
-            state.notice = Some(help);
+            help.push_str("| Enter send · Alt+Enter/Shift+Enter newline · Esc cancel or close popup · Ctrl+K palette · Ctrl+N new chat · Ctrl+B sidebar · PgUp/PgDn scroll · Ctrl+L latest · Ctrl+V paste · Ctrl+Z undo · /copy copies the last code block");
+            state.notify(NoticeKind::Info, help);
             Vec::new()
         }
         _ => {
-            state.notice = Some(format!("Unknown command {name}. /help lists commands."));
+            state.notify(
+                NoticeKind::Error,
+                format!("Unknown command {name}. /help lists commands."),
+            );
             Vec::new()
         }
     }
@@ -2027,6 +2306,12 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     if key == Key::CtrlB {
         return toggle_sidebar(state);
     }
+    if key == Key::CtrlN {
+        if start_new_conversation(state) {
+            state.notify(NoticeKind::Info, "New conversation.");
+        }
+        return Vec::new();
+    }
     if state.sidebar_open && !state.composer_focused {
         return sidebar_key(state, key);
     }
@@ -2051,15 +2336,20 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             } else if state.composer.is_empty() {
                 vec![Effect::Quit]
             } else {
-                state.notice = Some(String::from(
+                state.notify(
+                    NoticeKind::Warning,
                     "Draft kept. Ctrl+C copied nothing (no selection); /quit exits.",
-                ));
+                );
                 Vec::new()
             }
         }
         Key::Esc => {
             if state.chat_phase.is_active() {
                 cancel_active(state, CancelReason::Escape)
+            } else if state.notice.is_some() {
+                // Dismiss the notification before touching the draft.
+                state.notice = None;
+                Vec::new()
             } else if state.composer.has_selection() {
                 state.composer.clear_selection();
                 Vec::new()
@@ -3033,7 +3323,7 @@ mod tests {
         let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
         assert!(!app.palette_open);
         assert!(effects.is_empty());
-        assert!(app.notice.as_deref().unwrap_or("").contains("cleared"));
+        assert!(app.notice_text().unwrap_or("").contains("cleared"));
     }
 
     #[test]
@@ -3053,7 +3343,7 @@ mod tests {
             app.transcript.is_empty(),
             "commands never enter model context"
         );
-        assert!(app.notice.as_deref().unwrap_or("").contains("connection"));
+        assert!(app.notice_text().unwrap_or("").contains("connection"));
     }
 
     #[test]
@@ -3079,7 +3369,7 @@ mod tests {
     fn help_lists_only_real_commands() {
         let mut app = chat_state();
         send_message(&mut app, "/help");
-        let notice = app.notice.clone().unwrap_or_default();
+        let notice = app.notice_text().unwrap_or_default().to_string();
         for command in commands::COMMANDS {
             assert!(notice.contains(command.name));
         }
@@ -3126,11 +3416,7 @@ mod tests {
         type_text(&mut app, "/copy");
         let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
         assert!(effects.is_empty());
-        assert!(app
-            .notice
-            .as_deref()
-            .unwrap_or("")
-            .contains("No code block"));
+        assert!(app.notice_text().unwrap_or("").contains("No code block"));
     }
 
     // ---- Preferences, sidebar geometry and mouse ----
@@ -3304,6 +3590,8 @@ mod tests {
         app.sessions = (0..30).map(|index| stored(index, 0)).collect();
         reduce(&mut app, AppEvent::Key(Key::CtrlB));
         assert!(app.sidebar_open && !app.composer_focused);
+        // Ctrl+B focuses the temporary New chat entry; Down enters the list.
+        reduce(&mut app, AppEvent::Key(Key::Down));
         for _ in 0..20 {
             reduce(&mut app, AppEvent::Key(Key::Down));
         }
@@ -3337,7 +3625,12 @@ mod tests {
         let effects = send_message(&mut app, "/history off");
         assert_eq!(
             effects,
-            vec![Effect::SetHistoryMode(HistoryMode::SessionOnly)]
+            vec![
+                Effect::SetHistoryMode(HistoryMode::SessionOnly),
+                // The choice is written to preferences.conf as well, so it
+                // survives a restart.
+                Effect::SavePreferences
+            ]
         );
         assert_eq!(
             app.history_mode,
@@ -3395,5 +3688,114 @@ mod tests {
             "x",
             "the keystroke went to the sidebar, not the composer"
         );
+    }
+
+    // ---- Notifications, command outcomes and the New chat entry ----
+
+    #[test]
+    fn notices_expire_except_errors_and_escape_dismisses() {
+        let mut app = chat_state();
+        app.notify(NoticeKind::Info, "done");
+        assert!(app.notice_pending());
+        reduce(
+            &mut app,
+            AppEvent::Tick {
+                elapsed_ms: NOTICE_TTL_MS + 1,
+            },
+        );
+        assert!(app.notice.is_none(), "ordinary confirmations expire");
+        app.notify(NoticeKind::Error, "failed");
+        assert!(!app.notice_pending(), "errors have no deadline");
+        reduce(
+            &mut app,
+            AppEvent::Tick {
+                elapsed_ms: 10 * NOTICE_TTL_MS,
+            },
+        );
+        assert!(app.notice.is_some(), "errors stay until dismissed");
+        reduce(&mut app, AppEvent::Key(Key::Esc));
+        assert!(app.notice.is_none(), "Escape dismisses");
+    }
+
+    #[test]
+    fn every_command_has_a_visible_outcome() {
+        for command in commands::COMMANDS {
+            let mut app = chat_state();
+            let effects = send_message(&mut app, command.name);
+            let visible = app.notice.is_some()
+                || !effects.is_empty()
+                || app.screen != Screen::Chat
+                || app.sidebar_open
+                || app.preferences_open
+                || app.palette_open;
+            assert!(visible, "{} produced no visible outcome", command.name);
+        }
+    }
+
+    #[test]
+    fn invalid_arguments_produce_error_notices() {
+        for (command, expected) in [
+            ("/copy abc", "number"),
+            ("/history maybe", "/history"),
+            ("/settings extra", "no arguments"),
+        ] {
+            let mut app = chat_state();
+            send_message(&mut app, command);
+            let notice = app.notice.as_ref().unwrap_or_else(|| panic!("{command}"));
+            assert_eq!(notice.kind, NoticeKind::Error, "{command}");
+            assert!(notice.text.contains(expected), "{command}: {}", notice.text);
+        }
+    }
+
+    #[test]
+    fn ctrl_n_starts_a_new_conversation_and_preserves_request_ids() {
+        let mut app = chat_state();
+        app.active_session = Some(stored(0, 0));
+        app.transcript
+            .push(TranscriptEntry::new(ChatRole::User, "hello"));
+        let next = app.next_request_id;
+        reduce(&mut app, AppEvent::Key(Key::CtrlN));
+        assert!(app.active_session.is_none());
+        assert!(app.transcript.is_empty());
+        assert_eq!(app.next_request_id, next, "IDs stay monotonic");
+    }
+
+    #[test]
+    fn new_chat_is_refused_while_a_request_is_active() {
+        let mut app = chat_state();
+        app.active_session = Some(stored(0, 0));
+        send_message(&mut app, "hello");
+        assert!(app.chat_phase.is_active());
+        reduce(&mut app, AppEvent::Key(Key::CtrlN));
+        assert!(app.chat_phase.is_active(), "the request is untouched");
+        assert_eq!(app.active_session.as_ref().unwrap().id, "s0");
+        assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Warning);
+    }
+
+    #[test]
+    fn sidebar_new_chat_entry_is_keyboard_and_mouse_accessible() {
+        let mut app = chat_state();
+        app.sessions = vec![stored(0, 0)];
+        reduce(&mut app, AppEvent::Key(Key::CtrlB));
+        // Up from the first session focuses the New chat entry.
+        reduce(&mut app, AppEvent::Key(Key::Up));
+        assert!(app.sidebar_new_selected);
+        reduce(&mut app, AppEvent::Key(Key::Down));
+        assert!(!app.sidebar_new_selected);
+        reduce(&mut app, AppEvent::Key(Key::Up));
+        reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(app.active_session.is_none());
+        assert!(app.sidebar_open, "the sidebar stays open");
+        // The mouse entry works from the header row.
+        app.active_session = Some(stored(0, 0));
+        reduce(
+            &mut app,
+            AppEvent::Mouse {
+                column: 3,
+                row: crate::tui::render::sidebar::NEW_CHAT_ROW,
+                pressed: true,
+            },
+        );
+        assert!(app.active_session.is_none());
     }
 }

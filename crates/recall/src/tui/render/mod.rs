@@ -4,6 +4,7 @@ pub mod auth;
 pub mod chat;
 pub mod components;
 mod launch;
+pub mod notice;
 mod offline;
 pub mod popup;
 pub mod preferences;

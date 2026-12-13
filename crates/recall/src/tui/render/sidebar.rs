@@ -4,7 +4,7 @@
 //! Only implemented actions are shown. Settings and Account appear once they
 //! exist - not as dead controls.
 
-use crate::session_store::StoredSession;
+use crate::session_store::{HistoryMode, StoredSession};
 use crate::tui::app::{AppState, SidebarMode};
 use crate::tui::theme::Theme;
 use ratatui::layout::Rect;
@@ -14,6 +14,9 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 pub use crate::tui::layout::{MIN_CONVERSATION_WIDTH, SIDEBAR_WIDTH as DOCKED_WIDTH};
+
+/// Header row of the New chat entry (below the brand row).
+pub const NEW_CHAT_ROW: u16 = 1;
 
 pub fn sidebar_width(state: &AppState) -> u16 {
     crate::tui::layout::sidebar_rect_for(state.width, state.height, state.sidebar_docked()).width
@@ -149,6 +152,64 @@ pub fn session_row_at(state: &AppState, column: u16, row: u16) -> Option<usize> 
     }
 }
 
+/// Footer hints that fit the available width. Narrow sidebars get compact
+/// variants, and the final guard truncates with an ellipsis so text is never
+/// silently clipped mid-word.
+pub fn footer_lines(state: &AppState, width: usize) -> Vec<String> {
+    let compact = width < 26;
+    let hint = match state.sidebar_mode {
+        SidebarMode::Browse => {
+            if compact {
+                " Enter r d n"
+            } else {
+                " Enter open · r rename · d delete · n new"
+            }
+        }
+        SidebarMode::Search => {
+            if compact {
+                " type · Enter · Esc"
+            } else {
+                " type to filter · Enter apply · Esc"
+            }
+        }
+        SidebarMode::Rename => {
+            if compact {
+                " title · Enter · Esc"
+            } else {
+                " new title · Enter save · Esc"
+            }
+        }
+        SidebarMode::ConfirmDelete => {
+            if compact {
+                " Enter/y delete"
+            } else {
+                " Enter/y delete · any key cancels"
+            }
+        }
+    };
+    let history = if compact {
+        format!(
+            " history: {}",
+            match state.history_mode {
+                HistoryMode::Local => "local",
+                HistoryMode::SessionOnly => "memory",
+            }
+        )
+    } else {
+        format!(" history: {}", state.history_mode.label())
+    };
+    vec![fit(hint, width), fit(&history, width)]
+}
+
+fn fit(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let mut fitted: String = text.chars().take(width.saturating_sub(1)).collect();
+    fitted.push('…');
+    fitted
+}
+
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     if !state.sidebar_open {
         return;
@@ -164,6 +225,15 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         .style(Style::default().bg(theme.ink));
     frame.render_widget(block, rect);
 
+    // The temporary New chat entry: clearly selected when focused, marked as
+    // the current conversation while it is unsaved, plain otherwise.
+    let new_chat_style = if state.sidebar_new_selected {
+        Style::default().fg(theme.ink).bg(theme.peach)
+    } else if state.active_session.is_none() {
+        Style::default().fg(theme.peach)
+    } else {
+        Style::default().fg(theme.mint)
+    };
     let mut lines = vec![
         Line::from(vec![
             Span::styled("∞ ", Style::default().fg(theme.iris)),
@@ -174,7 +244,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
-        Line::from(Span::styled(" + New chat", Style::default().fg(theme.mint))),
+        Line::from(Span::styled(" + New chat", new_chat_style)),
     ];
     let search_style = if state.sidebar_mode == SidebarMode::Search {
         Style::default().fg(theme.peach)
@@ -266,20 +336,14 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
             height: header_height,
         },
     );
-    let footer = match state.sidebar_mode {
-        SidebarMode::Browse => " Enter open · r rename · d delete",
-        SidebarMode::Search => " type to filter · Enter apply · Esc",
-        SidebarMode::Rename => " new title · Enter save · Esc",
-        SidebarMode::ConfirmDelete => " Enter/y delete · any key cancels",
-    };
+    let footer = footer_lines(state, rect.width.saturating_sub(1) as usize);
     frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(Span::styled(footer, Style::default().fg(theme.muted))),
-            Line::from(Span::styled(
-                format!(" history: {}", state.history_mode.label()),
-                Style::default().fg(theme.muted),
-            )),
-        ]),
+        Paragraph::new(
+            footer
+                .into_iter()
+                .map(|line| Line::from(Span::styled(line, Style::default().fg(theme.muted))))
+                .collect::<Vec<_>>(),
+        ),
         Rect {
             x: rect.x,
             y: rect.y + rect.height.saturating_sub(3),
@@ -424,6 +488,88 @@ mod tests {
             bucket(midnight - DAY - 600, midnight),
             Bucket::PreviousSevenDays
         );
+    }
+
+    #[test]
+    fn footer_hints_fit_narrow_sidebars() {
+        let mut state = AppState::new(true, 80, 24);
+        for mode in [
+            SidebarMode::Browse,
+            SidebarMode::Search,
+            SidebarMode::Rename,
+            SidebarMode::ConfirmDelete,
+        ] {
+            state.sidebar_mode = mode;
+            for width in 8..=30usize {
+                for line in footer_lines(&state, width) {
+                    assert!(
+                        line.chars().count() <= width,
+                        "{mode:?} at {width}: {line:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn new_chat_entry_is_visually_selected() {
+        use crate::tui::theme::Theme;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut state = AppState::new(true, 100, 30);
+        state.screen = crate::tui::app::Screen::Chat;
+        state.sidebar_open = true;
+        let theme = Theme::graphite();
+        let row_cell = |state: &AppState| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+            terminal
+                .draw(|frame| draw(frame, state, &theme))
+                .expect("draw");
+            terminal.backend().buffer().content[100 + 2].clone()
+        };
+        let plain = row_cell(&state);
+        state.sidebar_new_selected = true;
+        let selected = row_cell(&state);
+        assert_ne!(plain.bg, selected.bg);
+        assert_eq!(selected.bg, theme.peach);
+    }
+
+    #[test]
+    fn active_selected_and_hovered_rows_are_distinct() {
+        use crate::tui::theme::Theme;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut state = AppState::new(true, 100, 30);
+        state.screen = crate::tui::app::Screen::Chat;
+        state.sidebar_open = true;
+        state.sessions = (0..3)
+            .map(|index| StoredSession {
+                id: format!("s{index}"),
+                project: String::from("recall"),
+                title: format!("chat {index}"),
+                model: String::from("m"),
+                created_at: 0,
+                updated_at: 0,
+            })
+            .collect();
+        state.active_session = Some(state.sessions[0].clone());
+        state.sidebar_selected = 1;
+        state.sidebar_hover = Some(2);
+        let theme = Theme::graphite();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+        terminal
+            .draw(|frame| draw(frame, &state, &theme))
+            .expect("draw");
+        let content = &terminal.backend().buffer().content;
+        // Label row is LIST_TOP; sessions follow.
+        let cell = |row: u16| content[row as usize * 100 + 2].clone();
+        let active = cell(LIST_TOP + 1);
+        let selected = cell(LIST_TOP + 2);
+        let hovered = cell(LIST_TOP + 3);
+        assert_eq!(active.fg, theme.peach);
+        assert_ne!(active.bg, theme.peach, "active is not the selected fill");
+        assert_eq!(selected.bg, theme.peach, "selected is filled");
+        assert_eq!(hovered.bg, theme.iris, "hover is its own color");
     }
 
     #[test]

@@ -426,32 +426,6 @@ pub fn chat_footer_rect(width: u16, height: u16) -> Rect {
     workspace(width, height, false, false, 0).footer
 }
 
-/// Palette overlay, centered, one row per command plus a query row.
-pub fn palette_rect(width: u16, height: u16, rows: u16) -> Rect {
-    let box_height = (rows + 3).min(height.saturating_sub(2));
-    let box_width = 46.min(width.saturating_sub(4));
-    Rect {
-        x: width.saturating_sub(box_width) / 2,
-        y: height.saturating_sub(box_height) / 2,
-        width: box_width,
-        height: box_height,
-    }
-}
-
-/// Which palette row is under the pointer, if any.
-pub fn palette_row_at(width: u16, height: u16, rows: u16, column: u16, row: u16) -> Option<usize> {
-    let rect = palette_rect(width, height, rows);
-    if column < rect.x || column >= rect.x + rect.width || row < rect.y + 2 {
-        return None;
-    }
-    let index = (row - rect.y - 2) as usize;
-    if index < rows as usize {
-        Some(index)
-    } else {
-        None
-    }
-}
-
 /// Clickable "jump to latest" control at the bottom-right of a transcript.
 pub fn jump_button_in(transcript: Rect) -> Rect {
     Rect {

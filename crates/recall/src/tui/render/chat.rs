@@ -357,8 +357,13 @@ fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
 /// Centered home composition: silk mark, wordmark, version, tagline and the
 /// composer directly beneath - one cohesive block, not a logo floating far
 /// above an input field.
-fn draw_home(frame: &mut Frame, state: &AppState, theme: &Theme, level: GraphicsLevel, area: Rect) {
-    let home = layout::home_layout(area, state.composer.lines().len() as u16);
+fn draw_home(
+    frame: &mut Frame,
+    state: &AppState,
+    theme: &Theme,
+    level: GraphicsLevel,
+    home: layout::HomeLayout,
+) {
     let mark = silk::large(level, layout::HOME_MARK_WIDTH as usize, None);
     frame.render_widget(Paragraph::new(mark), home.mark);
     frame.render_widget(
@@ -554,9 +559,6 @@ fn draw_conversation(
         );
     }
 
-    if let Some(activity) = activity_line(state, theme) {
-        frame.render_widget(Paragraph::new(activity), rects.status);
-    }
     draw_composer_at(frame, state, theme, rects.composer);
     frame.render_widget(Paragraph::new(footer_line(state, theme)), rects.footer);
 }
@@ -573,13 +575,37 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut Tran
     );
     let level = GraphicsLevel::from_env(theme).unwrap_or(GraphicsLevel::Mono);
     let home = state.transcript.is_empty() && state.composer.is_empty();
+    let home_rects =
+        home.then(|| layout::home_layout(rects.conversation, state.composer.lines().len() as u16));
 
     frame.render_widget(Paragraph::new(header_line(state, theme)), rects.header);
 
-    if home {
-        draw_home(frame, state, theme, level, rects.conversation);
-    } else {
-        draw_conversation(frame, state, theme, rects, cache, level);
+    match home_rects {
+        Some(home_rects) => draw_home(frame, state, theme, level, home_rects),
+        None => draw_conversation(frame, state, theme, rects, cache, level),
+    }
+
+    // One notification row immediately above the composer, wherever the
+    // composer is; the activity line takes the status row otherwise.
+    let notice_rect = home_rects
+        .map(|home| Rect {
+            x: rects.conversation.x,
+            y: home.composer.y.saturating_sub(1),
+            width: rects.conversation.width,
+            height: 1,
+        })
+        .unwrap_or(rects.status);
+    if let Some(notice) = &state.notice {
+        frame.render_widget(
+            Paragraph::new(crate::tui::render::notice::line(
+                notice,
+                theme,
+                notice_rect.width,
+            )),
+            notice_rect,
+        );
+    } else if let Some(activity) = activity_line(state, theme) {
+        frame.render_widget(Paragraph::new(activity), rects.status);
     }
 
     if let Some(popup) = popup_from_state(state) {
@@ -936,6 +962,33 @@ mod tests {
             rows[border..].iter().any(|row| row.contains('└')),
             "composer is fully visible"
         );
+    }
+
+    #[test]
+    fn notifications_render_above_the_composer_not_in_the_transcript() {
+        let mut state = chat_state();
+        state.notify(
+            crate::tui::app::NoticeKind::Error,
+            "history error: disk full",
+        );
+        let rows = render_rows(&state, 100, 30);
+        let composer = state.composer_rect();
+        let above = rows[composer.y.saturating_sub(1) as usize].clone();
+        assert!(above.contains("history error: disk full"), "{above:?}");
+        assert!(state.transcript.is_empty(), "never a conversation message");
+    }
+
+    #[test]
+    fn a_notice_never_obscures_the_transcript_or_composer() {
+        let mut state = chat_state();
+        state
+            .transcript
+            .push(TranscriptEntry::new(ChatRole::User, "VISIBLE TRANSCRIPT"));
+        state.notify(crate::tui::app::NoticeKind::Warning, "heads up");
+        let text = render_rows(&state, 100, 30).join("\n");
+        assert!(text.contains("VISIBLE TRANSCRIPT"));
+        assert!(text.contains("heads up"));
+        assert!(text.contains('┌'), "composer border still drawn");
     }
 
     #[test]
