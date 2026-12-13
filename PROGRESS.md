@@ -3,6 +3,14 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-13 · Professional README, documentation and public presentation (PR #21)
+
+- **Status:** PR open for owner review on `docs/professional-readme`.
+- **Done:** README redesigned around the banner, restrained badges (CI, MIT, release, Rust), the singular tagline, an honest capability table with implemented/experimental/planned labels, verified installation (source only - no crates.io, Homebrew, npm or binaries), quickstart, authentication and credential storage, the full terminal interface, every CLI command, slash command and keyboard shortcut, a GitHub-renderable architecture diagram, project-memory philosophy, SubQ integration with the competition, privacy, roadmap, development and acknowledgements. The two standalone logo embeds were removed from the README while both SVG assets stay in `docs/brand`. A genuine 00:50 frame of the owner-approved 72-second recording is committed as `docs/media/demo-poster.png` with a media kit (filenames, formats, dimensions, GitHub-hosted video instructions, recording checklist); the 79 MB original is not committed. Documentation reconciled across CONTRIBUTING, SECURITY, ROADMAP, ARCHITECTURE, RELEASING and the docs index.
+- **Evidence:** documentation-only change; no runtime code touched. Rust fmt/Clippy/tests still pass locally; all relative Markdown links checked; CI runs the link checker on all three platforms.
+- **Owner action pending:** approve uploading the recording to GitHub user attachments; the README then gets the clickable preview (the embed is ready in an HTML comment).
+- **Next:** PR #22+ - the coding-engine work (project tools, real code editing).
+
 ## 2026-12-13 · Conversation isolation, notifications and sidebar reliability (PR #20)
 
 - **Status:** PR open for owner review on `fix/session-isolation-and-notices`.

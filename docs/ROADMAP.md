@@ -8,8 +8,8 @@ testable and useful.
 
 ## Where we are
 
-`v0.1.0-alpha.1` is the first preview: offline foundations are merged, live
-provider evidence is not yet published. Interactive work is in progress.
+`v0.1.0-alpha.1` is the first preview: offline foundations and the interactive
+terminal workspace are merged; live provider evidence is not yet published.
 
 | # | Milestone | Status | Exit condition |
 |---|---|---|---|
@@ -18,7 +18,7 @@ provider evidence is not yet published. Interactive work is in progress.
 | 2 | Savant provider boundary | Done (live pending) | Mocked edge cases plus one live receipt |
 | 3 | Bounded edit loop | Done (live pending) | A/B different tested diffs; C asks; repair path tested |
 | 4 | Long-context comparison | Done (live pending) | Three matched arms, tie detection, ablation |
-| 5 | Interactive session and sign-in | In progress | Chat with saved or session-only credentials; no prompt when redirected |
+| 5 | Interactive session and sign-in | Done (live pending) | Chat with saved or session-only credentials; no prompt when redirected |
 | 6 | Project tools | Planned | List, search and read tools in a trusted project |
 | 7 | Edit and verify on real code | Planned | Compiler and real tests on a disposable copy; owner applies the diff |
 | 8 | Memory and recovery | Planned | Rename and exception survive restart; stale rules revalidate |
@@ -63,17 +63,17 @@ distinctions matter and are kept explicit:
 | Reinforcement learning | Updating a policy from rewards in an approved sandbox | Long-term direction |
 | Optional model training | Changing model weights on licensed, consented data | Out of scope |
 
-None of these capabilities exist yet. Conversations are not persisted, no
-training data is collected, and no analytics are sent. Any future learning
+None of these capabilities exist yet. Conversations are stored locally on this
+machine by default (and can be turned off); they are never used as training
+data, and no analytics is sent. Any future learning
 system must pass privacy and consent gates first and can never override
 permissions, sandboxing, credential boundaries or user approval.
 ## Near-term order
 
-1. Interactive session and sign-in (this milestone).
-2. Project tools: scoped list, search and read on a trusted project.
-3. Edit and verify on real code: real compiler and test runner, owner-applied diff.
-4. Competition evidence: the same loop with matched context arms and a replay.
-5. Memory, recovery and sandboxing slices pulled forward as capacity allows.
+1. Project tools: scoped list, search and read on a trusted project.
+2. Edit and verify on real code: real compiler and test runner, owner-applied diff.
+3. Competition evidence: the same loop with matched context arms and a replay.
+4. Memory, recovery and sandboxing slices pulled forward as capacity allows.
 
 ## Competition slice
 

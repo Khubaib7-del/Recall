@@ -2,13 +2,13 @@
 
 ## Supported versions
 
-Recall has no published releases yet. Security fixes are applied to the
-`main` branch. This table will be updated when releases begin.
+Recall has one published preview (`v0.1.0-alpha.1`) and no stable release yet.
+Security fixes are applied to `main` and to the latest preview.
 
 | Version | Supported |
 |---|---|
 | `main` (pre-release) | Yes, best effort |
-| Tagged releases | None yet |
+| `v0.1.0-alpha.1` | Yes, until a newer preview supersedes it |
 
 ## Reporting a vulnerability
 
