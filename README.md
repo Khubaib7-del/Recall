@@ -49,6 +49,7 @@ Statuses are explicit: **implemented** (in the code, tested), **experimental** (
 | Credential storage | Implemented | OS credential store or session-only; no plaintext fallback |
 | Offline evidence tooling | Implemented | Fixture demo, decision requests, bounded edit loop, three-arm comparison, durable journal |
 | Project tools (list/search/read) | Implemented | Read-only, capability-scoped filesystem access after explicit trust; runs fully offline |
+| Atlas source graph | Implemented (foundation) | Engine-owned Rust symbol graph: typed edges with confidence, incremental digest-based updates, duplicate candidates; read-only, in-memory, never uploaded |
 | Model-driven project Q&A | Implemented (offline-verified) | The engine agent loop decides which read-only tools to run, with separate consent before any project content goes to a provider; no live run is published |
 | Owner-approved file edits | Implemented (offline-verified) | The agent proposes bounded create/update patches; the exact diff is reviewed patch by patch and written only after approval, with drift checks and rollback. No compiler or test verification yet |
 | Workspace management | Implemented | Workspace home, in-session project switching, folder picker, recent projects, account screen, Files explorer |
@@ -101,6 +102,7 @@ recall tui           # force the full-screen workspace
 recall chat --plain  # line-based REPL
 recall demo          # offline fixture report, no network
 recall project list  # list files of the project in the current directory
+recall atlas stats   # source-graph statistics (offline, read-only)
 recall support       # platform support matrix
 ```
 
@@ -167,6 +169,7 @@ CLI:
 | `recall project list [path] [--root DIR] [--depth N]` | List project files (offline, read-only) |
 | `recall project read <path> [start end] [--root DIR]` | Read a file or line range |
 | `recall project search <query> [--regex] [-i] [--glob G] [--context N] [--root DIR]` | Search project text |
+| `recall atlas stats\|symbols [query]\|inspect <symbol>\|dependencies <symbol>\|references <symbol>\|duplicates [--root DIR]` | Inspect the source graph (offline, read-only) |
 | `recall support` | Platform support matrix |
 
 Slash commands in the workspace: `/home` `/open` `/projects` `/explorer` `/account` `/project [trust|untrust|share ...]` `/files [path] [--depth N]` `/search-code <query> [--regex] [-i] [--glob G] [--path P] [--context N]` `/read <path> [start end]` `/evidence` `/new` `/clear` `/chats` `/resume` `/search` `/rename` `/history` `/settings` `/copy [n]` `/legacy` `/status` `/login` `/logout` `/demo` `/help` `/quit` (alias `/exit`).

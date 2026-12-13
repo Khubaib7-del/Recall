@@ -114,6 +114,18 @@ its listings never enter model context. Switching workspaces resets local trust
 and provider sharing, so content from one project cannot reach a run in
 another.
 
+### Atlas source graph
+
+Atlas (`source_graph`) indexes a trusted workspace read-only for structural
+questions. It walks through the same exclusion-filtered, ignore-aware walker as
+the project tools and opens every file through the capability scope, so it
+cannot see more than an authorized read can. It sends nothing to a provider,
+writes nothing to the inspected project and keeps its index in memory. Skipped
+entries are counted with content-free reasons. Duplicate-code candidates are
+evidence only: they never authorize, reject or change code. Report any case
+where Atlas indexes excluded content, escapes the workspace, or includes file
+content in a diagnostic or statistic.
+
 ## Handling secrets
 
 Never include API keys, tokens or personal data in an issue, pull request,

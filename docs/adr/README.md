@@ -24,4 +24,6 @@ not rewritten later: a superseding decision gets a new number.
 | [0016](0016-agent-run-telemetry-and-consent.md) | Request-owned transcripts, run telemetry and consent presentation | Accepted |
 | [0017](0017-bounded-edit-proposals-and-owner-approval.md) | Bounded edit proposals, exact diff review and owner-approved application | Accepted |
 | [0018](0018-process-runtime-for-trusted-verification.md) | Process runtime for trusted verification programs | Accepted |
+| [0019](0019-atlas-source-graph-and-project-memory-foundation.md) | Atlas source graph and project-memory foundation | Accepted |
+| [0020](0020-verified-coding-loop-integration.md) | Verified coding loop: binding verification to a proposal | Proposed |
 | [0017](0017-bounded-edit-proposals-and-owner-approval.md) | Bounded edit proposals, exact diff review and owner-approved application | Accepted |
