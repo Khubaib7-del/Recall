@@ -23,6 +23,36 @@ struct Snapshot {
 
 const MAX_UNDO: usize = 200;
 
+/// Split `text` into chunks of at most `width` terminal cells each.
+///
+/// The concatenation of the chunks is exactly `text` - nothing is dropped,
+/// shortened or replaced - so wrapping a line never hides part of it. Wide
+/// characters count their real display width, combining marks count zero, and
+/// control characters (tabs) count one cell so they cannot inflate a line.
+/// `width` 0 is the only case that cannot wrap and returns the text whole.
+pub fn wrap_cells(text: &str, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    if width == 0 || text.is_empty() {
+        return vec![text.to_string()];
+    }
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut used = 0usize;
+    for character in text.chars() {
+        let cells = character.width().unwrap_or(1);
+        if used + cells > width && !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        current.push(character);
+        used += cells;
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TextBuffer {
     chars: Vec<char>,
@@ -724,5 +754,35 @@ mod tests {
         assert_eq!(buffer.cursor(), 6);
         buffer.set_cursor(3, true);
         assert_eq!(buffer.selection(), Some((3, 6)));
+    }
+
+    #[test]
+    fn wrapping_preserves_every_character() {
+        for (text, width) in [
+            ("", 4),
+            ("short", 80),
+            ("exactly-8", 8),
+            ("a much longer line than the width allows", 7),
+            ("日本語のテキスト", 4),
+            ("e\u{301}moji 😀 and combining marks", 3),
+            ("\tindented\ttabs", 5),
+        ] {
+            let chunks = wrap_cells(text, width);
+            assert_eq!(chunks.concat(), text, "{text:?} at {width}");
+            for chunk in &chunks {
+                let cells: usize = chunk
+                    .chars()
+                    .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(1))
+                    .sum();
+                assert!(cells <= width.max(1), "{chunk:?} exceeds {width} cells");
+            }
+        }
+        assert_eq!(wrap_cells("abcdef", 0), vec![String::from("abcdef")]);
+    }
+
+    #[test]
+    fn wrapping_counts_wide_characters_as_two_cells() {
+        assert_eq!(wrap_cells("日本語", 4), vec!["日本", "語"]);
+        assert_eq!(wrap_cells("日本語", 2), vec!["日", "本", "語"]);
     }
 }

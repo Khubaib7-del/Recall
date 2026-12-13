@@ -56,6 +56,13 @@ material are excluded even when requested by name. This scoping is a
 filesystem boundary, not a process sandbox: it does not execute code and makes
 no containment claim for code execution, which remains a later milestone.
 
+Workspace trust authorizes local inspection only. Four authorizations stay
+separate and none implies another: local project inspection (`/project
+trust`), provider content sharing (a per-run or per-session approval),
+individual file modification (a per-patch decision in the edit review) and
+process execution (not exposed; the engine's process runtime is host-only
+for now).
+
 Report any way to read outside the trusted workspace, to reach an excluded
 file, or to make a tool result enter the model context or conversation
 history.
@@ -82,7 +89,9 @@ from outside the workspace reaches an outgoing request.
 The agent can propose creating or replacing files, but it cannot write them.
 A proposal is prepared read-only and staged in a disposable copy; the exact
 diff is reviewed in the terminal and each patch is approved or rejected
-individually. Before writing an approved patch, the engine re-checks the
+individually. Long lines wrap so the complete proposed text can be inspected;
+a patch whose preview is truncated is refused approval. Before writing an
+approved patch, the engine re-checks the
 workspace identity, the canonical path, the exclusion policy, symlink aliases,
 overwrite rules and the base SHA-256 bound at review time, and it verifies the
 written digest afterwards. A failure rolls back the patches already written by

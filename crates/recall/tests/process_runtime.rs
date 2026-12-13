@@ -1,0 +1,358 @@
+//! Integration tests for the process runtime on real child processes.
+//!
+//! The "fixture program" is this very test executable re-invoked with a filter
+//! that runs only [`fixture_child`], with a behavior selected by an
+//! environment variable. That makes the fixtures portable Rust programs - no
+//! shell, no platform-specific scripts - that can print, write to both
+//! streams, read stdin, sleep, inspect their environment and exit with a code.
+
+use recall::process_runtime::{
+    run_process, run_process_with_id, run_verification, DisposableDir, ExitKind, ProcessError,
+    ProcessLimits, ProcessSpec, ProcessStatus, VerificationProgram,
+};
+use recall::tools::Cancellation;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const FIXTURE_ENV: &str = "RECALL_PROCESS_FIXTURE";
+
+/// Selects the fixture behavior in the child process.
+fn fixture_mode() -> Option<String> {
+    std::env::var(FIXTURE_ENV).ok()
+}
+
+/// The child fixture. In a normal test run the environment is absent and this
+/// is a no-op; when the runner re-invokes the binary it performs the selected
+/// behavior and ends the process.
+#[test]
+fn fixture_child() {
+    let Some(mode) = fixture_mode() else {
+        return;
+    };
+    use std::io::{Read, Write};
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    match mode.as_str() {
+        "echo" => {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            let mut out = stdout.lock();
+            writeln!(out, "args={args:?}").unwrap();
+            writeln!(out, "cwd={}", std::env::current_dir().unwrap().display()).unwrap();
+        }
+        "env" => {
+            let mut out = stdout.lock();
+            for name in [
+                "RECALL_FIXTURE_VISIBLE",
+                "RECALL_FIXTURE_SECRET",
+                "SUBQ_API_KEY",
+            ] {
+                match std::env::var(name) {
+                    Ok(value) => writeln!(out, "{name}={value}").unwrap(),
+                    Err(_) => writeln!(out, "{name}=<absent>").unwrap(),
+                }
+            }
+        }
+        "stdin" => {
+            let mut input = Vec::new();
+            std::io::stdin().read_to_end(&mut input).unwrap();
+            let mut out = stdout.lock();
+            writeln!(out, "stdin={}", String::from_utf8_lossy(&input)).unwrap();
+        }
+        "fail" => {
+            let mut out = stdout.lock();
+            writeln!(out, "about to fail").unwrap();
+            let mut err = stderr.lock();
+            writeln!(err, "failing with 7").unwrap();
+            std::process::exit(7);
+        }
+        "large" => {
+            // 256 KiB to each stream, interleaved, far above the cap below.
+            let block = vec![b'x'; 4096];
+            let mut out = stdout.lock();
+            let mut err = stderr.lock();
+            for index in 0..64 {
+                out.write_all(&block).unwrap();
+                err.write_all(&block).unwrap();
+                if index % 8 == 0 {
+                    out.flush().unwrap();
+                    err.flush().unwrap();
+                }
+            }
+            out.flush().unwrap();
+            err.flush().unwrap();
+        }
+        "sleep" => {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        "touch" => {
+            std::fs::write("created-by-child.txt", b"child was here").unwrap();
+        }
+        "verify" => {
+            // A controlled verification fixture: the staged file must hold
+            // the expected bytes, or the program fails with a distinct code.
+            let staged = std::fs::read_to_string("staged.txt").unwrap_or_default();
+            if staged == "staged bytes" {
+                writeln!(stdout.lock(), "verified staged.txt").unwrap();
+            } else {
+                writeln!(stderr.lock(), "staged.txt does not match").unwrap();
+                std::process::exit(3);
+            }
+        }
+        other => panic!("unknown fixture mode {other}"),
+    }
+}
+
+/// A spec that re-invokes this test binary as the fixture program.
+fn fixture(mode: &str) -> ProcessSpec {
+    let exe = std::env::current_exe().expect("test executable path");
+    ProcessSpec::new(exe)
+        .args(["fixture_child", "--exact", "--nocapture"])
+        .env(FIXTURE_ENV, mode)
+}
+
+#[test]
+fn a_successful_program_reports_spawn_argv_cwd_and_measured_receipt() {
+    let dir = DisposableDir::new().unwrap();
+    let spec = fixture("echo").args(["one; two", "three && four"]);
+    let outcome = run_process_with_id(&spec, &dir, &Cancellation::new(), "exec-test-1").unwrap();
+
+    assert_eq!(outcome.status, ProcessStatus::Succeeded);
+    assert_eq!(outcome.exit, ExitKind::Exited(0));
+    assert!(outcome.is_success());
+    let text = outcome.stdout.text();
+    // Arguments arrive verbatim: nothing was split or shell-interpreted.
+    assert!(text.contains("one; two"), "{text}");
+    assert!(text.contains("three && four"), "{text}");
+    // The child really ran inside the disposable working directory (the
+    // canonical path may carry a verbatim prefix on Windows, so compare the
+    // canonical forms).
+    let reported = text
+        .lines()
+        .find_map(|line| line.strip_prefix("cwd="))
+        .expect("the child reports its working directory");
+    assert_eq!(
+        std::fs::canonicalize(reported).unwrap(),
+        std::fs::canonicalize(dir.work()).unwrap()
+    );
+    assert_eq!(outcome.receipt.operation_id, "exec-test-1");
+    assert_eq!(outcome.receipt.argument_count, 5);
+    assert!(outcome.receipt.duration_ms < 30_000);
+    assert!(!outcome.receipt.truncated);
+    assert!(outcome.receipt.descendants_may_survive);
+}
+
+#[test]
+fn the_environment_is_allowlisted_not_inherited() {
+    // A secret planted in the parent must not reach the child, while an
+    // explicitly passed variable must.
+    std::env::set_var("RECALL_FIXTURE_SECRET", "parent-only-value");
+    std::env::set_var("SUBQ_API_KEY", "should-never-reach-a-child");
+    let dir = DisposableDir::new().unwrap();
+    let spec = fixture("env").env("RECALL_FIXTURE_VISIBLE", "explicit-value");
+    let outcome = run_process(&spec, &dir, &Cancellation::new()).unwrap();
+    let text = outcome.stdout.text();
+    assert!(
+        text.contains("RECALL_FIXTURE_VISIBLE=explicit-value"),
+        "{text}"
+    );
+    assert!(text.contains("RECALL_FIXTURE_SECRET=<absent>"), "{text}");
+    assert!(text.contains("SUBQ_API_KEY=<absent>"), "{text}");
+    std::env::remove_var("RECALL_FIXTURE_SECRET");
+    std::env::remove_var("SUBQ_API_KEY");
+}
+
+#[test]
+fn a_registered_verification_program_runs_over_a_staged_tree() {
+    // The integration boundary with the edit workflow: a host-registered
+    // program runs over a disposable copy of a staged file.
+    let dir = DisposableDir::new().unwrap();
+    dir.write("staged.txt", b"staged bytes").unwrap();
+    let program = VerificationProgram::register("check-staged", fixture("verify")).unwrap();
+    let outcome = run_verification(&program, &dir, &Cancellation::new()).unwrap();
+    assert!(outcome.status.is_success(), "{:?}", outcome.receipt);
+    assert!(outcome.stdout.text().contains("verified staged.txt"));
+
+    // The same program over changed bytes fails with its own exit code: a
+    // verification result is observed, never assumed.
+    dir.write("staged.txt", b"tampered").unwrap();
+    let outcome = run_verification(&program, &dir, &Cancellation::new()).unwrap();
+    assert_eq!(outcome.status, ProcessStatus::Failed);
+    assert_eq!(outcome.exit, ExitKind::Exited(3));
+    assert!(outcome.stderr.text().contains("does not match"));
+}
+
+#[test]
+fn stdin_is_fed_and_closed() {
+    let dir = DisposableDir::new().unwrap();
+    let spec = fixture("stdin").stdin("line one\nline two\n");
+    let outcome = run_process(&spec, &dir, &Cancellation::new()).unwrap();
+    assert!(outcome.status.is_success());
+    assert!(outcome.stdout.text().contains("stdin=line one\nline two"));
+}
+
+#[test]
+fn a_nonzero_exit_is_a_structured_failure_with_both_streams() {
+    let dir = DisposableDir::new().unwrap();
+    let outcome = run_process(&fixture("fail"), &dir, &Cancellation::new()).unwrap();
+    assert_eq!(outcome.status, ProcessStatus::Failed);
+    assert_eq!(outcome.exit, ExitKind::Exited(7));
+    assert_eq!(outcome.receipt.exit_code, Some(7));
+    assert!(!outcome.is_success());
+    assert!(outcome.stdout.text().contains("about to fail"));
+    assert!(outcome.stderr.text().contains("failing with 7"));
+}
+
+#[test]
+fn large_output_on_both_streams_is_drained_concurrently_and_bounded() {
+    let dir = DisposableDir::new().unwrap();
+    let limits = ProcessLimits::defaults()
+        .with_timeout(Duration::from_secs(60))
+        .with_stream_bytes(64 * 1024);
+    let started = Instant::now();
+    let outcome = run_process(&fixture("large").limits(limits), &dir, &Cancellation::new())
+        .expect("a child flooding both pipes must never deadlock the runner");
+    let elapsed = started.elapsed();
+
+    assert!(outcome.status.is_success());
+    // Both streams were read to EOF (their totals exceed the cap), which can
+    // only happen if they were drained concurrently.
+    for stream in [&outcome.stdout, &outcome.stderr] {
+        assert_eq!(stream.kept(), 64 * 1024);
+        assert!(stream.total() >= 256 * 1024);
+        assert!(stream.truncated());
+    }
+    assert!(outcome.receipt.truncated);
+    assert!(
+        !outcome.is_success(),
+        "truncated output cannot claim success"
+    );
+    assert!(elapsed < Duration::from_secs(60));
+}
+
+#[test]
+fn a_child_past_the_deadline_is_killed_and_reported() {
+    let dir = DisposableDir::new().unwrap();
+    let limits = ProcessLimits::defaults().with_timeout(Duration::from_millis(300));
+    let started = Instant::now();
+    let outcome =
+        run_process(&fixture("sleep").limits(limits), &dir, &Cancellation::new()).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(outcome.status, ProcessStatus::TimedOut);
+    assert_eq!(outcome.exit, ExitKind::TimedOut);
+    assert_eq!(outcome.receipt.exit_code, None);
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "killed promptly: {elapsed:?}"
+    );
+}
+
+#[test]
+fn cancellation_stops_a_running_child() {
+    let dir = DisposableDir::new().unwrap();
+    let cancel = Cancellation::new();
+    let token = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        token.cancel();
+    });
+    let started = Instant::now();
+    let outcome = run_process(&fixture("sleep"), &dir, &cancel).unwrap();
+    canceller.join().unwrap();
+    assert_eq!(outcome.status, ProcessStatus::Cancelled);
+    assert_eq!(outcome.exit, ExitKind::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn an_already_cancelled_request_starts_nothing() {
+    let dir = DisposableDir::new().unwrap();
+    let cancel = Cancellation::new();
+    cancel.cancel();
+    assert_eq!(
+        run_process(&fixture("echo"), &dir, &cancel),
+        Err(ProcessError::Cancelled)
+    );
+}
+
+#[test]
+fn the_disposable_directory_is_cleaned_up_after_every_outcome() {
+    // Success writes into the tree, then the tree must vanish on drop.
+    let dir = DisposableDir::new().unwrap();
+    let root = dir.root().to_path_buf();
+    run_process(&fixture("touch"), &dir, &Cancellation::new()).unwrap();
+    assert!(root.join("work").join("created-by-child.txt").is_file());
+    drop(dir);
+    assert!(!root.exists(), "disposable tree removed on drop");
+
+    // A killed child leaves the same guarantee.
+    let dir = DisposableDir::new().unwrap();
+    let root = dir.root().to_path_buf();
+    let limits = ProcessLimits::defaults().with_timeout(Duration::from_millis(200));
+    run_process(&fixture("sleep").limits(limits), &dir, &Cancellation::new()).unwrap();
+    drop(dir);
+    assert!(!root.exists(), "disposable tree removed after a kill");
+}
+
+#[test]
+fn a_missing_program_is_a_spawn_failure() {
+    let dir = DisposableDir::new().unwrap();
+    let missing = dir.work().join(if cfg!(windows) {
+        "does-not-exist.exe"
+    } else {
+        "does-not-exist"
+    });
+    let error = run_process(&ProcessSpec::new(missing), &dir, &Cancellation::new()).unwrap_err();
+    assert!(matches!(error, ProcessError::Spawn { .. }), "{error:?}");
+}
+
+#[test]
+fn receipts_are_redacted_but_measured() {
+    let dir = DisposableDir::new().unwrap();
+    // No leading dashes: the fixture is this test binary, and the test
+    // harness would parse a `--flag` as its own option.
+    let spec = fixture("echo")
+        .arg("token=super-secret")
+        .env("RECALL_FIXTURE_VISIBLE", "env-secret");
+    let outcome = run_process(&spec, &dir, &Cancellation::new()).unwrap();
+    // The output (which the model or owner may see) does contain the argument.
+    assert!(outcome.stdout.text().contains("super-secret"));
+    // The receipt and its summary never do: no argv values, env values or
+    // output text - only counts, status and digests.
+    let summary = outcome.receipt.summary();
+    for secret in ["super-secret", "env-secret"] {
+        assert!(
+            !summary.contains(secret),
+            "receipt leaked {secret:?}: {summary}"
+        );
+    }
+    assert!(summary.contains("status=succeeded"));
+    assert!(summary.contains(&format!("stdout={}B", outcome.stdout.kept())));
+    assert_eq!(outcome.receipt.stdout_digest, outcome.stdout.digest());
+    assert!(!outcome.receipt.stdout_digest.is_empty());
+}
+
+#[test]
+fn a_registered_verification_program_can_receive_staged_bytes_on_stdin() {
+    let dir = DisposableDir::new().unwrap();
+    dir.write("staged.txt", b"staged bytes").unwrap();
+    let program =
+        VerificationProgram::register("check-stdin", fixture("stdin").stdin("staged bytes"))
+            .unwrap();
+    let outcome = run_verification(&program, &dir, &Cancellation::new()).unwrap();
+    assert!(outcome.status.is_success());
+    assert!(outcome.stdout.text().contains("stdin=staged bytes"));
+}
+
+#[test]
+fn the_spec_describes_the_command_but_the_receipt_does_not() {
+    let dir = DisposableDir::new().unwrap();
+    let spec = fixture("echo").arg("reviewed-argument");
+    let description = spec.describe(dir.work());
+    assert!(description.contains("reviewed-argument"));
+    assert!(description.contains("program:"));
+    let outcome = run_process(&spec, &dir, &Cancellation::new()).unwrap();
+    assert!(!outcome.summary().contains("reviewed-argument"));
+    // Paths are not part of the receipt either.
+    let work: PathBuf = dir.work().to_path_buf();
+    assert!(!outcome.summary().contains(&work.display().to_string()));
+}

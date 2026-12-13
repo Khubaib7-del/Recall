@@ -1293,6 +1293,30 @@ fn rollback(
 /// throwaway workspace and clean it up. Shared by terminal and runtime tests.
 #[cfg(test)]
 pub(crate) fn sample_proposal(tag: &str) -> EditProposal {
+    sample_proposal_with(tag, &EditLimits::defaults(), "new a\n")
+}
+
+/// Test-only: like [`sample_proposal`] but the first patch's preview is
+/// truncated by a small `max_diff_lines`, so it cannot be fully reviewed.
+#[cfg(test)]
+pub(crate) fn sample_truncated_proposal(tag: &str) -> EditProposal {
+    // The create patch's preview is three lines, so it stays complete; the
+    // update's twenty-line change does not fit.
+    let limits = EditLimits {
+        max_diff_lines: 4,
+        ..EditLimits::defaults()
+    };
+    let long = (0..20)
+        .map(|index| format!("long proposed line {index}\n"))
+        .collect::<String>();
+    let proposal = sample_proposal_with(tag, &limits, &long);
+    assert!(proposal.patches[0].diff_truncated, "the update truncates");
+    assert!(!proposal.patches[1].diff_truncated, "the create fits");
+    proposal
+}
+
+#[cfg(test)]
+fn sample_proposal_with(tag: &str, limits: &EditLimits, a_content: &str) -> EditProposal {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -1314,7 +1338,7 @@ pub(crate) fn sample_proposal(tag: &str) -> EditProposal {
             patches: vec![
                 PatchArgs {
                     path: String::from("a.txt"),
-                    content: String::from("new a\n"),
+                    content: a_content.to_string(),
                     expected_sha256: Some(content_digest(b"old a\n")),
                 },
                 PatchArgs {
@@ -1324,7 +1348,7 @@ pub(crate) fn sample_proposal(tag: &str) -> EditProposal {
                 },
             ],
         },
-        &EditLimits::defaults(),
+        limits,
         &Cancellation::new(),
     )
     .unwrap();

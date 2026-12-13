@@ -28,6 +28,9 @@ crates/recall/
   src/journal.rs        durable operation journal, recovery and evidence invalidation
   src/platform.rs       per-OS directories, workspace identity, support matrix
   src/project.rs        project workspace discovery, trust and exclusion policy
+  src/process_runtime/  host-selected process execution: sanitized environment,
+                        disposable working directory, concurrent bounded drains,
+                        timeout, cancellation and redacted receipts
   src/tools/            authorized fs scope plus typed list, search and read tools
   src/agent/            provider-neutral agent runtime: capabilities, consent,
                         context assembly, decision contracts and evidence
@@ -73,7 +76,9 @@ engine (ADR 0013). They are deliberately offline and independent of the model.
 - **Trust** - a workspace starts untrusted. Tools can only be built from an
   authorized project (`/project trust` for the session, or an explicit
   `--root` in the scriptable CLI), and broad locations - drive root, home,
-  user profile, temp root, system directories - are refused outright.
+  user profile, temp root, system directories - are refused outright. Trust
+  authorizes local inspection only: it never authorizes writes, provider
+  sharing or command execution, which each have their own decision.
 - **Scope** - `tools::AuthorizedScope` is one capability handle
   (`cap_std::fs::Dir`) on the canonical root. Relative paths are validated
   (no absolute paths, prefixes, UNC/device paths, `..` or Windows stream
@@ -147,6 +152,33 @@ them.
   the reply (`content`, `RawToolCall`s, finish reason, usage). SubQ
   serialization lives in `async_transport`; another provider needs an adapter
   and a capability profile, not an engine change.
+
+## Process runtime
+
+`process_runtime` is the engine's only process capability (ADR 0018), and it
+is deliberately disconnected from the model, tools, CLI and TUI.
+
+- **Host-selected programs** - a `ProcessSpec` is an executable plus an
+  explicit argument vector; no shell string exists. A `VerificationProgram`
+  can only be registered by host code, never from model output.
+- **Sanitized environment** - the child starts from an allowlist of ordinary
+  host variables plus explicitly set values; credentials are not inherited.
+- **Disposable working directory** - `DisposableDir` is a fresh tree removed
+  on drop; a child never runs in the user's checkout.
+- **Bounded concurrent capture** - stdout and stderr are drained by separate
+  reader threads with per-stream byte caps, totals and digests.
+- **Timeouts and cancellation** - a deadline and a `Cancellation` token stop
+  and reap the child; the outcome is a structured status and exit kind.
+- **Redacted receipts** - operation id, program name, argument count, exit,
+  duration and stream sizes/digests; no argument value, path or output text.
+- **Integration boundary** - the verify step of the edit workflow stages the
+  approved bytes, runs a registered program over the disposable tree and
+  attaches the receipt to the proposal as evidence (evidence is not approval).
+
+Known limits: descendants are not contained (only the direct child is
+killed), and there is no filesystem or network isolation - the disposable
+directory is organization, not a sandbox. Only trusted programs may run until
+the containment gate exists.
 
 ## Workspace management
 

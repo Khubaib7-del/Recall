@@ -48,7 +48,9 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
     frame.render_widget(block, rect);
 
     let rows = inner.height.saturating_sub(2) as usize;
-    let all = prompt.display_lines();
+    // Wrapped to the panel width: a long line occupies several rows instead of
+    // being clipped, so scrolling reaches every character.
+    let all = prompt.wrapped_lines(inner.width);
     let max_scroll = all.len().saturating_sub(rows);
     let scroll = prompt.scroll.min(max_scroll);
     let mut lines: Vec<Line> = Vec::new();
@@ -87,11 +89,19 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
         ),
     ]));
     lines.push(Line::from(Span::styled(
-        format!(
-            " Enter confirm · Esc reject all · PgUp/PgDn scroll · {}/{} ",
-            scroll + 1,
-            max_scroll + 1
-        ),
+        if prompt.can_approve(prompt.selected) {
+            format!(
+                " Enter confirm · Esc reject all · PgUp/PgDn scroll · {}/{} ",
+                scroll + 1,
+                max_scroll + 1
+            )
+        } else {
+            format!(
+                " preview truncated · approval refused · PgUp/PgDn scroll · {}/{} ",
+                scroll + 1,
+                max_scroll + 1
+            )
+        },
         Style::default().fg(theme.muted),
     )));
     frame.render_widget(
@@ -104,6 +114,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
 mod tests {
     use super::*;
     use crate::agent::patch_review::PatchReviewRequest;
+    use crate::tools::edit::{DiffLine, DiffLineKind};
     use crate::tui::app::PatchReviewPrompt;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
@@ -115,7 +126,7 @@ mod tests {
         )
     }
 
-    fn screen(prompt: PatchReviewPrompt, width: u16, height: u16) -> String {
+    fn screen_with(prompt: PatchReviewPrompt, width: u16, height: u16) -> String {
         let mut state = AppState::new(true, width, height);
         state.patch_review = Some(prompt);
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
@@ -129,6 +140,10 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    fn screen(prompt: PatchReviewPrompt, width: u16, height: u16) -> String {
+        screen_with(prompt, width, height)
     }
 
     #[test]
@@ -149,5 +164,70 @@ mod tests {
             assert!(text.contains("a.txt"), "{width}x{height}");
             assert!(text.contains("Enter confirm"), "{width}x{height}");
         }
+    }
+
+    #[test]
+    fn a_long_line_is_wrapped_not_clipped() {
+        let mut prompt = prompt();
+        let tail = "TAIL-OF-THE-VERY-LONG-LINE";
+        let long = format!("+{}", "x".repeat(400)) + tail;
+        prompt.request.proposal.patches[0].diff.push(DiffLine {
+            kind: DiffLineKind::Added,
+            text: long.clone(),
+        });
+        // Wrapping preserves the exact text across rows.
+        let wrapped = prompt
+            .wrapped_lines(80)
+            .into_iter()
+            .map(|row| row.text)
+            .collect::<Vec<_>>();
+        assert!(
+            wrapped.iter().any(|row| row.contains(tail)),
+            "the tail is reachable"
+        );
+        assert!(wrapped.concat().contains(&long));
+        // At the end of the scroll, the tail is on screen.
+        prompt.scroll = prompt.max_scroll(80, 24);
+        let text = screen_with(prompt, 80, 24);
+        assert!(text.contains(tail), "{text}");
+    }
+
+    #[test]
+    fn unicode_and_narrow_terminals_keep_every_character() {
+        let mut prompt = prompt();
+        let unicode = String::from("+日本語のテキストと😀emoji");
+        prompt.request.proposal.patches[0].diff.push(DiffLine {
+            kind: DiffLineKind::Added,
+            text: unicode.clone(),
+        });
+        for width in [40, 61, 80] {
+            let rows: Vec<String> = prompt
+                .wrapped_lines(width)
+                .into_iter()
+                .map(|row| row.text)
+                .collect();
+            assert!(
+                rows.concat().contains(&unicode),
+                "width {width} keeps the exact text"
+            );
+            // Rendering at a narrow size never panics and shows the section.
+            let text = screen_with(prompt.clone(), width, 19);
+            assert!(text.contains("a.txt"), "width {width}");
+        }
+    }
+
+    #[test]
+    fn a_truncated_preview_refuses_approval() {
+        let prompt = PatchReviewPrompt::new(
+            2,
+            PatchReviewRequest::new(
+                "demo",
+                crate::tools::edit::sample_truncated_proposal("render-truncated"),
+            ),
+        );
+        assert!(!prompt.can_approve(0), "the truncated patch");
+        assert!(prompt.can_approve(1), "the complete patch");
+        let text = screen_with(prompt, 100, 30);
+        assert!(text.contains("approval refused"), "{text}");
     }
 }
