@@ -22,7 +22,12 @@ pub mod terminal;
 pub mod text;
 pub mod theme;
 
-use crate::async_transport::{AsyncSubqTransport, StreamEvent, TimeoutPolicy};
+use crate::agent::consent::{ApprovalDecision, ApprovalGate, ProviderConsent};
+use crate::agent::{
+    run_agent, AgentConfig, AgentEvent, AgentLimits, AgentOutcome, AgentStopReason, HistoryMessage,
+    HistoryRole, WorkspaceSummary,
+};
+use crate::async_transport::{AsyncSubqTransport, StreamEvent, SubqAgentTransport, TimeoutPolicy};
 use crate::auth::{AuthState, CredentialStatus, SaveChoice};
 use crate::chat::Message;
 use crate::provider::ProviderError;
@@ -37,6 +42,9 @@ use tokio::sync::watch;
 /// Bounded queue between workers and the UI. Senders await capacity, so no
 /// streamed text is ever dropped during normal backpressure.
 pub const EVENT_QUEUE: usize = 1024;
+
+/// Bounded queue between one agent run and the UI.
+pub const AGENT_EVENT_QUEUE: usize = 256;
 
 /// Map the credential service's status to what the header may claim.
 pub fn connection_from(auth: &AuthState) -> app::ConnectionView {
@@ -115,6 +123,8 @@ struct Worker {
     cancel: Option<watch::Sender<bool>>,
     /// Active project tool generation: request identity and its token.
     tool_cancel: Option<(u64, crate::tools::Cancellation)>,
+    /// Pending provider-consent answer for the active agent run.
+    approval: Option<(u64, tokio::sync::oneshot::Sender<ApprovalDecision>)>,
 }
 
 impl Worker {
@@ -130,6 +140,7 @@ impl Worker {
             ui,
             cancel: None,
             tool_cancel: None,
+            approval: None,
         }
     }
 
@@ -235,6 +246,121 @@ impl Worker {
             }
         }
     }
+
+    /// Answer the pending consent prompt of one run. A stale id is ignored.
+    fn resolve_approval(&mut self, request_id: u64, decision: ApprovalDecision) {
+        let matches = matches!(&self.approval, Some((active, _)) if *active == request_id);
+        if matches {
+            if let Some((_, sender)) = self.approval.take() {
+                let _ = sender.send(decision);
+            }
+        }
+    }
+
+    /// Run one agent turn off the interface thread on the shared runtime.
+    fn dispatch_agent(
+        &mut self,
+        request_id: u64,
+        question: String,
+        history: Vec<crate::chat::Message>,
+        project_dir: std::path::PathBuf,
+        consent: ProviderConsent,
+        key: String,
+    ) {
+        // A new run supersedes any previous generation; it is never joined.
+        self.cancel_active();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.cancel = Some(cancel_tx);
+        let (approval_tx, approval_rx) = tokio::sync::oneshot::channel();
+        self.approval = Some((request_id, approval_tx));
+        let ui = self.ui.clone();
+        let transport = SubqAgentTransport::new(self.transport.clone(), key);
+        self.runtime
+            .as_ref()
+            .expect("runtime lives until drop")
+            .spawn(async move {
+                let run_id = format!("run-{request_id}");
+                let (mut event_tx, mut event_rx) =
+                    async_mpsc::channel::<AgentEvent>(AGENT_EVENT_QUEUE);
+                let forward = tokio::spawn({
+                    let ui = ui.clone();
+                    async move {
+                        while let Some(event) = event_rx.recv().await {
+                            if ui
+                                .send(AppEvent::Agent {
+                                    request_id,
+                                    event: Box::new(event),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+                let prepared = prepare_agent_workspace(&project_dir).map(|(workspace, scope)| {
+                    let config = AgentConfig {
+                        run_id: run_id.clone(),
+                        question,
+                        workspace,
+                        history: history
+                            .into_iter()
+                            .map(|message| HistoryMessage {
+                                role: match message.role {
+                                    crate::chat::Role::User => HistoryRole::User,
+                                    crate::chat::Role::Assistant => HistoryRole::Assistant,
+                                },
+                                content: message.content,
+                            })
+                            .collect(),
+                        limits: AgentLimits::defaults(),
+                    };
+                    (config, scope)
+                });
+                match prepared {
+                    Ok((config, scope)) => {
+                        run_agent(
+                            config,
+                            &transport,
+                            std::sync::Arc::new(scope),
+                            consent,
+                            ApprovalGate::Channel(approval_rx),
+                            cancel_rx,
+                            &mut event_tx,
+                        )
+                        .await;
+                    }
+                    Err(message) => {
+                        let outcome =
+                            AgentOutcome::failed(run_id, AgentStopReason::Failed(message));
+                        let _ = event_tx.send(AgentEvent::Finished(Box::new(outcome))).await;
+                    }
+                }
+                drop(event_tx);
+                let _ = forward.await;
+            });
+    }
+}
+
+/// Re-authorize the workspace inside the worker and open its scope. The
+/// reducer's checks are never trusted alone.
+fn prepare_agent_workspace(
+    project_dir: &std::path::Path,
+) -> Result<(WorkspaceSummary, crate::tools::AuthorizedScope), String> {
+    use crate::project::{ProjectAccess, ProjectWorkspace};
+    let workspace = ProjectWorkspace::discover(project_dir).map_err(|error| error.to_string())?;
+    let summary = WorkspaceSummary {
+        id: workspace.id().to_string(),
+        name: workspace.name().to_string(),
+        kind: workspace.kind.label().to_string(),
+    };
+    let authorized = workspace
+        .authorize(ProjectAccess::Trusted)
+        .map_err(|error| error.to_string())?;
+    let scope =
+        crate::tools::AuthorizedScope::open(&authorized).map_err(|failure| failure.to_string())?;
+    Ok((summary, scope))
 }
 
 impl Drop for Worker {
@@ -394,6 +520,39 @@ fn execute(
         Effect::CancelTool { request_id } => {
             worker.cancel_tool(Some(request_id));
         }
+        Effect::StartAgent {
+            request_id,
+            question,
+            history,
+        } => {
+            if state.project_access != crate::project::ProjectAccess::Trusted {
+                state.notify(
+                    app::NoticeKind::Warning,
+                    "Project inspection is not authorized. Run /project trust first.",
+                );
+                return;
+            }
+            let Some(key) = auth.key().map(str::to_string) else {
+                state.chat_phase = app::ChatPhase::Failed {
+                    request_id,
+                    message: String::from("no usable credential; use /login"),
+                };
+                state.agent_active = None;
+                return;
+            };
+            worker.dispatch_agent(
+                request_id,
+                question,
+                history,
+                state.project_dir.clone(),
+                state.provider_consent.clone(),
+                key,
+            );
+        }
+        Effect::ResolveApproval {
+            request_id,
+            decision,
+        } => worker.resolve_approval(request_id, decision),
         Effect::ClipboardRead => match clipboard.get_text() {
             Ok(text) if !text.is_empty() => {
                 state.composer.insert(&text);
@@ -1538,6 +1697,108 @@ mod tests {
         // Displaying a tool result is not a model turn.
         assert_eq!(pipeline.state.chat_phase, app::ChatPhase::Idle);
         assert!(pipeline.state.transcript.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn agent_run_through_the_worker_answers_from_real_tool_evidence() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "recall-worker-agent-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/main.rs"),
+            b"fn main() { let entry = true; }\n",
+        )
+        .unwrap();
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (port, _server) = spawn_server({
+            let requests = Arc::clone(&requests);
+            move |mut stream| {
+                read_request(&mut stream);
+                let index = requests.fetch_add(1, Ordering::SeqCst);
+                let _ =
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+                if index == 0 {
+                    let _ = stream.write_all(
+                        b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_project_file\",\"arguments\":\"{\\\"path\\\":\\\"src/main.rs\\\",\\\"start_line\\\":null,\\\"end_line\\\":null}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    );
+                } else {
+                    let _ = stream.write_all(
+                        b"data: {\"choices\":[{\"delta\":{\"content\":\"The entry point is src/main.rs [E1].\"},\"finish_reason\":null}]}\n\n",
+                    );
+                }
+                let _ = stream.write_all(b"data: [DONE]\n\n");
+                let _ = stream.flush();
+            }
+        });
+
+        let mut pipeline = Pipeline::new(None);
+        let (worker, receiver) =
+            worker_with(&format!("http://127.0.0.1:{port}/v1/chat/completions"));
+        pipeline.worker = worker;
+        pipeline._receiver = receiver;
+        pipeline.state.project_dir = dir.clone();
+        pipeline.state.project_kind = Some(crate::project::ProjectKind::Directory);
+        pipeline.state.project_blocked = None;
+        pipeline.send("/project trust");
+        assert_eq!(
+            pipeline.state.project_access,
+            crate::project::ProjectAccess::Trusted
+        );
+        pipeline.state.provider_consent.grant_session();
+        pipeline.send("Where is the entry point?");
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut finished = false;
+        while Instant::now() < deadline && !finished {
+            let mut events = Vec::new();
+            while let Ok(event) = pipeline._receiver.try_recv() {
+                events.push(event);
+            }
+            for event in events {
+                if let AppEvent::Agent { event, .. } = &event {
+                    if matches!(event.as_ref(), AgentEvent::Finished(_)) {
+                        finished = true;
+                    }
+                }
+                pipeline.feed(event);
+            }
+            if !finished {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(finished, "the agent run finished");
+        let activity = pipeline
+            .state
+            .transcript
+            .iter()
+            .find(|entry| entry.role == app::ChatRole::Activity)
+            .expect("an activity group");
+        assert!(activity.text.contains("✓ read"), "{}", activity.text);
+        assert!(activity.text.contains("[E1]"), "{}", activity.text);
+        let answer = pipeline
+            .state
+            .transcript
+            .iter()
+            .rev()
+            .find(|entry| entry.role == app::ChatRole::Assistant)
+            .expect("an answer");
+        assert!(answer.text.contains("src/main.rs [E1]"));
+        assert!(matches!(
+            pipeline.state.chat_phase,
+            app::ChatPhase::Completed { .. }
+        ));
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "two provider requests");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

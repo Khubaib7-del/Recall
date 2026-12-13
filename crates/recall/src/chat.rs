@@ -112,6 +112,14 @@ pub enum SseEvent {
     Truncated,
     /// Provider-reported usage from the final frame.
     Usage(crate::provider::Usage),
+    /// One fragment of a streamed tool call, keyed by its index. Arguments
+    /// arrive as string pieces and must be accumulated before use.
+    ToolCallDelta {
+        index: usize,
+        id: Option<String>,
+        name: Option<String>,
+        arguments: String,
+    },
     Ignore,
 }
 
@@ -154,8 +162,37 @@ pub fn apply_sse_chunk(buffer: &mut String, chunk: &str) -> Vec<SseEvent> {
                 events.push(SseEvent::Truncated);
                 continue;
             }
-            match choice
-                .get("delta")
+            let delta = choice.get("delta");
+            if let Some(tool_calls) = delta
+                .and_then(|delta| delta.get("tool_calls"))
+                .and_then(|calls| calls.as_array())
+            {
+                for call in tool_calls {
+                    let index = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                    let id = call
+                        .get("id")
+                        .and_then(|id| id.as_str())
+                        .map(str::to_string);
+                    let name = call
+                        .get("function")
+                        .and_then(|function| function.get("name"))
+                        .and_then(|name| name.as_str())
+                        .map(str::to_string);
+                    let arguments = call
+                        .get("function")
+                        .and_then(|function| function.get("arguments"))
+                        .and_then(|arguments| arguments.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    events.push(SseEvent::ToolCallDelta {
+                        index,
+                        id,
+                        name,
+                        arguments,
+                    });
+                }
+            }
+            match delta
                 .and_then(|delta| delta.get("content"))
                 .and_then(|content| content.as_str())
             {
@@ -316,7 +353,7 @@ impl ChatTransport for SubqChatTransport {
                             }
                             SseEvent::Truncated => return Err(ProviderError::Truncated),
                             SseEvent::Usage(reported) => usage = reported,
-                            SseEvent::Ignore => {}
+                            SseEvent::ToolCallDelta { .. } | SseEvent::Ignore => {}
                         }
                     }
                 }
@@ -927,6 +964,44 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
         );
         assert_eq!(events, vec![SseEvent::Ignore]);
+    }
+
+    #[test]
+    fn sse_parser_accumulates_tool_call_fragments() {
+        let mut buffer = String::new();
+        let first = apply_sse_chunk(
+            &mut buffer,
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"read_project_file\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+        );
+        assert_eq!(
+            first,
+            vec![
+                SseEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some(String::from("call_a")),
+                    name: Some(String::from("read_project_file")),
+                    arguments: String::from("{\"path\":"),
+                },
+                SseEvent::Ignore,
+            ]
+        );
+        let second = apply_sse_chunk(
+            &mut buffer,
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+        );
+        assert_eq!(
+            second,
+            vec![
+                SseEvent::ToolCallDelta {
+                    index: 0,
+                    id: None,
+                    name: None,
+                    arguments: String::from("\"a.rs\"}"),
+                },
+                SseEvent::Ignore,
+                SseEvent::Done,
+            ]
+        );
     }
 
     #[test]

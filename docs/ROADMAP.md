@@ -20,7 +20,7 @@ live provider evidence is not yet published.
 | 3 | Bounded edit loop | Done (live pending) | A/B different tested diffs; C asks; repair path tested |
 | 4 | Long-context comparison | Done (live pending) | Three matched arms, tie detection, ablation |
 | 5 | Interactive session and sign-in | Done (live pending) | Chat with saved or session-only credentials; no prompt when redirected |
-| 6 | Project tools | Done (offline, read-only) | List, search and read tools in a trusted project |
+| 6 | Project tools | In progress | A natural-language request drives scoped list, search and read tools in a trusted project and closes with a cited answer; provider content needs separate consent |
 | 7 | Edit and verify on real code | Planned | Compiler and real tests on a disposable copy; owner applies the diff |
 | 8 | Memory and recovery | Planned | Rename and exception survive restart; stale rules revalidate |
 | 9 | Production execution and sandboxing | Planned | Disconnected client, killed worker, forbidden access, unknown outcome |

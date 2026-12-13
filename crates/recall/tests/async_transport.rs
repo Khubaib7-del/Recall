@@ -603,7 +603,149 @@ impl<F: std::future::Future> AwaitOnRuntime for F {
 #[test]
 fn utf8_stream_unit_check() {
     let mut stream = Utf8Stream::default();
-    let bytes = "∞".as_bytes();
+    let bytes = "�^z".as_bytes();
     assert_eq!(stream.push(&bytes[..1]), "");
-    assert_eq!(stream.push(&bytes[1..]), "∞");
+    assert_eq!(stream.push(&bytes[1..]), "�^z");
+}
+
+// ---- Agent transport over the same local server ----
+
+use recall::agent::capabilities::ProviderProfile;
+use recall::agent::context::AgentMessage;
+use recall::agent::decision::tool_catalog;
+use recall::agent::{AgentEvent, AgentModelRequest, AgentTransport};
+use recall::async_transport::SubqAgentTransport;
+
+fn read_request_text(stream: &mut std::net::TcpStream) -> String {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .expect("timeout");
+    let mut text = String::new();
+    for _ in 0..20 {
+        let mut buffer = [0u8; 65536];
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => text.push_str(&String::from_utf8_lossy(&buffer[..read])),
+            Err(_) => break,
+        }
+    }
+    text
+}
+
+fn agent_request() -> AgentModelRequest {
+    AgentModelRequest {
+        messages: vec![
+            AgentMessage::System(String::from("system")),
+            AgentMessage::User(String::from("question")),
+        ],
+        tools: tool_catalog(),
+        cache_key: Some(String::from("recall-test-run")),
+    }
+}
+
+#[test]
+fn agent_stream_over_http_accumulates_tool_call_fragments() {
+    let server = Server::start(|mut stream, events| {
+        let request = read_request_text(&mut stream);
+        let _ = events.send(request);
+        write(&mut stream, HEADERS);
+        write(&mut stream, &sse_frame("Looking "));
+        write(
+            &mut stream,
+            &chunk(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"read_project_file\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+            ),
+        );
+        write(
+            &mut stream,
+            &chunk(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            ),
+        );
+        write(&mut stream, &done_frame());
+    });
+    let transport = SubqAgentTransport::new(
+        AsyncSubqTransport::with_endpoint(&server.url(), TimeoutPolicy::fast()),
+        String::from(KEY),
+    );
+    let (mut events_tx, mut events_rx) = async_mpsc::channel::<AgentEvent>(64);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let reply = {
+        let request = agent_request();
+        let future = transport.complete(&request, cancel_rx, &mut events_tx);
+        future.await_result()
+    }
+    .expect("agent reply");
+    assert_eq!(reply.content, "Looking ");
+    assert_eq!(reply.tool_calls.len(), 1);
+    assert_eq!(reply.tool_calls[0].id, "call_a");
+    assert_eq!(reply.tool_calls[0].name, "read_project_file");
+    assert_eq!(reply.tool_calls[0].arguments, r#"{"path":"a.rs"}"#);
+
+    let mut deltas = Vec::new();
+    while let Ok(event) = events_rx.try_recv() {
+        if let AgentEvent::AnswerDelta(text) = event {
+            deltas.push(text);
+        }
+    }
+    assert_eq!(deltas, vec![String::from("Looking ")]);
+
+    let body = server
+        .events
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the server saw the request");
+    assert!(body.contains("\"tools\""), "native tools are sent");
+    assert!(body.contains("\"strict\":true"));
+    assert!(body.contains("\"tool_choice\":\"auto\""));
+    assert!(body.contains("\"prompt_cache_key\":\"recall-test-run\""));
+    drop(cancel_tx);
+}
+
+#[test]
+fn agent_plain_json_reply_is_normalized() {
+    let server = Server::start(|mut stream, _events| {
+        read_request(&mut stream);
+        let body = concat!(
+            "{\"id\":\"chatcmpl-x\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",",
+            "\"content\":\"Hi\",\"tool_calls\":[{\"id\":\"call_b\",\"type\":\"function\",",
+            "\"function\":{\"name\":\"list_project_files\",\"arguments\":\"{\\\"path\\\":null,\\\"depth\\\":null}\"}}]},",
+            "\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}"
+        );
+        write(
+            &mut stream,
+            &format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            ),
+        );
+        write(&mut stream, body);
+    });
+    let transport = SubqAgentTransport::new(
+        AsyncSubqTransport::with_endpoint(&server.url(), TimeoutPolicy::fast()),
+        String::from(KEY),
+    );
+    let (mut events_tx, _events_rx) = async_mpsc::channel::<AgentEvent>(64);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let reply = {
+        let request = agent_request();
+        let future = transport.complete(&request, cancel_rx, &mut events_tx);
+        future.await_result()
+    }
+    .expect("agent reply");
+    assert_eq!(reply.content, "Hi");
+    assert_eq!(reply.tool_calls[0].id, "call_b");
+    assert_eq!(reply.usage.prompt_tokens, Some(10));
+    assert_eq!(reply.usage.completion_tokens, Some(5));
+    drop(cancel_tx);
+}
+
+#[test]
+fn agent_request_declares_the_subq_profile() {
+    let transport = AsyncSubqTransport::with_endpoint(
+        "http://127.0.0.1:1/v1/chat/completions",
+        TimeoutPolicy::fast(),
+    );
+    let agent = SubqAgentTransport::new(transport, String::from(KEY));
+    assert_eq!(agent.profile(), &ProviderProfile::subq_savant_1_4());
+    assert!(!format!("{agent:?}").contains(KEY), "the key is redacted");
 }

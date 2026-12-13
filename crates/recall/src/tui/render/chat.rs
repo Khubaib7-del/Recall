@@ -452,6 +452,27 @@ fn draw_conversation(
                 }
                 rendered_entries.push(lines);
             }
+            ChatRole::Activity => {
+                // Compact operation lines: plain text, no Markdown, no model
+                // identity. Only real execution appears here.
+                let mut lines = Vec::new();
+                for line in entry.text.lines() {
+                    let style = if line.contains('✓') {
+                        Style::default().fg(theme.mint)
+                    } else if line.contains('✗') || line.trim_start().starts_with("stopped:") {
+                        Style::default().fg(theme.peach)
+                    } else if line.trim_start().starts_with('…') {
+                        Style::default().fg(theme.muted)
+                    } else {
+                        Style::default().fg(theme.text)
+                    };
+                    lines.push(Line::from(Span::styled(format!(" {line}"), style)));
+                }
+                if lines.is_empty() {
+                    lines.push(Line::from(""));
+                }
+                rendered_entries.push(lines);
+            }
         }
     }
     let heights: Vec<usize> = rendered_entries

@@ -49,6 +49,7 @@ Statuses are explicit: **implemented** (in the code, tested), **experimental** (
 | Credential storage | Implemented | OS credential store or session-only; no plaintext fallback |
 | Offline evidence tooling | Implemented | Fixture demo, decision requests, bounded edit loop, three-arm comparison, durable journal |
 | Project tools (list/search/read) | Implemented | Read-only, capability-scoped filesystem access after explicit trust; runs fully offline |
+| Model-driven project Q&A | Implemented (offline-verified) | The engine agent loop decides which read-only tools to run, with separate consent before any project content goes to a provider; no live run is published |
 | Live model evidence | Experimental | Needs your own `SUBQ_API_KEY`; no live receipt is published |
 | Real code editing and verification | Planned | The edit loop runs on an in-memory fixture today |
 | Sandboxing, Atlas graph memory, skills, MCP, routing, desktop | Planned | See the [roadmap](docs/ROADMAP.md) |
@@ -119,6 +120,7 @@ On first launch the welcome screen offers **Connect SubQ**, **Explore offline de
 - **Notifications** - one row above the composer: success/info expire after 3 seconds, warnings and errors stay until `Esc`.
 - **Preferences** - `/settings` toggles history storage (local SQLite or session-only) and reduced motion. Choices persist in `preferences.conf`; an environment variable overrides them on launch.
 - **Project tools** - `/project` shows the workspace and its access state; `/project trust` authorizes read-only inspection for the session. `/files`, `/search-code <query>` and `/read <path> [start end]` run fully offline and show results in a scrollable panel. Tool output never enters the conversation, history or model context, and no provider request is made. `/search` still searches conversations.
+- **Agent questions** - once a project is trusted, an ordinary question about it runs through the engine agent loop: the model chooses read-only tools, the host enforces scope, exclusions and budgets, and the answer cites host-assigned evidence ids like `[E1]`. Before any project content is sent to the provider, a separate approval prompt names the workspace, provider and host; allow once, allow for the session or deny. `/project share off` revokes consent immediately, `/evidence` shows the last run's references. Activity lines are real events only and are never persisted.
 
 Environment variables:
 
@@ -151,7 +153,7 @@ CLI:
 | `recall project search <query> [--regex] [-i] [--glob G] [--context N] [--root DIR]` | Search project text |
 | `recall support` | Platform support matrix |
 
-Slash commands in the workspace: `/project [trust|untrust]` `/files [path] [--depth N]` `/search-code <query> [--regex] [-i] [--glob G] [--path P] [--context N]` `/read <path> [start end]` `/new` `/clear` `/chats` `/resume` `/search` `/rename` `/history` `/settings` `/copy [n]` `/legacy` `/status` `/login` `/logout` `/demo` `/help` `/quit` (alias `/exit`).
+Slash commands in the workspace: `/project [trust|untrust|share ...]` `/files [path] [--depth N]` `/search-code <query> [--regex] [-i] [--glob G] [--path P] [--context N]` `/read <path> [start end]` `/evidence` `/new` `/clear` `/chats` `/resume` `/search` `/rename` `/history` `/settings` `/copy [n]` `/legacy` `/status` `/login` `/logout` `/demo` `/help` `/quit` (alias `/exit`).
 
 Keyboard:
 
@@ -189,8 +191,8 @@ flowchart TB
 
 How it is built today:
 
-- **Implemented** - terminal workspace, SQLite session history, SubQ chat adapter with streaming and cancellation, credential handling, the offline evidence pipeline, read-only project tools.
-- **Experimental** - live provider use (needs a key; unverified in public evidence), the bounded edit loop on in-memory fixtures, the scripted three-arm comparison.
+- **Implemented** - terminal workspace, SQLite session history, SubQ chat adapter with streaming and cancellation, credential handling, the offline evidence pipeline, read-only project tools, the provider-neutral agent runtime.
+- **Experimental** - live provider use (needs a key; unverified in public evidence), the bounded edit loop on in-memory fixtures, the scripted three-arm comparison, live model-driven project answers.
 - **Planned** - compiler- and test-verified edits on real code, sandboxed workers, Atlas graph memory, skills and MCP, model routing, the desktop client.
 
 Full detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Decisions: [docs/adr](docs/adr).
@@ -205,7 +207,7 @@ Long context matters here because the useful decision history of a real project 
 
 Recall is built for the [SubQ Contextmaxxing Competition](https://subq.ai/contextmax), and continues beyond it.
 
-- **Savant 1.4** does the long-context work at runtime: it reads eligible decision history and source evidence to reconstruct which rules apply to a change, citing the spans it used. Structured output is validated locally; malformed, truncated or stale decisions are rejected.
+- **Savant 1.4** does the long-context work at runtime: it reads eligible decision history and source evidence to reconstruct which rules apply to a change, citing the spans it used. Structured output and native tool calls are validated locally; malformed, truncated or stale decisions are rejected. In the terminal it can also drive the read-only project agent loop when the owner authorizes sending selected excerpts.
 - **Snap 1.3** is planned as a bounded routing assistant through the Decisions API, initially in shadow mode. It never authorizes actions. It is not integrated in the engine today.
 - **The host** performs all deterministic work: arithmetic, lookups, checksums, policy, process control, verification and grading.
 
@@ -216,6 +218,7 @@ No large-context workload, benchmark number or competition result is claimed her
 - Conversation history is local (SQLite on this machine) and can be turned off; session-only mode keeps it in memory.
 - No analytics, telemetry or training data collection. Nothing is sent anywhere except the model provider you configured, and only conversation text.
 - Project tools stay local: they read files only after explicit trust, never write, and their output is never added to conversation history or sent to a provider. Credential stores, environment files, private keys and internal research material are excluded even when named directly.
+- Project content reaches a provider only after a separate approval (once or for the session), and only the selected excerpts and workspace-relative paths the tools returned. Revoking consent stops a running agent before its next transfer. Exclusion is name- and scope-based; it cannot recognize every possible secret.
 - Credentials live in the OS store or the session; they are never written to history or output.
 - Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
