@@ -26,6 +26,7 @@ pub mod run;
 pub mod session_store;
 pub mod sha256;
 pub mod snapshot;
+pub mod source_graph;
 pub mod tools;
 pub mod transport;
 pub mod tui;

@@ -32,6 +32,8 @@ crates/recall/
                         disposable working directory, concurrent bounded drains,
                         timeout, cancellation and redacted receipts
   src/tools/            authorized fs scope plus typed list, search and read tools
+  src/source_graph/     Atlas: Rust parsing, typed symbol graph, incremental index,
+                        duplicate candidates
   src/agent/            provider-neutral agent runtime: capabilities, consent,
                         context assembly, decision contracts and evidence
   src/auth.rs           credential store interface, OS keyring, session fallback
@@ -39,7 +41,7 @@ crates/recall/
   src/session_store.rs  SQLite conversation history with a versioned schema
   src/tui/              terminal workspace: reducer, input, layout, theme, Markdown,
                         popup, clipboard, preferences and screen renderers
-  src/main.rs           `recall [tui|chat|demo|decide|run|replay|compare|journal|support]`
+  src/main.rs           `recall [tui|chat|demo|decide|run|replay|compare|journal|project|atlas|support]`
   tests/                CLI, transport and full input-pipeline checks
 ```
 
@@ -108,6 +110,41 @@ The terminal exposes them as `/project`, `/files`, `/search-code` and `/read`
 with a scrollable output panel, and the CLI as `recall project
 list|read|search`. Nothing is sent to a provider by these paths.
 
+## Atlas source graph
+
+`source_graph` is the engine-owned source intelligence and project-memory
+foundation (ADR 0019). It is read-only, offline, deterministic and bounded,
+and it never depends on a model, a provider or a renderer.
+
+- **One index per workspace** - `SourceIndex` belongs to one workspace
+  identity; nothing is shared between projects or worktrees.
+- **Authorized access only** - files are walked through the same
+  ignore-aware, exclusion-filtered walker as the project tools and opened
+  through the `AuthorizedScope` capability handle. Excluded, binary, non-UTF-8
+  and oversized files are skipped with a counted reason.
+- **Real parsing** - Rust sources are parsed with tree-sitter; a malformed file
+  is recovered and its error-node count recorded. Comments and string contents
+  are AST nodes of their own, so they can never become symbols.
+- **Typed nodes and edges** - files, modules, declarations, impl blocks and
+  external import targets; edges `Defines`, `Contains`, `Imports`, `Calls`,
+  `Implements`, `References`, `TestedBy`, each with `Resolved`, `Candidate` or
+  `Ambiguous` confidence and the bounded candidate list. Ambiguity is reported,
+  never hidden; nothing is called compiler-resolved.
+- **Provenance** - every node and edge carries the workspace-relative path,
+  exact byte/line span and the SHA-256 of the file it came from.
+- **Incremental** - unchanged files are skipped by digest, deleted files are
+  removed, identical content at a new path is reported as a rename, and edges
+  whose endpoints vanished are dropped.
+- **Queries** - find/search symbols, inspect a node, incoming references,
+  outgoing dependencies, a bounded cycle-safe neighborhood, counted statistics
+  and possible reusable implementations.
+- **Duplicate candidates** - exact, structural and unresolved-semantic
+  similarities between functions and methods. They are evidence only and never
+  authorize, reject or modify code.
+
+The CLI exposes it as `recall atlas stats|symbols|inspect|dependencies|references|duplicates`.
+The index is in memory; persistence is a later, privacy-reviewed milestone.
+
 ## Agent runtime
 
 The model-driven loop (`agent::run_agent`, ADR 0014) is engine-owned and
@@ -163,6 +200,10 @@ is deliberately disconnected from the model, tools, CLI and TUI.
   can only be registered by host code, never from model output.
 - **Sanitized environment** - the child starts from an allowlist of ordinary
   host variables plus explicitly set values; credentials are not inherited.
+  The allowlist includes the Windows installation-layout variables
+  (`SystemDrive`, `ProgramData`, `ProgramFiles`, ...) that toolchains use to
+  discover themselves: without them rustc cannot find the MSVC linker even
+  when Visual Studio is installed.
 - **Disposable working directory** - `DisposableDir` is a fresh tree removed
   on drop; a child never runs in the user's checkout.
 - **Bounded concurrent capture** - stdout and stderr are drained by separate

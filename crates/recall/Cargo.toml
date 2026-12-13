@@ -33,5 +33,7 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 cap-std = "3"
 ignore = "0.4"
 regex = "1"
+tree-sitter = "0.25"
+tree-sitter-rust = "0.24"
 
 [dev-dependencies]

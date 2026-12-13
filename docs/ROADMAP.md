@@ -24,7 +24,7 @@ live provider evidence is not yet published.
 | 7 | Edit and verify on real code | Planned | Compiler and real tests on a disposable copy; owner applies the diff |
 | 8 | Memory and recovery | Planned | Rename and exception survive restart; stale rules revalidate |
 | 9 | Production execution and sandboxing | Planned | Disconnected client, killed worker, forbidden access, unknown outcome |
-| 10 | Atlas graph memory and decision export | Planned | Exported decision resolves to original evidence |
+| 10 | Atlas graph memory and decision export | In progress | Source-graph foundation landed; an exported decision must still resolve to original evidence |
 | 11 | Adaptive context | Planned | Exact evidence restored after compaction; cost per verified completion |
 | 12 | Skills and MCP extensions | Planned | Activation, inactivity, revocation and failure demonstrated |
 | 13 | Model routing and portable sessions | Planned | Resume on another permitted provider without redoing a verified effect |
@@ -71,10 +71,28 @@ system must pass privacy and consent gates first and can never override
 permissions, sandboxing, credential boundaries or user approval.
 ## Near-term order
 
-1. Workspace management and agent run telemetry (PR #25, in review).
-2. Edit and verify on real code: real compiler and test runner, owner-applied diff (PR #26).
+1. Atlas source graph foundation: engine-owned Rust symbol graph, incremental
+   updates, duplicate candidates and `recall atlas` inspection (PR #28).
+2. Verified coding loop: wire the agent runtime to the process runtime so an
+   edit is compiled and tested in a disposable snapshot before application
+   (design in ADR 0020).
 3. Competition evidence: the same loop with matched context arms and a replay.
 4. Memory, recovery and sandboxing slices pulled forward as capacity allows.
+
+## Outstanding after the process runtime
+
+The process runtime (PR #27) is completed infrastructure; a user-accessible
+verified coding loop is not. These remain outstanding and are tracked
+separately:
+
+- Execution permissions and process containment.
+- Trusted cross-platform toolchain discovery.
+- Agent-driven compilation and test execution.
+- Disposable full-project verification.
+- Structured compiler diagnostics.
+- Bounded autonomous repair.
+- End-to-end real coding acceptance.
+- Checkpoint and recovery integration.
 
 ## Competition slice
 
