@@ -33,17 +33,32 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
     frame.render_widget(block, rect);
 
     let mut lines: Vec<Line> = Vec::new();
-    for detail in prompt.request.lines() {
+    let inner_width = inner.width.saturating_sub(1) as usize;
+    let content = layout::approval_content_lines(&prompt.request, inner_width);
+    let rows = inner.height.saturating_sub(layout::APPROVAL_OPTIONS + 1) as usize;
+    let max_scroll = content.len().saturating_sub(rows);
+    let scroll = prompt.scroll.min(max_scroll);
+    for detail in content.iter().skip(scroll).take(rows) {
         let style = if detail.ends_with(':') {
             Style::default().fg(theme.iris)
         } else {
             Style::default().fg(theme.text)
         };
-        let width = inner.width.saturating_sub(1) as usize;
-        let fitted: String = detail.chars().take(width).collect();
-        lines.push(Line::from(Span::styled(fitted, style)));
+        lines.push(Line::from(Span::styled(detail.clone(), style)));
     }
-    lines.push(Line::from(""));
+    while lines.len() < rows {
+        lines.push(Line::from(""));
+    }
+    // One hint row between the details and the fixed options.
+    let hint = if max_scroll > 0 {
+        format!("  ▲▼ PgUp/PgDn · {}/{}", scroll + 1, max_scroll + 1)
+    } else {
+        String::new()
+    };
+    lines.push(Line::from(Span::styled(
+        hint,
+        Style::default().fg(theme.muted),
+    )));
     for (index, (label, _decision)) in prompt.options().iter().enumerate() {
         let selected = index == prompt.selected;
         let style = if selected {
@@ -89,6 +104,7 @@ mod tests {
                 "searching for \"SessionStore\"",
             ),
             selected: 0,
+            scroll: 0,
         });
         state
     }

@@ -517,11 +517,53 @@ pub const APPROVAL_WIDTH: u16 = 76;
 /// Number of approval options.
 pub const APPROVAL_OPTIONS: u16 = 3;
 
-/// Centered consent panel sized to the request details plus the options.
+/// Wrap text to `width` display columns, breaking at spaces and preserving
+/// leading indentation. Always returns at least one line.
+pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if width == 0 {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > width {
+            if let Some(index) = current.rfind(' ') {
+                let rest: String = current[index + 1..].to_string();
+                current.truncate(index);
+                lines.push(std::mem::take(&mut current));
+                current = rest;
+                used = UnicodeWidthStr::width(current.as_str());
+            } else {
+                lines.push(std::mem::take(&mut current));
+                used = 0;
+            }
+        }
+        current.push(ch);
+        used += w;
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// The approval details wrapped for a content width.
+pub fn approval_content_lines(request: &ApprovalRequest, width: usize) -> Vec<String> {
+    request
+        .lines()
+        .iter()
+        .flat_map(|line| wrap_text(line, width))
+        .collect()
+}
+
+/// Centered consent panel sized to the wrapped details plus the options.
 pub fn approval_rect(area: Rect, request: &ApprovalRequest) -> Rect {
     let width = APPROVAL_WIDTH.min(area.width.saturating_sub(4)).max(24);
-    // One row per detail line, one gap, the options, and two borders.
-    let content = request.lines().len() as u16 + 1 + APPROVAL_OPTIONS;
+    let inner_width = width.saturating_sub(3) as usize;
+    let content = approval_content_lines(request, inner_width).len() as u16 + 1 + APPROVAL_OPTIONS;
     let height = (content + 2).min(area.height.saturating_sub(2)).max(6);
     Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
@@ -529,6 +571,13 @@ pub fn approval_rect(area: Rect, request: &ApprovalRequest) -> Rect {
         width,
         height,
     }
+}
+
+/// Rows of the panel available for wrapped details (options stay fixed).
+pub fn approval_detail_rows(area: Rect, request: &ApprovalRequest) -> usize {
+    approval_rect(area, request)
+        .height
+        .saturating_sub(2 + APPROVAL_OPTIONS + 1) as usize
 }
 
 /// Option rows at the bottom of the panel, one full-width row each.
