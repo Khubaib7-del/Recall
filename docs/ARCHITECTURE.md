@@ -1,33 +1,39 @@
 # Recall architecture
 
-**Status:** proposed design with a first implemented slice. The Phase 1
-offline experiment exists in `crates/recall`; the full engine is not
-implemented yet.
+**Status:** implemented slice of a long-term design. The engine, the terminal
+workspace and the offline evidence pipeline exist in `crates/recall`; the full
+coding agent (real project tools, compiler-verified edits, sandboxing, graph
+memory) is not implemented yet. [docs/ROADMAP.md](ROADMAP.md) tracks what is
+done and what is planned.
 
-## Implemented today (Phase 1)
+## Implemented today
 
 ```text
 crates/recall/
-  src/civil.rs    local wall clock vs UTC instant, Gregorian dates, day counts
-  src/sha256.rs   source and patch digests
-  src/fixture.rs  Orion cases A/B/C, sources, answer key, fixed intervals
-  src/grader.rs   independent proposal grading
-  src/demo.rs     offline demo report
-  src/provider.rs neutral request, strict decision validation, sanitized receipts
-  src/transport.rs scripted fake transport and direct SubQ HTTP adapter
-  src/workspace.rs disposable workspace snapshot, bounded typed edits, unified diff
-  src/harness.rs trusted test harness over the fixed interval table
-  src/atlas.rs    evidence record with citation-to-span resolution
-  src/run.rs      observe/decide/edit/verify/repair loop and saved run records
-  src/snapshot.rs frozen source snapshots with manifest digests and provenance
-  src/arms.rs     recent-history, retrieval (BM25 + symbols + renames) and full arms
-  src/comparison.rs three-arm scoring, tie detection, ablation and scorecard
-  src/journal.rs  durable operation journal, recovery and evidence invalidation
-  src/platform.rs per-OS directories, support matrix and support levels
-  src/auth.rs     credential store interface, OS keyring, session fallback
-  src/chat.rs     free-form multi-turn conversation and the interactive session
-  src/main.rs     `recall chat|demo|decide|run|replay|compare|journal|support` CLI
-  tests/cli.rs    end-to-end binary checks
+  src/civil.rs          local wall clock vs UTC instant, Gregorian dates, day counts
+  src/sha256.rs         source and patch digests
+  src/fixture.rs        Orion cases A/B/C, sources, answer key, fixed intervals
+  src/grader.rs         independent proposal grading
+  src/demo.rs           offline demo report
+  src/provider.rs       neutral request, strict decision validation, sanitized receipts
+  src/transport.rs      scripted fake transport and direct SubQ HTTP adapter
+  src/async_transport.rs cancellable async streaming request with explicit timeouts
+  src/workspace.rs      disposable workspace snapshot, bounded typed edits, unified diff
+  src/harness.rs        trusted test harness over the fixed interval table
+  src/atlas.rs          evidence record with citation-to-span resolution
+  src/run.rs            observe/decide/edit/verify/repair loop and saved run records
+  src/snapshot.rs       frozen source snapshots with manifest digests and provenance
+  src/arms.rs           recent-history, retrieval (BM25 + symbols + renames) and full arms
+  src/comparison.rs     three-arm scoring, tie detection, ablation and scorecard
+  src/journal.rs        durable operation journal, recovery and evidence invalidation
+  src/platform.rs       per-OS directories, workspace identity, support matrix
+  src/auth.rs           credential store interface, OS keyring, session fallback
+  src/chat.rs           free-form multi-turn conversation and the line session
+  src/session_store.rs  SQLite conversation history with a versioned schema
+  src/tui/              terminal workspace: reducer, input, layout, theme, Markdown,
+                        popup, clipboard, preferences and screen renderers
+  src/main.rs           `recall [tui|chat|demo|decide|run|replay|compare|journal|support]`
+  tests/                CLI, transport and full input-pipeline checks
 ```
 
 The grader compares proposals against a separate answer key and the current
@@ -128,18 +134,18 @@ its own isolation, identity and retention design.
 
 ## Interactive session
 
-A bare `recall` on a terminal and `recall chat` enter the same session; piped
-input keeps the scriptable demo. The session has its own `Session` history of
-plain messages, separate from the structured decision parser, and talks to the
-model through a separate `ChatTransport`. Sign-in is a hidden prompt; the key
-is stored in the OS credential store or held for the session only. The flow is
-designed so it can be tested with injected streams, and decisions about it are
-recorded in the ADRs under `docs/adr`.
+A bare `recall` on a terminal, `recall chat` and `recall tui` open the same
+terminal workspace; piped input keeps the scriptable demo, and
+`recall chat --plain` keeps the line-based REPL. The line session has its own
+`Session` history of plain messages, separate from the structured decision
+parser, and talks to the model through a separate `ChatTransport`. Sign-in is a
+hidden prompt; the key is stored in the OS credential store or held for the
+session only. Decisions about it are recorded in the ADRs under `docs/adr`.
 
 ## Terminal interface
 
-`recall tui` opens the experimental full-screen interface (Ratatui over
-Crossterm). Its layers are strictly separated:
+`recall tui` opens the full-screen workspace (Ratatui over Crossterm), the
+default interactive surface. Its layers are strictly separated:
 
 ```mermaid
 flowchart LR
@@ -170,13 +176,20 @@ flowchart LR
 - `tui/theme.rs` - the design tokens, including limited-color and monochrome
   variants.
 
-The loop polls at the frame interval only while something animates or a request
-is in flight, and blocks on input otherwise. Model requests run as tasks on one
-shared Tokio runtime owned by the worker, with per-request cancellation and an
-explicit timeout policy (ADR 0008). Model requests run on a worker
-thread feeding a bounded queue, so the UI never blocks and no streamed text is
-lost. Bare `recall` opens this workspace on a terminal; scripts keep the demo,
-and `recall chat --plain` stays available permanently.
+The loop polls at the frame interval only while something animates, a request is
+in flight or a notification is waiting to expire, and blocks on input
+otherwise. Model requests run as tasks on one shared Tokio runtime owned by the
+worker, with per-request cancellation and an explicit timeout policy
+(ADR 0008). Model requests run on a worker thread feeding a bounded queue, so
+the UI never blocks and no streamed text is lost. Bare `recall` opens this
+workspace on a terminal; scripts keep the demo, and `recall chat --plain` stays
+available permanently.
+
+Conversations are stored per workspace identity in SQLite (ADR 0010, 0011),
+listed in a sidebar that is docked on wide terminals and an overlay drawer on
+narrow ones. `/new` runs one lifecycle transition that detaches the previous
+session; notifications are typed, dismissible and never enter the transcript or
+model context (ADR 0012).
 
 ## SubQ roles
 
@@ -196,9 +209,9 @@ and `recall chat --plain` stays available permanently.
 |---|---|
 | Engine language | Rust (single Cargo workspace initially) |
 | Async and HTTP | Tokio, reqwest with rustls, serde |
-| Storage | SQLite with migrations when persistence lands |
+| Storage | SQLite (bundled) with a versioned schema and explicit migrations |
 | Code analysis | Git CLI, ignore-aware walking, compiler or language-server evidence, tree-sitter for syntax |
-| Terminal | Ratatui and Crossterm (deferred until the engine contract stabilizes) |
+| Terminal | Ratatui and Crossterm (in use) |
 | Desktop | Tauri 2 with TypeScript and React (deferred) |
 
 No performance claim is made for the language choice. Most remote latency is

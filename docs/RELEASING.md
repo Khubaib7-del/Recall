@@ -13,8 +13,7 @@ formats.
 - `MINOR` for backward-compatible capabilities.
 - `PATCH` for backward-compatible fixes.
 - Pre-release identifiers (`-alpha.N`, `-beta.N`, `-rc.N`) until the engine
-  contract is stable. The first planned preview is `v0.1.0-alpha.1`, if it is
-  ever approved.
+  contract is stable. `v0.1.0-alpha.1` is the published first preview.
 
 ## When a release is warranted
 
