@@ -879,7 +879,13 @@ mod tests {
 
     #[test]
     fn relative_validation_rejects_escapes() {
-        for input in ["..", "../secret", "/etc/passwd", r"C:\Windows"] {
+        let mut escapes = vec!["..", "../secret", "/etc/passwd"];
+        // A drive prefix only exists on Windows; on Unix the same text is a
+        // perfectly ordinary relative file name.
+        if cfg!(windows) {
+            escapes.push(r"C:\Windows");
+        }
+        for input in escapes {
             assert!(
                 matches!(
                     validate_relative(input),
