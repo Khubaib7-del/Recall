@@ -50,6 +50,31 @@ jobs:
         run: cargo run --locked --bin recall -- demo
         shell: bash
 
+  packaging:
+    name: Packaging metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Launcher unit tests
+        run: node --test packaging/npm/test/launcher.test.mjs
+      - name: JavaScript syntax
+        run: |
+          node --check packaging/npm/launcher.js
+          node --check packaging/npm/build.mjs
+      - name: PowerShell syntax
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($file in @("scripts/install.ps1", "scripts/test-install.ps1")) {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$null, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$file`: $_" }
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+
   docs:
     name: Documentation links
     runs-on: ubuntu-latest

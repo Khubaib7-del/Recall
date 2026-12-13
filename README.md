@@ -61,6 +61,8 @@ Statuses are explicit: **implemented** (in the code, tested), **experimental** (
 
 Recall builds from source today. There is no published package on crates.io, Homebrew or npm, and releases carry no prebuilt binaries.
 
+Three installation channels are planned for the first packaged preview - a Windows PowerShell installer, npm and Cargo/crates.io - all delivering the same native `recall` executable. The packaging infrastructure exists in the repository, but nothing is published: no install command for those channels works yet. [docs/RELEASING.md](docs/RELEASING.md) records the design, the package-name research and the maintainer checklist.
+
 Requirements:
 
 - Rust 1.85 or newer ([rustup](https://rustup.rs)).
@@ -213,7 +215,12 @@ How it is built today:
 
 - **Implemented** - terminal workspace, workspace home and switching, SQLite session history, SubQ chat adapter with streaming and cancellation, credential handling, the offline evidence pipeline, read-only project tools, the provider-neutral agent runtime, owner-reviewed edit proposals with bound approval and rollback.
 - **Experimental** - live provider use (needs a key; unverified in public evidence), the bounded edit loop on in-memory fixtures, the scripted three-arm comparison, live model-driven project answers.
-- **Planned** - compiler- and test-verified edits on real code, sandboxed workers, Atlas graph memory, skills and MCP, model routing, the desktop client.
+- **Available from source** — `recall atlas` inspects Rust symbols and relationships offline. The host can run trusted verification programs separately from chat.
+- **Planned** — agent-driven verification, sandboxed workers, Atlas queries in chat, persistent graph memory, skills and MCP, model routing and the desktop client.
+
+The [roadmap](docs/ROADMAP.md) targets Atlas chat for PR #35. The first
+[packaged preview](docs/RELEASING.md) for Windows PowerShell, npm and Cargo
+is planned after that milestone passes acceptance.
 
 Full detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Decisions: [docs/adr](docs/adr).
 

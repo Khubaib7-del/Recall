@@ -381,6 +381,77 @@ impl SourceGraph {
         (nodes, edges)
     }
 
+    /// The resolution-relevant identity of every node one file contributes,
+    /// sorted. Two snapshots with the same keys resolve references the same
+    /// way, so an incremental update can skip re-resolution when nothing that
+    /// matters changed.
+    pub(crate) fn file_symbol_keys(
+        &self,
+        file: &str,
+    ) -> Vec<(String, SymbolKind, String, String, bool)> {
+        let Some(contribution) = self.by_file.get(file) else {
+            return Vec::new();
+        };
+        let mut keys: Vec<(String, SymbolKind, String, String, bool)> = contribution
+            .nodes
+            .iter()
+            .filter_map(|id| self.nodes.get(id))
+            .map(|node| {
+                (
+                    node.id.clone(),
+                    node.kind,
+                    node.name.clone(),
+                    node.qualified_path.clone(),
+                    node.is_test,
+                )
+            })
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// Remove every edge one file contributed, keeping its nodes. Used before
+    /// re-resolving a file whose references may now point elsewhere.
+    pub(crate) fn remove_edges_of_file(&mut self, file: &str) -> usize {
+        let ids = match self.by_file.get_mut(file) {
+            Some(contribution) => std::mem::take(&mut contribution.edges),
+            None => return 0,
+        };
+        let mut removed = 0;
+        for id in ids {
+            if self.edges.remove(&id).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Remove external targets no edge refers to any more: an import that now
+    /// resolves locally leaves its old external node behind, and a fresh scan
+    /// would never have created it.
+    pub(crate) fn drop_orphan_externals(&mut self) -> usize {
+        let referenced: BTreeSet<&String> = self
+            .edges
+            .values()
+            .flat_map(|edge| [&edge.from, &edge.to])
+            .collect();
+        let orphans: Vec<String> = self
+            .nodes
+            .values()
+            .filter(|node| node.kind == SymbolKind::External && !referenced.contains(&node.id))
+            .map(|node| node.id.clone())
+            .collect();
+        for id in &orphans {
+            if let Some(node) = self.nodes.remove(id) {
+                if let Some(contribution) = self.by_file.get_mut(&node.file) {
+                    contribution.nodes.retain(|known| known != id);
+                }
+            }
+        }
+        orphans.len()
+    }
+
     /// Drop edges whose endpoints no longer exist (a removed or renamed
     /// symbol leaves them dangling). Every dropped edge is removed from its
     /// file contribution too.

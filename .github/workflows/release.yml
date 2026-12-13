@@ -1,0 +1,151 @@
+name: Release artifacts
+
+# Manual only: a maintainer dispatches this on an approved commit. It builds
+# and packages native artifacts and uploads them as workflow artifacts. It
+# never creates a release, never pushes a tag and never publishes a package.
+# Attaching artifacts to a GitHub release, publishing npm and publishing
+# crates.io remain explicit owner actions (see docs/RELEASING.md).
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to package without the v prefix (must match Cargo.toml), e.g. 0.3.0-beta.1"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-version:
+    name: Version contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: The requested version must match the workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/p' Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -n1)
+          echo "Cargo.toml: $version · requested: ${{ inputs.version }}"
+          if [ -z "$version" ] || [ "$version" != "${{ inputs.version }}" ]; then
+            echo "::error::The requested version does not match the single source of truth in Cargo.toml."
+            exit 1
+          fi
+
+  build:
+    name: Package (${{ matrix.target }})
+    needs: verify-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - runner: macos-14
+            target: aarch64-apple-darwin
+          # macOS on Intel is supported only while GitHub offers this runner.
+          - runner: macos-13
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+        shell: bash
+      - name: The runner must be the advertised target
+        shell: bash
+        run: |
+          set -euo pipefail
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          echo "host: $host · expected: ${{ matrix.target }}"
+          if [ "$host" != "${{ matrix.target }}" ]; then
+            echo "::error::This runner is not the advertised target; refusing to label the artifact."
+            exit 1
+          fi
+      - name: Cache Cargo and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+      - name: Build
+        run: cargo build --locked --release --bin recall
+        shell: bash
+      - name: Smoke test the executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/release/recall --version
+          target/release/recall demo > /dev/null
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ inputs.version }}"
+          $target = "${{ matrix.target }}"
+          $stage = Join-Path $env:RUNNER_TEMP "recall-$version-$target"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/recall.exe $stage
+          Copy-Item LICENSE, README.md $stage
+          $archive = "recall-$version-$target.zip"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $archive
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive" | Out-File -Encoding ascii "$archive.sha256"
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ inputs.version }}"
+          target="${{ matrix.target }}"
+          stage="recall-$version-$target"
+          mkdir -p "$stage"
+          cp target/release/recall "$stage/"
+          cp LICENSE README.md "$stage/"
+          tar -czf "$stage.tar.gz" "$stage"
+          if command -v sha256sum > /dev/null; then
+            sha256sum "$stage.tar.gz" > "$stage.tar.gz.sha256"
+          else
+            shasum -a 256 "$stage.tar.gz" > "$stage.tar.gz.sha256"
+          fi
+      - name: Keep the artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: recall-${{ matrix.target }}
+          path: |
+            recall-*.zip
+            recall-*.tar.gz
+            recall-*.sha256
+          if-no-files-found: error
+
+  checksums:
+    name: Combined SHA256SUMS
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Combine the per-artifact checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat artifacts/*.sha256 | sort -k2 > artifacts/SHA256SUMS
+          cat artifacts/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: artifacts/SHA256SUMS

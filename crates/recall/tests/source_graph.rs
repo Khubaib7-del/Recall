@@ -72,6 +72,391 @@ fn edges_of(index: &SourceIndex, kind: EdgeKind) -> Vec<&recall::source_graph::S
         .collect()
 }
 
+/// Everything a caller can observe about the graph, normalized for
+/// comparison: node identities, edge identities, endpoints, kind, confidence,
+/// candidates and per-file records.
+fn normalized(index: &SourceIndex) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
+    let nodes: Vec<String> = index
+        .graph()
+        .nodes()
+        .map(|node| {
+            format!(
+                "{}|{}|{}|{}|{}|{}",
+                node.id,
+                node.kind.label(),
+                node.name,
+                node.qualified_path,
+                node.file,
+                node.is_test
+            )
+        })
+        .collect();
+    let edges: Vec<String> = index
+        .graph()
+        .edges()
+        .map(|edge| {
+            format!(
+                "{}|{}|{}|{}|{}|{}|{}",
+                edge.id,
+                edge.from,
+                edge.to,
+                edge.kind.code(),
+                edge.confidence.label(),
+                edge.candidates.join(","),
+                edge.file
+            )
+        })
+        .collect();
+    let files: Vec<String> = index
+        .files()
+        .map(|record| {
+            format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}",
+                record.path,
+                record.digest,
+                record.language,
+                record.parse.label(),
+                record.symbols,
+                record.edges,
+                record.unresolved_refs,
+                record.ambiguous_refs
+            )
+        })
+        .collect();
+    let stats = vec![format!("{:?}", index.stats())];
+    (nodes, edges, files, stats)
+}
+
+/// The incremental index must agree with a fresh index of the same tree.
+fn assert_matches_fresh(incremental: &SourceIndex, dir: &Path) {
+    let (fresh, _) = index(dir);
+    let (nodes, edges, files, stats) = normalized(incremental);
+    let (fresh_nodes, fresh_edges, fresh_files, fresh_stats) = normalized(&fresh);
+    assert_eq!(
+        nodes, fresh_nodes,
+        "node identities differ from a fresh scan"
+    );
+    assert_eq!(edges, fresh_edges, "edges differ from a fresh scan");
+    assert_eq!(files, fresh_files, "file records differ from a fresh scan");
+    assert_eq!(stats, fresh_stats, "statistics differ from a fresh scan");
+}
+
+fn call_edges(index: &SourceIndex) -> Vec<(String, String, Confidence)> {
+    index
+        .graph()
+        .edges()
+        .filter(|edge| edge.kind == EdgeKind::Calls)
+        .map(|edge| (edge.from.clone(), edge.to.clone(), edge.confidence))
+        .collect()
+}
+
+#[test]
+fn a_renamed_and_restored_definition_re_resolves_an_unchanged_caller() {
+    let dir = temp_project("restore");
+    write(
+        &dir,
+        "src/lib.rs",
+        b"mod math;\n\npub fn caller() {\n    math::total();\n}\n",
+    );
+    write(&dir, "src/math.rs", b"pub fn total() {}\n");
+    let scope = scope(&dir);
+    let mut index = SourceIndex::new(scope.workspace_id());
+    reindex(&mut index, &scope);
+
+    let total = index.graph().find_symbols("total", 5)[0].id.clone();
+    let caller = index.graph().find_symbols("caller", 5)[0].id.clone();
+    assert_eq!(
+        call_edges(&index),
+        vec![(caller.clone(), total.clone(), Confidence::Resolved)],
+        "the initial call is resolved"
+    );
+    assert_eq!(index.graph().dependencies_of(&caller, 10).len(), 1);
+    assert_eq!(index.graph().references_to(&total, 10).len(), 1);
+
+    // Step 2: rename the callee only. The caller file is untouched.
+    write(&dir, "src/math.rs", b"pub fn renamed() {}\n");
+    let report = reindex(&mut index, &scope);
+    assert_eq!(report.files_indexed, 1);
+    assert_eq!(report.files_unchanged, 1);
+    assert!(
+        call_edges(&index).is_empty(),
+        "the old relationship must not survive a rename"
+    );
+    assert_matches_fresh(&index, &dir);
+
+    // Step 3: restore the original definition.
+    write(&dir, "src/math.rs", b"pub fn total() {}\n");
+    let report = reindex(&mut index, &scope);
+    assert_eq!(report.files_indexed, 1);
+    assert_eq!(
+        call_edges(&index),
+        vec![(caller, total, Confidence::Resolved)],
+        "the restored definition must re-resolve the unchanged caller"
+    );
+    assert_matches_fresh(&index, &dir);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_deleted_and_recreated_definition_restores_dependent_edges() {
+    let dir = temp_project("recreate");
+    write(
+        &dir,
+        "src/lib.rs",
+        b"mod worker;\n\npub fn caller() {\n    worker::task();\n}\n",
+    );
+    write(&dir, "src/worker.rs", b"pub fn task() {}\n");
+    let scope = scope(&dir);
+    let mut index = SourceIndex::new(scope.workspace_id());
+    reindex(&mut index, &scope);
+    let task = index.graph().find_symbols("task", 5)[0].id.clone();
+    let caller = index.graph().find_symbols("caller", 5)[0].id.clone();
+    assert_eq!(
+        call_edges(&index),
+        vec![(caller.clone(), task.clone(), Confidence::Resolved)]
+    );
+
+    std::fs::remove_file(dir.join("src/worker.rs")).unwrap();
+    reindex(&mut index, &scope);
+    assert!(
+        call_edges(&index).is_empty(),
+        "a deleted target leaves no call"
+    );
+    assert_matches_fresh(&index, &dir);
+
+    write(&dir, "src/worker.rs", b"pub fn task() {}\n");
+    reindex(&mut index, &scope);
+    assert_eq!(
+        call_edges(&index),
+        vec![(caller, task, Confidence::Resolved)],
+        "a recreated definition re-resolves the unchanged caller"
+    );
+    assert_matches_fresh(&index, &dir);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn introduced_and_removed_definitions_flip_ambiguity() {
+    let dir = temp_project("ambiguity-transitions");
+    write(&dir, "src/a.rs", b"pub fn shared() {}\n");
+    write(&dir, "src/c.rs", b"pub fn caller() { shared(); }\n");
+    let scope = scope(&dir);
+    let mut index = SourceIndex::new(scope.workspace_id());
+    reindex(&mut index, &scope);
+    let unique = call_edges(&index);
+    assert_eq!(unique.len(), 1);
+    assert_eq!(unique[0].2, Confidence::Resolved);
+    assert!(index.graph().edges().all(|edge| edge.candidates.is_empty()));
+
+    // A second definition of the same name: unique becomes ambiguous.
+    write(&dir, "src/b.rs", b"pub fn shared() {}\n");
+    reindex(&mut index, &scope);
+    let ambiguous = call_edges(&index);
+    assert_eq!(ambiguous.len(), 1);
+    assert_eq!(ambiguous[0].2, Confidence::Ambiguous);
+    let edge = index
+        .graph()
+        .edges()
+        .find(|edge| edge.kind == EdgeKind::Calls)
+        .unwrap();
+    assert_eq!(edge.candidates.len(), 2, "both candidates are recorded");
+    assert_matches_fresh(&index, &dir);
+
+    // Removing it: ambiguous becomes unique again.
+    std::fs::remove_file(dir.join("src/b.rs")).unwrap();
+    reindex(&mut index, &scope);
+    assert_eq!(call_edges(&index), unique);
+    assert_matches_fresh(&index, &dir);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn an_unresolved_name_resolves_when_its_definition_appears() {
+    let dir = temp_project("unresolved");
+    write(&dir, "src/c.rs", b"pub fn caller() { later(); }\n");
+    let scope = scope(&dir);
+    let mut index = SourceIndex::new(scope.workspace_id());
+    reindex(&mut index, &scope);
+    assert!(call_edges(&index).is_empty());
+    assert_eq!(index.file("src/c.rs").unwrap().unresolved_refs, 1);
+
+    write(&dir, "src/a.rs", b"pub fn later() {}\n");
+    reindex(&mut index, &scope);
+    let calls = call_edges(&index);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].2, Confidence::Resolved);
+    assert_eq!(index.file("src/c.rs").unwrap().unresolved_refs, 0);
+    assert_matches_fresh(&index, &dir);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_changed_declaration_kind_re_resolves_dependent_references() {
+    let dir = temp_project("kind-change");
+    write(&dir, "src/a.rs", b"pub fn holder() {}\n");
+    write(&dir, "src/c.rs", b"pub fn caller() { holder(); }\n");
+    let scope = scope(&dir);
+    let mut index = SourceIndex::new(scope.workspace_id());
+    reindex(&mut index, &scope);
+    let holder = index.graph().find_symbols("holder", 5)[0].id.clone();
+    assert_eq!(call_edges(&index).len(), 1);
+
+    // Same identity, different kind: the call can no longer mean it.
+    write(&dir, "src/a.rs", b"pub struct holder;\n");
+    reindex(&mut index, &scope);
+    assert!(call_edges(&index).is_empty(), "a struct is not callable");
+    assert_eq!(index.graph().find_symbols("holder", 5)[0].id, holder);
+    assert_matches_fresh(&index, &dir);
+
+    write(&dir, "src/a.rs", b"pub fn holder() {}\n");
+    reindex(&mut index, &scope);
+    assert_eq!(call_edges(&index).len(), 1);
+    assert_matches_fresh(&index, &dir);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_renamed_imported_type_re_resolves_cross_file_references() {
+    let dir = temp_project("import-restore");
+    write(
+        &dir,
+        "src/types.rs",
+        b"pub struct Widget { pub size: u32 }\n",
+    );
+    write(
+        &dir,
+        "src/use_site.rs",
+        b"use crate::types::Widget;\n\npub fn make() -> Widget {\n    Widget { size: 1 }\n}\n",
+    );
+    let scope = scope(&dir);
+    let mut index = SourceIndex::new(scope.workspace_id());
+    reindex(&mut index, &scope);
+    let widget = index.graph().find_symbols("Widget", 5)[0].id.clone();
+    let resolved_refs = |index: &SourceIndex| {
+        index
+            .graph()
+            .edges()
+            .filter(|edge| edge.kind == EdgeKind::References && edge.to == widget)
+            .count()
+    };
+    assert!(resolved_refs(&index) >= 1, "the reference resolves locally");
+    let make = index.graph().find_symbols("make", 5)[0].id.clone();
+    assert!(index
+        .graph()
+        .dependencies_of(&make, 10)
+        .iter()
+        .any(|edge| edge.to == widget));
+
+    // The type disappears: the import becomes an external dependency.
+    write(
+        &dir,
+        "src/types.rs",
+        b"pub struct Gadget { pub size: u32 }\n",
+    );
+    reindex(&mut index, &scope);
+    assert_eq!(resolved_refs(&index), 0);
+    assert!(index.graph().node(&widget).is_none());
+    let external = index
+        .graph()
+        .nodes()
+        .find(|node| node.kind == SymbolKind::External && node.name.contains("Widget"))
+        .expect("the unresolved import is an external target");
+    assert!(index
+        .graph()
+        .edges()
+        .any(|edge| edge.to == external.id && edge.confidence == Confidence::Candidate));
+    assert_matches_fresh(&index, &dir);
+
+    // Restoring it re-resolves the unchanged importer and drops the orphan.
+    write(
+        &dir,
+        "src/types.rs",
+        b"pub struct Widget { pub size: u32 }\n",
+    );
+    reindex(&mut index, &scope);
+    assert!(resolved_refs(&index) >= 1);
+    assert!(
+        !index
+            .graph()
+            .nodes()
+            .any(|node| node.kind == SymbolKind::External && node.name.contains("Widget")),
+        "the orphan external target is gone"
+    );
+    assert_matches_fresh(&index, &dir);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn repeated_indexing_without_changes_is_a_no_op() {
+    let dir = temp_project("repeat");
+    write(&dir, "src/lib.rs", b"mod a;\npub fn root() { a::one(); }\n");
+    write(&dir, "src/a.rs", b"pub fn one() {}\n");
+    let scope = scope(&dir);
+    let mut index = SourceIndex::new(scope.workspace_id());
+    reindex(&mut index, &scope);
+    let snapshot = normalized(&index);
+    for _ in 0..3 {
+        let report = reindex(&mut index, &scope);
+        assert_eq!(report.files_indexed, 0);
+        assert_eq!(report.files_re_resolved, 0);
+        assert_eq!(report.files_unchanged, 2);
+        assert_eq!(normalized(&index), snapshot);
+    }
+    assert_matches_fresh(&index, &dir);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_cancelled_update_recovers_to_a_fresh_equivalent_index() {
+    let dir = temp_project("cancel-update");
+    for file in 0..24 {
+        write(
+            &dir,
+            &format!("src/f{file}.rs"),
+            format!("pub fn target{file}() {{}}\n").as_bytes(),
+        );
+    }
+    write(
+        &dir,
+        "src/caller.rs",
+        b"pub fn call_all() { crate::f0::target0(); crate::f1::target1(); }\n",
+    );
+    let scope = scope(&dir);
+    let mut index = SourceIndex::new(scope.workspace_id());
+    reindex(&mut index, &scope);
+
+    // Rewrite every target, then cancel from another thread while the update
+    // runs. Where exactly it stops is timing-dependent; the guarantee tested
+    // is that the index never claims a half-updated state and the next clean
+    // operation reaches exactly the fresh result.
+    for file in 0..24 {
+        write(
+            &dir,
+            &format!("src/f{file}.rs"),
+            format!("pub fn renamed{file}() {{}}\n").as_bytes(),
+        );
+    }
+    let cancel = Cancellation::new();
+    let token = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1));
+        token.cancel();
+    });
+    let report = index
+        .index_scope(&scope, &SourceIndexLimits::defaults(), &cancel)
+        .unwrap();
+    canceller.join().unwrap();
+    assert!(
+        report.stop.is_none() || report.stop == Some(IndexStop::Cancelled),
+        "{report:?}"
+    );
+
+    let report = reindex(&mut index, &scope);
+    assert_eq!(report.stop, None, "{report:?}");
+    assert_matches_fresh(&index, &dir);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn symbols_carry_exact_spans_qualified_paths_and_digests() {
     let dir = temp_project("symbols");
@@ -291,16 +676,19 @@ fn incremental_updates_reindex_only_changed_files_and_remove_stale_edges() {
         .iter()
         .any(|edge| edge.to.contains("work")));
 
-    // Change the callee: the caller is untouched, the stale call edge goes.
+    // Change the callee: the caller file is untouched but its reference is
+    // re-resolved against the new definitions (not reparsed), so the stale
+    // call edge goes and the record matches a fresh scan.
     write(&dir, "src/target.rs", b"pub fn renamed() {}\n");
     let report = reindex(&mut index, &scope);
     assert_eq!(report.files_indexed, 1, "{report:?}");
     assert_eq!(report.files_unchanged, 2);
-    assert!(report.stale_edges_removed >= 1, "{report:?}");
+    assert_eq!(report.files_re_resolved, 1, "{report:?}");
     assert!(!edges_of(&index, EdgeKind::Calls)
         .iter()
         .any(|edge| edge.to.contains("work")));
     assert!(index.graph().find_symbols("work", 5).is_empty());
+    assert_matches_fresh(&index, &dir);
 
     // Delete the caller: its nodes and edges disappear.
     std::fs::remove_file(dir.join("src/caller.rs")).unwrap();

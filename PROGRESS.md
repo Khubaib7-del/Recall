@@ -3,6 +3,30 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-14 · Atlas incremental correctness and distribution preparation (PR #29)
+
+- **Status:** PR open for owner review on `codex/atlas-release-prep` (base `b5372eb`, includes the documentation commit `683e203`).
+- **Atlas defect and root cause:** a reused `SourceIndex` resolved only files whose digest changed. After `math.rs` renamed `total` and later restored it while `lib.rs` stayed unchanged, the caller's call edge was dropped as dangling on the rename and never re-resolved on the restore; a fresh scan resolved it. The stale per-file record (edge and unresolved counts) was a second symptom.
+- **Fix:** pending references are kept per file. When a file's resolution-relevant symbols (id, kind, name, qualified path, test flag) change, every unchanged file is re-resolved against the new graph - no file is parsed again. Old edges are replaced, orphan external targets are removed, external targets no longer enter the resolution tables (an earlier operation can no longer change a later resolution), and a stopped operation marks the index for one recovery pass.
+- **Evidence:** reproduced first (after restore: no call edge, versus one `caller -> total` edge from a fresh scan), then eight new integration tests cover rename/restore, delete/recreate, newly introduced and removed definitions (unique to ambiguous and back), unresolved to resolved, declaration-kind changes, cross-file import/reference restore, repeated no-op indexing and cancellation recovery. Each compares normalized node ids, edge ids, endpoints, confidence, candidates, spans and file records against a fresh scan. 730 tests pass (722 at baseline); formatting and strict Clippy are clean.
+- **Duplicate investigation:** the count is deterministic across debug, release and repeated runs. Independent testing at `b5372eb` reported 260 (15 exact, 92 structural, 153 unresolved semantic); this tree reports 261 because the new test functions add one unresolved-semantic pair. Inputs are 82 Rust files, 2,828 symbols, 906 external targets, 16,110 edges - far below the 500-pair cap, so no truncation. The 345 figure has no recorded breakdown, inputs or command, and `duplicates.rs` has a single commit in history, so it cannot be reproduced from the merged code. Changing the fingerprint token threshold moves the count into that range (10 -> 350, 15 -> 324), which is consistent with a stale measurement from an uncommitted intermediate state - a hypothesis, not a proven cause. 260/261 is the reproducible number; no count is hardcoded in tests.
+- **Distribution (local only, nothing published):** the Cargo package is now `recall-agent` (crates.io `recall` and `recall-cli` are taken; `recall-agent` and `recall-code` were available on 2026-12-14) while the library and executable stay `recall`; metadata is complete and `cargo package`, `cargo publish --dry-run` and an isolated `cargo install` from the packaged source pass. npm uses a minimal launcher plus per-platform optional binary packages, with metadata generated from the workspace version; local pack, tarball inspection, isolated install, argument forwarding, exit codes, Unicode/space paths and graceful unsupported-platform errors pass. `scripts/install.ps1` is a user-level Windows installer with explicit version selection, HTTPS-only sources, mandatory SHA-256 verification, atomic replacement with rollback, other-channel detection, registry-kind-preserving PATH handling, uninstall that preserves user data and a local-artifact mode; `scripts/test-install.ps1` passes 18 checks without touching the owner's PATH, install or data. `.github/workflows/release.yml` is manual and read-only: native matrix builds, versioned archives with checksums, workflow artifacts only - never a tag, release or publication.
+- **Not verified:** no GitHub Actions run of the new release workflow, no real PowerShell 7 (not installed on this machine), no macOS or Linux installation test, no npm or crates.io publication, and the package names and `0.3.0-beta.1` version await owner approval.
+- **Next:** PR #30 - process containment and permissions.
+
+## 2026-12-14 · Post-merge acceptance and release planning
+
+At `b5372eb`, 722 Windows tests passed, including the five real-toolchain
+checks. An additional two-file test found a missing incremental call edge
+after renaming and restoring the callee while leaving its caller unchanged.
+A fresh scan restored the edge. Two release scans showed 260 duplicate
+candidates, compared with 345 in the handoff. Reconcile the inputs before
+using either count as a baseline.
+
+The [roadmap](docs/ROADMAP.md) targets the correction and packaging rehearsal
+for #29 and live Atlas chat for #35. The [release plan](docs/RELEASING.md)
+keeps publication conditional on acceptance and maintainer approval.
+
 ## 2026-12-14 · Atlas source graph foundation and PR #27 follow-ups (PR #28)
 
 - **Status:** PR open for owner review on `feat/atlas-foundation` (base `466b7de`, PR #27 merge).
