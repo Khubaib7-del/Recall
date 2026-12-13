@@ -63,6 +63,14 @@ impl ToolKind {
             ToolKind::Search => "search",
         }
     }
+
+    /// The authority every tool of this kind needs. The host grants it by
+    /// handing out an [`AuthorizedScope`]; a model can never grant it.
+    pub fn required_capability(self) -> &'static str {
+        match self {
+            ToolKind::List | ToolKind::Read | ToolKind::Search => "filesystem:project-read",
+        }
+    }
 }
 
 /// Resource envelope for one operation.
@@ -582,6 +590,35 @@ impl ToolOutcome {
         }
         lines
     }
+
+    /// Compact redacted record of the operation: identity, outcome and
+    /// measured facts only - never file contents or raw argument text.
+    /// Intended for journals, receipts and future replay.
+    pub fn diagnostic(&self) -> String {
+        let mut text = format!(
+            "op={} workspace={} tool={} capability={} status={}",
+            self.operation_id,
+            self.workspace_id,
+            self.tool.label(),
+            self.tool.required_capability(),
+            self.status.label()
+        );
+        if let Some(failure) = &self.failure {
+            text.push_str(&format!(" failure={}", failure.label()));
+        }
+        text.push_str(&format!(
+            " elapsed_ms={} files_visited={} files_skipped={} bytes_scanned={} bytes_returned={} results={} truncated={} cancelled={}",
+            self.stats.elapsed_ms,
+            self.stats.files_visited,
+            self.stats.files_skipped,
+            self.stats.bytes_scanned,
+            self.stats.bytes_returned,
+            self.stats.result_count,
+            self.stats.truncated,
+            self.stats.cancelled
+        ));
+        text
+    }
 }
 
 /// Partial execution result; `ToolRequest::execute` folds it into a
@@ -914,5 +951,32 @@ mod tests {
         let (bytes, more) = read_bounded(&mut cursor, 10, &budget).unwrap();
         assert_eq!(bytes, data);
         assert!(!more);
+    }
+
+    #[test]
+    fn every_tool_declares_its_capability() {
+        for tool in [ToolKind::List, ToolKind::Read, ToolKind::Search] {
+            assert_eq!(tool.required_capability(), "filesystem:project-read");
+        }
+    }
+
+    #[test]
+    fn diagnostics_are_compact_and_carry_no_content() {
+        let outcome = ToolOutcome::failed(
+            "op-1",
+            "p-1",
+            ToolKind::Read,
+            ToolFailure::BinaryFile {
+                path: String::from("src/a.bin"),
+            },
+        );
+        let text = outcome.diagnostic();
+        assert!(text.contains("op=op-1"));
+        assert!(text.contains("workspace=p-1"));
+        assert!(text.contains("tool=read"));
+        assert!(text.contains("status=failed"));
+        assert!(text.contains("failure=binary file"));
+        assert!(!text.contains('\n'), "one compact record");
+        assert!(!text.contains("fn main"), "no content");
     }
 }

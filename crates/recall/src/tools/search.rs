@@ -209,6 +209,12 @@ pub(crate) fn execute(
         let all: Vec<&str> = text.lines().collect();
         let display_path = display_path(&relative);
         for (index, line) in all.iter().enumerate() {
+            if index % 64 == 0 {
+                if let Err(reason) = budget.check() {
+                    stop = Some(reason);
+                    break 'files;
+                }
+            }
             let line_number = index + 1;
             for found in matcher.find_iter(line) {
                 if let Err(reason) = budget.check() {

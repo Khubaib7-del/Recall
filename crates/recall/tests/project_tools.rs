@@ -361,6 +361,55 @@ fn symlink_loops_terminate_with_an_error_not_a_hang() {
 }
 
 #[test]
+fn cancellation_latency_is_bounded_on_a_large_tree() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    let dir = temp_project("latency");
+    // ~20 MB across 320 files so the search is still running at cancel time.
+    let body: String = (0..1024)
+        .map(|index| format!("ordinary source line {index} with some text\n"))
+        .collect();
+    for index in 0..320 {
+        write(&dir, &format!("src/mod{index}/file.rs"), body.as_bytes());
+    }
+    let scope = scope(&dir);
+    let cancel = Cancellation::new();
+    let elapsed_micros = Arc::new(AtomicU64::new(0));
+    let started = std::time::Instant::now();
+    let shared = Arc::clone(&elapsed_micros);
+    let token = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        shared.store(started.elapsed().as_micros() as u64, Ordering::SeqCst);
+        token.cancel();
+    });
+    let outcome = ToolRequest::search(
+        "op-latency",
+        SearchArgs {
+            query: String::from("zzz-absent"),
+            regex: false,
+            case_insensitive: false,
+            path: None,
+            globs: Vec::new(),
+            context_lines: 0,
+        },
+        ToolLimits::search(),
+    )
+    .execute(&scope, &cancel);
+    let finished = started.elapsed().as_micros() as u64;
+    canceller.join().unwrap();
+    let cancelled_at = elapsed_micros.load(Ordering::SeqCst);
+    let latency_ms = finished.saturating_sub(cancelled_at) as f64 / 1000.0;
+    eprintln!(
+        "cancellation latency: {latency_ms:.2} ms (search ran {} ms before cancel)",
+        cancelled_at as f64 / 1000.0
+    );
+    assert_eq!(outcome.status, ToolStatus::Cancelled);
+    assert!(latency_ms < 1000.0, "cancellation took {latency_ms:.2} ms");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn tool_kinds_match_their_contracts() {
     let dir = temp_project("kinds");
     write(&dir, "a.txt", b"x\n");
