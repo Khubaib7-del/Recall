@@ -16,8 +16,14 @@ use std::sync::Arc;
 const USAGE: &str =
     "usage: recall [tui|chat|demo|decide|run|replay|compare|journal|project|support|--version]
 
-  (no arguments)              interactive session on a terminal; demo when piped
-  chat                        interactive SubQ conversation (same as bare invocation)
+  (no arguments)              workspace home on a terminal; demo when piped
+  . | <project path>          open that project (same as --project <path>)
+  --home                      force the workspace home screen
+  --resume                    open the project and resume its latest conversation
+  --project <path>            unambiguous project path
+  tui [--home|--resume|--project <path>]
+                              full-screen workspace
+  chat [--plain]              interactive SubQ conversation (same as bare invocation)
   demo                        offline fixture report (no network)
   decide --case A|B|C [mode]  one decision request for a fixture case
         --offline           scripted transport (default; no network)
@@ -39,18 +45,21 @@ const USAGE: &str =
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let interactive = std::io::stdin().is_terminal();
     match args.first().map(String::as_str) {
         None => {
-            // Interactive terminals get the full-screen workspace; scripts
-            // keep the stable default-command output.
-            if std::io::stdin().is_terminal() {
-                tui_command()
+            // Interactive terminals get the workspace; scripts keep the
+            // stable default-command output.
+            if interactive {
+                tui_command(&[])
             } else {
                 demo()
             }
         }
         Some("chat") => chat(&args[1..]),
-        Some("tui") => tui_command(),
+        Some("tui") => tui_command(&args[1..]),
+        // Launch flags and a bare project path.
+        Some("--home") | Some("--resume") | Some("--project") => tui_command(&args),
         Some("demo") => demo(),
         Some("decide") => decide(&args[1..]),
         Some("run") => run(&args[1..]),
@@ -62,6 +71,16 @@ fn main() -> ExitCode {
         Some("--version") | Some("-V") => {
             println!("recall {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
+        }
+        Some(other) if recall::project::looks_like_project_path(other) => {
+            if interactive {
+                tui_command(&args)
+            } else {
+                eprintln!(
+                    "recall: opening a project needs an interactive terminal; use `recall project …` for scripts"
+                );
+                ExitCode::from(2)
+            }
         }
         Some(other) => {
             eprintln!("recall: unknown command {other:?}");
@@ -300,7 +319,7 @@ fn chat(args: &[String]) -> ExitCode {
     // The full-screen workspace is the default on a terminal; --plain and
     // redirected input keep the line-based REPL.
     if interactive && !plain {
-        return tui_command();
+        return tui_command(&[]);
     }
     let mut auth = AuthState::resolve();
     let mut transport = SubqChatTransport::default_timeout();
@@ -620,13 +639,50 @@ fn journal_demo() -> ExitCode {
 }
 
 /// Experimental full-screen terminal interface (PR A: launch and welcome).
-fn tui_command() -> ExitCode {
+/// Full-screen workspace. Launch flags select the initial location; the
+/// startup preference covers the rest.
+fn tui_command(args: &[String]) -> ExitCode {
     use recall::tui::theme::Theme;
+    use recall::tui::LaunchOptions;
     if !std::io::stdin().is_terminal() {
         eprintln!("recall tui requires an interactive terminal");
         return ExitCode::from(2);
     }
-    match recall::tui::run(Theme::from_env()) {
+    let mut options = LaunchOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--home" => {
+                options.home = true;
+                index += 1;
+            }
+            "--resume" => {
+                options.resume = true;
+                index += 1;
+            }
+            "--project" => {
+                let Some(path) = args.get(index + 1) else {
+                    eprintln!("--project needs a path");
+                    return ExitCode::from(2);
+                };
+                options.workspace = Some(std::path::PathBuf::from(path));
+                index += 2;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("recall tui: unknown option {other:?}");
+                return ExitCode::from(2);
+            }
+            other => {
+                if options.workspace.is_some() {
+                    eprintln!("recall tui: only one project path is accepted");
+                    return ExitCode::from(2);
+                }
+                options.workspace = Some(std::path::PathBuf::from(other));
+                index += 1;
+            }
+        }
+    }
+    match recall::tui::run(Theme::from_env(), options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("tui error: {error}");

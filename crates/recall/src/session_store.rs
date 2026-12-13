@@ -92,6 +92,15 @@ pub struct StoredMessage {
     pub created_at: i64,
 }
 
+/// One row of the project registry (identity, label, last root, last seen).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredProject {
+    pub id: String,
+    pub name: String,
+    pub root: String,
+    pub last_seen: i64,
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -230,6 +239,37 @@ impl SessionStore {
             )
             .map_err(|error| error.to_string())?;
         Ok(())
+    }
+
+    /// Known projects, most recently seen first. This is a reference list:
+    /// removing an entry never touches the project or its conversations.
+    pub fn list_projects(&self) -> Result<Vec<StoredProject>, String> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT id, name, root, last_seen FROM projects ORDER BY last_seen DESC, name ASC",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(StoredProject {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    root: row.get(2)?,
+                    last_seen: row.get(3)?,
+                })
+            })
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
+    }
+
+    /// Forget one recent-project reference. The directory, its files and its
+    /// conversations are untouched.
+    pub fn remove_project(&self, id: &str) -> Result<usize, String> {
+        self.connection
+            .execute("DELETE FROM projects WHERE id = ?1", params![id])
+            .map_err(|error| error.to_string())
     }
 
     /// Sessions stored before project identity existed, for one legacy

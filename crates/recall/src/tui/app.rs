@@ -21,10 +21,12 @@ use crate::tui::text::TextBuffer;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Launch,
-    Welcome,
+    Home,
     Auth,
     Offline,
     Chat,
+    Picker,
+    Account,
 }
 
 /// Duration of one reveal step.
@@ -38,7 +40,29 @@ pub const REVEAL_TOTAL_MS: u64 = REVEAL_STEP_MS * REVEAL_STAGES as u64 + REVEAL_
 /// Cursor blink half-period.
 pub const BLINK_INTERVAL_MS: u64 = 500;
 
-pub const WELCOME_OPTIONS: [&str; 3] = ["Connect SubQ", "Explore offline demo", "Quit"];
+pub const HOME_OPTIONS: [&str; 10] = [
+    "Continue in current folder",
+    "Open folder…",
+    "Recent projects",
+    "New conversation",
+    "Resume conversation",
+    "Manage connection",
+    "Settings",
+    "Help",
+    "Offline demo",
+    "Quit",
+];
+
+/// Actions that need a usable workspace; disabled in broad locations.
+pub const HOME_WORKSPACE_ACTIONS: [usize; 3] = [0, 3, 4];
+
+/// Whether a home action can run in the current location.
+pub fn home_action_enabled(state: &AppState, index: usize) -> bool {
+    if HOME_WORKSPACE_ACTIONS.contains(&index) {
+        return state.project_blocked.is_none();
+    }
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
@@ -65,6 +89,7 @@ pub enum Key {
     CtrlB,
     CtrlF,
     CtrlN,
+    CtrlO,
     CtrlA,
     CtrlV,
     CtrlX,
@@ -178,6 +203,20 @@ pub enum AppEvent {
         request_id: u64,
         event: Box<AgentEvent>,
     },
+    /// A folder-picker listing finished. Dropped unless the request is current.
+    DirectoryListed {
+        request_id: u64,
+        path: std::path::PathBuf,
+        entries: Vec<(String, bool)>,
+        error: Option<String>,
+    },
+    /// A workspace open finished. Dropped unless the request is current.
+    WorkspaceOpened {
+        request_id: u64,
+        result: Result<crate::project::WorkspaceHandle, String>,
+    },
+    /// Recent-project references for the home screen.
+    RecentLoaded(Vec<RecentProject>),
 }
 
 /// The consent prompt shown while a run waits for provider authorization.
@@ -463,6 +502,18 @@ impl TranscriptEntry {
     }
 }
 
+/// What a background tool operation is for. Results are routed by this
+/// purpose, never by guessing from the payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolPurpose {
+    /// The `/files`, `/read` and `/search-code` output panel.
+    Panel,
+    /// One directory listing for the project explorer.
+    Explorer { path: String },
+    /// A bounded file preview.
+    Preview,
+}
+
 /// I/O the event loop must perform outside the reducer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -536,6 +587,7 @@ pub enum Effect {
     RunTool {
         request_id: u64,
         request: ToolRequest,
+        purpose: ToolPurpose,
     },
     /// Ask the worker to stop the active project tool.
     CancelTool {
@@ -551,6 +603,29 @@ pub enum Effect {
     ResolveApproval {
         request_id: u64,
         decision: ApprovalDecision,
+    },
+    /// Enumerate one directory for the folder picker (user-directed, not
+    /// model-authorized inspection).
+    ListDirectory {
+        request_id: u64,
+        path: std::path::PathBuf,
+    },
+    /// Validate and open a workspace without mutating process-wide state.
+    OpenWorkspace {
+        request_id: u64,
+        path: std::path::PathBuf,
+    },
+    /// Reload recent-project references from the existing project registry.
+    LoadRecentProjects,
+    /// Forget a recent-project reference (never deletes anything on disk).
+    RemoveRecentProject {
+        id: String,
+    },
+    /// Record the current workspace in the project registry.
+    RegisterProject {
+        id: String,
+        name: String,
+        root: String,
     },
 }
 
@@ -744,6 +819,25 @@ pub struct AppState {
     /// Scrollable output of the last tool or project information.
     pub tool_output: Option<OutputPanel>,
 
+    // ---- Workspace home and navigation ----
+    pub home_hover: Option<usize>,
+    /// Folder picker, when open.
+    pub picker: Option<PickerState>,
+    /// Where the picker returns when cancelled.
+    pub picker_return: Screen,
+    /// Recent-project list, when open.
+    pub recent: Option<RecentState>,
+    pub account_selected: usize,
+    pub account_hover: Option<usize>,
+    pub account_return: Screen,
+    pub sidebar_view: SidebarView,
+    pub explorer: ExplorerState,
+    /// A workspace open is in flight; late results from other requests are
+    /// dropped by this identity.
+    pub pending_workspace: Option<u64>,
+    /// Where the next interactive launch starts.
+    pub startup: crate::tui::preferences::StartupPreference,
+
     // ---- Agent ----
     /// Consent to send selected project content to the configured provider.
     pub provider_consent: ProviderConsent,
@@ -785,12 +879,218 @@ pub enum SidebarMode {
     ConfirmDelete,
 }
 
+/// Primary views of the workspace sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarView {
+    Chats,
+    Files,
+}
+
+impl SidebarView {
+    pub fn label(self) -> &'static str {
+        match self {
+            SidebarView::Chats => "Chats",
+            SidebarView::Files => "Files",
+        }
+    }
+}
+
+/// One entry of a folder-picker listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerEntry {
+    pub name: String,
+    pub path: std::path::PathBuf,
+    pub kind: PickerEntryKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerEntryKind {
+    Parent,
+    Directory,
+    Drive,
+    /// "Use this folder" action.
+    Action,
+}
+
+/// Folder picker: one lazily enumerated directory at a time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerState {
+    pub current: std::path::PathBuf,
+    pub path_input: TextBuffer,
+    pub editing_path: bool,
+    pub entries: Vec<PickerEntry>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub hover: Option<usize>,
+    pub error: Option<String>,
+    pub loading: bool,
+    /// Identity of the latest directory request; older replies are dropped.
+    pub request_id: u64,
+    pub drives: Vec<std::path::PathBuf>,
+}
+
+impl PickerState {
+    pub fn new(current: std::path::PathBuf) -> Self {
+        let drives = if cfg!(windows) {
+            (b'A'..=b'Z')
+                .map(|letter| format!("{}:\\", letter as char))
+                .map(std::path::PathBuf::from)
+                .filter(|path| path.exists())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            path_input: TextBuffer::with_text(&current.to_string_lossy()),
+            current,
+            editing_path: false,
+            entries: Vec::new(),
+            selected: 0,
+            scroll: 0,
+            hover: None,
+            error: None,
+            loading: false,
+            request_id: 0,
+            drives,
+        }
+    }
+
+    pub fn visible_rows(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn selected_entry(&self) -> Option<&PickerEntry> {
+        self.entries.get(self.selected)
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let len = self.entries.len() as isize;
+        self.selected = ((self.selected as isize + delta).rem_euclid(len)) as usize;
+    }
+
+    pub fn clamp_scroll(&mut self, rows: usize) {
+        let rows = rows.max(1);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + rows {
+            self.scroll = self.selected + 1 - rows;
+        }
+        self.scroll = self.scroll.min(self.entries.len().saturating_sub(rows));
+    }
+}
+
+/// One recent workspace, derived from the existing project registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentProject {
+    pub id: String,
+    pub name: String,
+    pub root: String,
+    pub last_seen: i64,
+    pub available: bool,
+    pub latest_chat: Option<String>,
+}
+
+/// Selectable recent-projects list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecentState {
+    pub entries: Vec<RecentProject>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub loading: bool,
+}
+
+impl RecentState {
+    pub fn loading() -> Self {
+        Self {
+            loading: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let len = self.entries.len() as isize;
+        self.selected = ((self.selected as isize + delta).rem_euclid(len)) as usize;
+    }
+}
+
+/// One row of the expanded project tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplorerRow {
+    pub path: String,
+    pub name: String,
+    pub depth: usize,
+    pub is_dir: bool,
+    pub expanded: bool,
+}
+
+/// Lazy project tree plus bounded file preview state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExplorerState {
+    /// Expanded workspace-relative directories.
+    pub expanded: std::collections::BTreeSet<String>,
+    /// Loaded listings by workspace-relative directory (`.` is the root).
+    pub listings: std::collections::HashMap<String, Vec<ExplorerEntry>>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub hover: Option<usize>,
+    /// The listing request in flight: (request id, directory).
+    pub pending: Option<(u64, String)>,
+    /// The preview read in flight.
+    pub preview_pending: Option<u64>,
+    pub error: Option<String>,
+}
+
+impl ExplorerState {
+    /// Forget everything: used on workspace switch and conversation reset.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplorerEntry {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+}
+
+/// Flatten the tree depth-first in display order.
+pub fn explorer_rows(explorer: &ExplorerState) -> Vec<ExplorerRow> {
+    fn walk(explorer: &ExplorerState, dir: &str, depth: usize, rows: &mut Vec<ExplorerRow>) {
+        let Some(entries) = explorer.listings.get(dir) else {
+            return;
+        };
+        for entry in entries {
+            let expanded = explorer.expanded.contains(&entry.path);
+            rows.push(ExplorerRow {
+                path: entry.path.clone(),
+                name: entry.name.clone(),
+                depth,
+                is_dir: entry.is_dir,
+                expanded,
+            });
+            if entry.is_dir && expanded {
+                walk(explorer, &entry.path, depth + 1, rows);
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    walk(explorer, ".", 0, &mut rows);
+    rows
+}
+
 impl AppState {
     pub fn new(reduced_motion: bool, width: u16, height: u16) -> Self {
         Self {
             // Reduced motion skips the reveal entirely.
             screen: if reduced_motion {
-                Screen::Welcome
+                Screen::Home
             } else {
                 Screen::Launch
             },
@@ -843,8 +1143,8 @@ impl AppState {
             project_id: String::from("p-local"),
             project_root: String::new(),
             branch: None,
-            offline_return: Screen::Welcome,
-            auth_return: Screen::Welcome,
+            offline_return: Screen::Home,
+            auth_return: Screen::Home,
             history_mode: crate::session_store::HistoryMode::from_env(),
             sessions: Vec::new(),
             sidebar_open: false,
@@ -869,6 +1169,17 @@ impl AppState {
             project_access: ProjectAccess::Untrusted,
             tool_active: None,
             tool_output: None,
+            home_hover: None,
+            picker: None,
+            picker_return: Screen::Home,
+            recent: None,
+            account_selected: 0,
+            account_hover: None,
+            account_return: Screen::Home,
+            sidebar_view: SidebarView::Chats,
+            explorer: ExplorerState::default(),
+            pending_workspace: None,
+            startup: crate::tui::preferences::StartupPreference::Home,
             provider_consent: ProviderConsent::new(),
             agent_active: None,
             agent_answer_open: false,
@@ -1005,8 +1316,8 @@ impl AppState {
     }
 }
 
-fn enter_welcome(state: &mut AppState) {
-    state.screen = Screen::Welcome;
+fn enter_home(state: &mut AppState) {
+    state.screen = Screen::Home;
 }
 
 fn enter_offline(state: &mut AppState) {
@@ -1090,7 +1401,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                 state.notice = None;
             }
             if state.screen == Screen::Launch && state.elapsed_ms >= REVEAL_TOTAL_MS {
-                enter_welcome(state);
+                enter_home(state);
             }
             Vec::new()
         }
@@ -1125,12 +1436,41 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
         }
         AppEvent::MouseMove { column, row } => {
             match state.screen {
-                Screen::Welcome => {
-                    state.hover = layout::welcome_option_at(state.width, state.height, column, row)
+                Screen::Home => {
+                    state.home_hover = layout::workspace_home_option_at(
+                        state.width,
+                        state.height,
+                        HOME_OPTIONS.len(),
+                        column,
+                        row,
+                    )
                 }
                 Screen::Auth => {
                     state.auth_hover =
                         layout::auth_control_at(state.width, state.height, column, row)
+                }
+                Screen::Picker => {
+                    if let Some(picker) = &state.picker {
+                        let rows = layout::picker_list_rows(state.width, state.height);
+                        let visible = picker.entries.len().min(rows);
+                        state.picker.as_mut().unwrap().hover = layout::picker_row_at(
+                            state.width,
+                            state.height,
+                            visible,
+                            picker.scroll,
+                            column,
+                            row,
+                        );
+                    }
+                }
+                Screen::Account => {
+                    state.account_hover = layout::account_row_at(
+                        state.width,
+                        state.height,
+                        ACCOUNT_ACTIONS.len(),
+                        column,
+                        row,
+                    );
                 }
                 Screen::Chat => {
                     if state.preferences_open {
@@ -1161,12 +1501,40 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             match state.screen {
                 Screen::Launch => {
                     state.elapsed_ms = state.elapsed_ms.max(REVEAL_TOTAL_MS);
-                    enter_welcome(state);
+                    enter_home(state);
                     Vec::new()
                 }
-                Screen::Welcome => {
-                    match layout::welcome_option_at(state.width, state.height, column, row) {
-                        Some(index) => activate_welcome(state, index),
+                Screen::Home => {
+                    if let Some(recent) = &state.recent {
+                        if let Some(index) = layout::recent_row_at(
+                            state.width,
+                            state.height,
+                            recent.entries.len(),
+                            column,
+                            row,
+                        ) {
+                            if let Some(recent) = &mut state.recent {
+                                recent.selected = index;
+                            }
+                            return reduce(state, AppEvent::Key(Key::Enter));
+                        }
+                        return Vec::new();
+                    }
+                    state.home_hover = layout::workspace_home_option_at(
+                        state.width,
+                        state.height,
+                        HOME_OPTIONS.len(),
+                        column,
+                        row,
+                    );
+                    match layout::workspace_home_option_at(
+                        state.width,
+                        state.height,
+                        HOME_OPTIONS.len(),
+                        column,
+                        row,
+                    ) {
+                        Some(index) => activate_home(state, index),
                         None => Vec::new(),
                     }
                 }
@@ -1192,6 +1560,20 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                         row,
                     ) {
                         return activate_offline(state, control);
+                    }
+                    Vec::new()
+                }
+                Screen::Picker => picker_mouse(state, column, row),
+                Screen::Account => {
+                    if let Some(index) = layout::account_row_at(
+                        state.width,
+                        state.height,
+                        ACCOUNT_ACTIONS.len(),
+                        column,
+                        row,
+                    ) {
+                        state.account_selected = index;
+                        return activate_account(state);
                     }
                     Vec::new()
                 }
@@ -1262,6 +1644,24 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                             && row < sidebar.y + sidebar.height;
                         if inside_sidebar {
                             state.composer_focused = false;
+                            if state.sidebar_view == SidebarView::Files {
+                                if let Some(index) = explorer_row_at(state, column, row) {
+                                    let double = state
+                                        .last_click
+                                        .map(|(at, last_column, last_row)| {
+                                            state.elapsed_ms.saturating_sub(at) < 400
+                                                && last_row == row
+                                                && last_column.abs_diff(column) <= 2
+                                        })
+                                        .unwrap_or(false);
+                                    state.last_click = Some((state.elapsed_ms, column, row));
+                                    state.explorer.selected = index;
+                                    if double {
+                                        return explorer_activate(state);
+                                    }
+                                }
+                                return Vec::new();
+                            }
                             if row == crate::tui::render::sidebar::NEW_CHAT_ROW {
                                 return new_chat_from_sidebar(state);
                             }
@@ -1405,12 +1805,29 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             outcome,
         } => tool_finished(state, request_id, &outcome),
         AppEvent::Agent { request_id, event } => agent_event(state, request_id, *event),
+        AppEvent::DirectoryListed {
+            request_id,
+            path,
+            entries,
+            error,
+        } => directory_listed(state, request_id, path, entries, error),
+        AppEvent::WorkspaceOpened { request_id, result } => {
+            workspace_opened(state, request_id, result)
+        }
+        AppEvent::RecentLoaded(entries) => {
+            if let Some(recent) = &mut state.recent {
+                recent.entries = entries;
+                recent.loading = false;
+                recent.selected = recent.selected.min(recent.entries.len().saturating_sub(1));
+            }
+            Vec::new()
+        }
         AppEvent::Key(key) => match state.screen {
             Screen::Chat => chat_key(state, key),
             Screen::Launch => {
                 // Any key skips the reveal.
                 state.elapsed_ms = state.elapsed_ms.max(REVEAL_TOTAL_MS);
-                enter_welcome(state);
+                enter_home(state);
                 // Workspace-first: a printable keystroke that dismisses the
                 // splash is preserved for the composer, never swallowed.
                 if state.connection.has_credential {
@@ -1421,7 +1838,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                 }
                 Vec::new()
             }
-            Screen::Welcome => activate_welcome_key(state, key),
+            Screen::Home => activate_home_key(state, key),
             Screen::Auth => match key {
                 Key::Esc => {
                     if state.auth_stage == AuthStage::ConfirmReplace {
@@ -1469,24 +1886,740 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                 Key::CtrlC => vec![Effect::Quit],
                 _ => Vec::new(),
             },
+            Screen::Picker => picker_key(state, key),
+            Screen::Account => account_key(state, key),
         },
     }
 }
 
-fn activate_welcome_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+/// Take the next monotonic request identity.
+fn next_identity(state: &mut AppState) -> u64 {
+    let id = state.next_request_id;
+    state.next_request_id += 1;
+    id
+}
+
+// ---- Recent projects ----
+
+fn recent_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    let Some(recent) = &mut state.recent else {
+        return Vec::new();
+    };
+    match key {
+        Key::Esc | Key::Char('q') => {
+            state.recent = None;
+            Vec::new()
+        }
+        Key::Up | Key::Char('k') => {
+            recent.move_selection(-1);
+            Vec::new()
+        }
+        Key::Down | Key::Char('j') => {
+            recent.move_selection(1);
+            Vec::new()
+        }
+        Key::Delete | Key::Char('d') => {
+            let Some(entry) = recent.entries.get(recent.selected) else {
+                return Vec::new();
+            };
+            // Only the reference is removed; the project and its
+            // conversations stay on disk.
+            vec![Effect::RemoveRecentProject {
+                id: entry.id.clone(),
+            }]
+        }
+        Key::Enter => {
+            let Some(entry) = recent.entries.get(recent.selected) else {
+                return Vec::new();
+            };
+            if !entry.available {
+                let root = entry.root.clone();
+                state.recent = None;
+                state.notify(
+                    NoticeKind::Warning,
+                    format!("That project is no longer available at {root}."),
+                );
+                return Vec::new();
+            }
+            let path = std::path::PathBuf::from(&entry.root);
+            state.recent = None;
+            open_workspace(state, path)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Start a validated workspace open; the reducer never touches the disk.
+fn open_workspace(state: &mut AppState, path: std::path::PathBuf) -> Vec<Effect> {
+    if state.chat_phase.is_active() || state.tool_busy() {
+        state.notify(
+            NoticeKind::Warning,
+            "Wait for the active operation or cancel it before switching workspaces.",
+        );
+        return Vec::new();
+    }
+    let request_id = next_identity(state);
+    state.pending_workspace = Some(request_id);
+    state.notify(NoticeKind::Info, format!("Opening {}…", path.display()));
+    vec![Effect::OpenWorkspace { request_id, path }]
+}
+
+fn workspace_opened(
+    state: &mut AppState,
+    request_id: u64,
+    result: Result<crate::project::WorkspaceHandle, String>,
+) -> Vec<Effect> {
+    // A late result from an earlier attempt never changes the current one.
+    if state.pending_workspace != Some(request_id) {
+        return Vec::new();
+    }
+    state.pending_workspace = None;
+    match result {
+        Err(error) => {
+            state.notify(
+                NoticeKind::Error,
+                format!("Could not open workspace: {error}"),
+            );
+            Vec::new()
+        }
+        Ok(handle) => switch_workspace(state, &handle),
+    }
+}
+
+/// The one workspace transition. Every workspace-scoped piece of state is
+/// reset here and nothing from the previous workspace survives: identity,
+/// conversation, sessions, tool output, evidence, agent state, local trust
+/// and provider consent. Credentials and unrelated preferences are kept.
+pub fn switch_workspace(
+    state: &mut AppState,
+    handle: &crate::project::WorkspaceHandle,
+) -> Vec<Effect> {
+    if state.chat_phase.is_active() || state.tool_busy() {
+        state.notify(
+            NoticeKind::Warning,
+            "Wait for the active operation or cancel it before switching workspaces.",
+        );
+        return Vec::new();
+    }
+    let had_draft = !state.composer.is_empty();
+
+    // Conversation-scoped state of the old workspace.
+    state.conversation_generation += 1;
+    state.active_session = None;
+    state.transcript.clear();
+    state.chat_phase = ChatPhase::Idle;
+    state.turn_id = 1;
+    state.last_usage = None;
+    state.scroll_top = 0;
+    state.max_scroll = 0;
+    state.follow_tail = true;
+    state.composer.clear();
+    state.parked_draft = None;
+    state.saved_viewports.clear();
+    state.sessions.clear();
+    state.sidebar_selected = 0;
+    state.sidebar_scroll = 0;
+    state.sidebar_hover = None;
+    state.sidebar_search.clear();
+    state.sidebar_mode = SidebarMode::Browse;
+    state.sidebar_open = false;
+    state.sidebar_new_selected = false;
+    state.composer_focused = true;
+    state.explorer.reset();
+    state.sidebar_view = SidebarView::Chats;
+
+    // Operations and their presentation.
+    state.tool_active = None;
+    state.tool_output = None;
+    state.agent_active = None;
+    state.agent_answer_open = false;
+    state.approval = None;
+    state.agent_state = None;
+    state.agent_started_ms = None;
+    state.agent_usage = crate::provider::UsageAccumulator::default();
+    state.last_agent_run = None;
+    state.last_agent_evidence.clear();
+
+    // Identity and the two authorization boundaries start fresh.
+    state.project = handle.workspace.name().to_string();
+    state.project_id = handle.workspace.id().to_string();
+    state.project_root = handle.workspace.identity.root.clone();
+    state.project_dir = handle.workspace.root.clone();
+    state.project_kind = Some(handle.workspace.kind);
+    state.project_blocked = None;
+    state.project_access = ProjectAccess::Untrusted;
+    state.provider_consent = ProviderConsent::new();
+    state.branch = handle.branch.clone();
+    state.pending_workspace = None;
+    state.picker = None;
+    state.recent = None;
+
+    enter_chat(state);
+    if had_draft {
+        state.notify(
+            NoticeKind::Warning,
+            format!(
+                "Workspace: {} ({}). The previous draft was discarded.",
+                state.project,
+                state.project_dir.display()
+            ),
+        );
+    } else {
+        state.notify(
+            NoticeKind::Info,
+            format!(
+                "Workspace: {} ({})",
+                state.project,
+                state.project_dir.display()
+            ),
+        );
+    }
+    vec![
+        Effect::RegisterProject {
+            id: state.project_id.clone(),
+            name: state.project.clone(),
+            root: state.project_root.clone(),
+        },
+        Effect::RefreshSessions {
+            query: String::new(),
+        },
+    ]
+}
+
+// ---- Folder picker ----
+
+fn picker_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    let Some(editing) = state.picker.as_ref().map(|picker| picker.editing_path) else {
+        return Vec::new();
+    };
+    if editing {
+        let Some(picker) = &mut state.picker else {
+            return Vec::new();
+        };
+        match key {
+            Key::Esc => {
+                picker.editing_path = false;
+                picker.path_input = TextBuffer::with_text(&picker.current.to_string_lossy());
+                Vec::new()
+            }
+            Key::Enter => {
+                let path = std::path::PathBuf::from(picker.path_input.trimmed());
+                picker.editing_path = false;
+                navigate_picker(state, path)
+            }
+            Key::Backspace => {
+                picker.path_input.backspace();
+                Vec::new()
+            }
+            Key::Delete => {
+                picker.path_input.delete();
+                Vec::new()
+            }
+            Key::Left => {
+                picker.path_input.move_left();
+                Vec::new()
+            }
+            Key::Right => {
+                picker.path_input.move_right();
+                Vec::new()
+            }
+            Key::Char(character) => {
+                picker.path_input.insert(&character.to_string());
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        let rows = layout::picker_list_rows(state.width, state.height);
+        let current = state
+            .picker
+            .as_ref()
+            .map(|picker| picker.current.clone())
+            .unwrap_or_default();
+        let scroll_by = |state: &mut AppState, delta: isize| {
+            if let Some(picker) = &mut state.picker {
+                picker.move_selection(delta);
+                picker.clamp_scroll(rows);
+            }
+        };
+        match key {
+            Key::Esc => {
+                state.picker = None;
+                state.screen = state.picker_return;
+                Vec::new()
+            }
+            Key::Backspace | Key::Left => {
+                match current.parent().map(std::path::Path::to_path_buf) {
+                    Some(parent) => navigate_picker(state, parent),
+                    None => Vec::new(),
+                }
+            }
+            Key::Up | Key::Char('k') => {
+                scroll_by(state, -1);
+                Vec::new()
+            }
+            Key::Down | Key::Char('j') => {
+                scroll_by(state, 1);
+                Vec::new()
+            }
+            Key::PageUp => {
+                scroll_by(state, -10);
+                Vec::new()
+            }
+            Key::PageDown => {
+                scroll_by(state, 10);
+                Vec::new()
+            }
+            Key::Home => {
+                if let Some(picker) = &mut state.picker {
+                    picker.selected = 0;
+                    picker.clamp_scroll(rows);
+                }
+                Vec::new()
+            }
+            Key::End => {
+                if let Some(picker) = &mut state.picker {
+                    picker.selected = picker.entries.len().saturating_sub(1);
+                    picker.clamp_scroll(rows);
+                }
+                Vec::new()
+            }
+            Key::Tab => {
+                if let Some(picker) = &mut state.picker {
+                    picker.editing_path = true;
+                    picker.path_input = TextBuffer::with_text(&current.to_string_lossy());
+                }
+                Vec::new()
+            }
+            Key::Enter | Key::Char(' ') => activate_picker_entry(state),
+            Key::Char('o') => open_workspace(state, current),
+            Key::CtrlC => vec![Effect::Quit],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Mouse interaction for the folder picker: hover selects, double-click and
+/// parent/drive rows navigate, the action row opens on one click.
+fn picker_mouse(state: &mut AppState, column: u16, row: u16) -> Vec<Effect> {
+    let Some(picker) = &state.picker else {
+        return Vec::new();
+    };
+    let visible = picker.entries.len();
+    let Some(index) = layout::picker_row_at(
+        state.width,
+        state.height,
+        visible,
+        picker.scroll,
+        column,
+        row,
+    ) else {
+        return Vec::new();
+    };
+    let double = state
+        .last_click
+        .map(|(at, last_column, last_row)| {
+            state.elapsed_ms.saturating_sub(at) < 400
+                && last_row == row
+                && last_column.abs_diff(column) <= 2
+        })
+        .unwrap_or(false);
+    state.last_click = Some((state.elapsed_ms, column, row));
+    let entry = {
+        let Some(picker) = &mut state.picker else {
+            return Vec::new();
+        };
+        picker.selected = index;
+        picker.entries.get(index).cloned()
+    };
+    match entry {
+        Some(entry) if entry.kind == PickerEntryKind::Action => activate_picker_entry(state),
+        Some(entry)
+            if double
+                || entry.kind == PickerEntryKind::Parent
+                || entry.kind == PickerEntryKind::Drive =>
+        {
+            navigate_picker(state, entry.path)
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn activate_picker_entry(state: &mut AppState) -> Vec<Effect> {
+    let Some(picker) = &state.picker else {
+        return Vec::new();
+    };
+    let Some(entry) = picker.selected_entry().cloned() else {
+        return Vec::new();
+    };
+    match entry.kind {
+        PickerEntryKind::Action => open_workspace(state, entry.path),
+        PickerEntryKind::Parent | PickerEntryKind::Directory | PickerEntryKind::Drive => {
+            navigate_picker(state, entry.path)
+        }
+    }
+}
+
+fn navigate_picker(state: &mut AppState, path: std::path::PathBuf) -> Vec<Effect> {
+    let request_id = next_identity(state);
+    let Some(picker) = &mut state.picker else {
+        return Vec::new();
+    };
+    picker.current = path.clone();
+    picker.path_input = TextBuffer::with_text(&path.to_string_lossy());
+    picker.request_id = request_id;
+    picker.loading = true;
+    picker.error = None;
+    picker.selected = 0;
+    picker.scroll = 0;
+    vec![Effect::ListDirectory { request_id, path }]
+}
+
+fn directory_listed(
+    state: &mut AppState,
+    request_id: u64,
+    path: std::path::PathBuf,
+    mut entries: Vec<(String, bool)>,
+    error: Option<String>,
+) -> Vec<Effect> {
+    let Some(picker) = &mut state.picker else {
+        return Vec::new();
+    };
+    // Only the newest request for the directory on screen is applied.
+    if picker.request_id != request_id || picker.current != path {
+        return Vec::new();
+    }
+    picker.loading = false;
+    picker.error = error;
+    entries.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut rows = Vec::new();
+    if let Some(parent) = path.parent() {
+        rows.push(PickerEntry {
+            name: String::from(".."),
+            path: parent.to_path_buf(),
+            kind: PickerEntryKind::Parent,
+        });
+    } else if cfg!(windows) {
+        for drive in &picker.drives {
+            if *drive != path {
+                rows.push(PickerEntry {
+                    name: drive.display().to_string(),
+                    path: drive.clone(),
+                    kind: PickerEntryKind::Drive,
+                });
+            }
+        }
+    }
+    for (name, is_dir) in entries {
+        if is_dir {
+            rows.push(PickerEntry {
+                path: path.join(&name),
+                name,
+                kind: PickerEntryKind::Directory,
+            });
+        }
+    }
+    rows.push(PickerEntry {
+        name: String::from("Use this folder"),
+        path: path.clone(),
+        kind: PickerEntryKind::Action,
+    });
+    picker.entries = rows;
+    picker.selected = picker.selected.min(picker.entries.len().saturating_sub(1));
+    Vec::new()
+}
+
+// ---- Account and connection ----
+
+pub const ACCOUNT_ACTIONS: [&str; 5] = [
+    "Continue with existing credential",
+    "Connect a replacement credential",
+    "Use a temporary credential",
+    "Sign out",
+    "Back",
+];
+
+fn account_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    let last = ACCOUNT_ACTIONS.len() - 1;
     match key {
         Key::Up | Key::Char('k') => {
-            state.selected = state
-                .selected
-                .checked_sub(1)
-                .unwrap_or(WELCOME_OPTIONS.len() - 1);
+            state.account_selected = state.account_selected.saturating_sub(1);
             Vec::new()
         }
         Key::Down | Key::Char('j') | Key::Tab => {
-            state.selected = (state.selected + 1) % WELCOME_OPTIONS.len();
+            state.account_selected = (state.account_selected + 1).min(last);
             Vec::new()
         }
-        Key::Enter | Key::Char(' ') => activate_welcome(state, state.selected),
+        Key::Enter | Key::Char(' ') => activate_account(state),
+        Key::Esc => {
+            state.screen = state.account_return;
+            Vec::new()
+        }
+        Key::CtrlC => vec![Effect::Quit],
+        _ => Vec::new(),
+    }
+}
+
+fn activate_account(state: &mut AppState) -> Vec<Effect> {
+    match state.account_selected {
+        0 => {
+            if state.connection.has_credential {
+                state.screen = state.account_return;
+            } else {
+                state.notify(
+                    NoticeKind::Warning,
+                    "No credential is available; connect one or use a temporary credential.",
+                );
+            }
+            Vec::new()
+        }
+        1 => {
+            state.auth_return = Screen::Account;
+            state.auth_save = true;
+            enter_auth(state);
+            Vec::new()
+        }
+        2 => {
+            state.auth_return = Screen::Account;
+            state.auth_save = false;
+            enter_auth(state);
+            Vec::new()
+        }
+        3 => vec![Effect::Logout],
+        _ => {
+            state.screen = state.account_return;
+            Vec::new()
+        }
+    }
+}
+
+// ---- Project file explorer ----
+
+/// Request the root listing the first time the Files view opens.
+fn explorer_ensure_root(state: &mut AppState) -> Vec<Effect> {
+    if state.project_access != ProjectAccess::Trusted {
+        state.notify(
+            NoticeKind::Warning,
+            "Project inspection is not authorized. Run /project trust first.",
+        );
+        return Vec::new();
+    }
+    if state.explorer.listings.contains_key(".") || state.explorer.pending.is_some() {
+        return Vec::new();
+    }
+    explorer_list(state, ".")
+}
+
+fn explorer_list(state: &mut AppState, dir: &str) -> Vec<Effect> {
+    if state.project_access != ProjectAccess::Trusted {
+        state.notify(
+            NoticeKind::Warning,
+            "Project inspection is not authorized. Run /project trust first.",
+        );
+        return Vec::new();
+    }
+    let request_id = next_identity(state);
+    state.explorer.pending = Some((request_id, dir.to_string()));
+    state.explorer.error = None;
+    let request = ToolRequest::list(
+        crate::tools::new_operation_id(ToolKind::List),
+        ListArgs {
+            path: Some(dir.to_string()),
+            depth: Some(1),
+        },
+        crate::tools::ToolLimits::listing(),
+    );
+    vec![Effect::RunTool {
+        request_id,
+        request,
+        purpose: ToolPurpose::Explorer {
+            path: dir.to_string(),
+        },
+    }]
+}
+
+fn explorer_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    let rows = explorer_rows(&state.explorer);
+    let visible = crate::tui::render::sidebar::list_rows(state).max(1);
+    match key {
+        Key::Esc => {
+            if state.tool_output.is_some() {
+                state.tool_output = None;
+            } else {
+                state.sidebar_open = false;
+                state.composer_focused = true;
+            }
+            Vec::new()
+        }
+        Key::Tab | Key::Char('c') => {
+            state.sidebar_view = SidebarView::Chats;
+            Vec::new()
+        }
+        Key::Up | Key::Char('k') => {
+            state.explorer.selected = state.explorer.selected.saturating_sub(1);
+            explorer_clamp(state, visible);
+            Vec::new()
+        }
+        Key::Down | Key::Char('j') => {
+            state.explorer.selected =
+                (state.explorer.selected + 1).min(rows.len().saturating_sub(1));
+            explorer_clamp(state, visible);
+            Vec::new()
+        }
+        Key::PageUp => {
+            state.explorer.selected = state.explorer.selected.saturating_sub(10);
+            explorer_clamp(state, visible);
+            Vec::new()
+        }
+        Key::PageDown => {
+            state.explorer.selected =
+                (state.explorer.selected + 10).min(rows.len().saturating_sub(1));
+            explorer_clamp(state, visible);
+            Vec::new()
+        }
+        Key::Home => {
+            state.explorer.selected = 0;
+            explorer_clamp(state, visible);
+            Vec::new()
+        }
+        Key::End => {
+            state.explorer.selected = rows.len().saturating_sub(1);
+            explorer_clamp(state, visible);
+            Vec::new()
+        }
+        Key::Right | Key::Enter | Key::Char(' ') => explorer_activate(state),
+        Key::Left => explorer_collapse(state),
+        _ => Vec::new(),
+    }
+}
+
+fn explorer_clamp(state: &mut AppState, visible: usize) {
+    let rows = explorer_rows(&state.explorer).len();
+    state.explorer.selected = state.explorer.selected.min(rows.saturating_sub(1));
+    if state.explorer.selected < state.explorer.scroll {
+        state.explorer.scroll = state.explorer.selected;
+    } else if state.explorer.selected >= state.explorer.scroll + visible {
+        state.explorer.scroll = state.explorer.selected + 1 - visible;
+    }
+    state.explorer.scroll = state.explorer.scroll.min(rows.saturating_sub(visible));
+}
+
+fn explorer_activate(state: &mut AppState) -> Vec<Effect> {
+    let rows = explorer_rows(&state.explorer);
+    let Some(row) = rows.get(state.explorer.selected) else {
+        return Vec::new();
+    };
+    if row.is_dir {
+        if state.explorer.expanded.contains(&row.path) {
+            state.explorer.expanded.remove(&row.path);
+            Vec::new()
+        } else {
+            state.explorer.expanded.insert(row.path.clone());
+            if state.explorer.listings.contains_key(&row.path) {
+                Vec::new()
+            } else {
+                explorer_list(state, &row.path)
+            }
+        }
+    } else {
+        explorer_preview(state, &row.path)
+    }
+}
+
+fn explorer_collapse(state: &mut AppState) -> Vec<Effect> {
+    let rows = explorer_rows(&state.explorer);
+    let Some(row) = rows.get(state.explorer.selected) else {
+        return Vec::new();
+    };
+    if row.is_dir && state.explorer.expanded.contains(&row.path) {
+        state.explorer.expanded.remove(&row.path);
+        return Vec::new();
+    }
+    // Move to the parent row.
+    if let Some(parent) = rows[..state.explorer.selected]
+        .iter()
+        .rposition(|candidate| row.path.starts_with(&format!("{}/", candidate.path)))
+    {
+        state.explorer.selected = parent;
+    }
+    Vec::new()
+}
+
+fn explorer_preview(state: &mut AppState, path: &str) -> Vec<Effect> {
+    if state.project_access != ProjectAccess::Trusted {
+        state.notify(
+            NoticeKind::Warning,
+            "Project inspection is not authorized. Run /project trust first.",
+        );
+        return Vec::new();
+    }
+    let request_id = next_identity(state);
+    state.explorer.preview_pending = Some(request_id);
+    let request = ToolRequest::read(
+        crate::tools::new_operation_id(ToolKind::Read),
+        ReadArgs {
+            path: path.to_string(),
+            start_line: None,
+            end_line: None,
+        },
+        crate::tools::ToolLimits::reading(),
+    );
+    vec![Effect::RunTool {
+        request_id,
+        request,
+        purpose: ToolPurpose::Preview,
+    }]
+}
+
+/// Explorer row under the pointer.
+pub fn explorer_row_at(state: &AppState, column: u16, row: u16) -> Option<usize> {
+    let rect = crate::tui::render::sidebar::sidebar_rect(
+        state,
+        ratatui::layout::Rect::new(0, 0, state.width, state.height),
+    );
+    if column >= rect.width || row < rect.y + crate::tui::render::sidebar::LIST_TOP {
+        return None;
+    }
+    let offset = (row - rect.y - crate::tui::render::sidebar::LIST_TOP) as usize;
+    if offset >= crate::tui::render::sidebar::list_rows(state) {
+        return None;
+    }
+    let index = state.explorer.scroll + offset;
+    (index < explorer_rows(&state.explorer).len()).then_some(index)
+}
+
+fn activate_home_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    if state.recent.is_some() {
+        return recent_key(state, key);
+    }
+    if let Some(effects) = output_panel_scroll_key(state, key) {
+        return effects;
+    }
+    let columns = layout::workspace_home_columns(state.width);
+    let count = HOME_OPTIONS.len();
+    match key {
+        Key::Up | Key::Char('k') => {
+            state.selected = (state.selected + count - columns) % count;
+            Vec::new()
+        }
+        Key::Down | Key::Char('j') => {
+            state.selected = (state.selected + columns) % count;
+            Vec::new()
+        }
+        Key::Left | Key::BackTab => {
+            state.selected = state.selected.checked_sub(1).unwrap_or(count - 1);
+            Vec::new()
+        }
+        Key::Right | Key::Tab => {
+            state.selected = (state.selected + 1) % count;
+            Vec::new()
+        }
+        Key::Enter | Key::Char(' ') => activate_home(state, state.selected),
+        Key::CtrlO => open_picker(state),
         Key::Esc => {
             // A visible notification is dismissed first; with none, Esc quits.
             if state.notice.is_some() {
@@ -1501,19 +2634,152 @@ fn activate_welcome_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     }
 }
 
-fn activate_welcome(state: &mut AppState, index: usize) -> Vec<Effect> {
+fn activate_home(state: &mut AppState, index: usize) -> Vec<Effect> {
     state.selected = index;
+    if !home_action_enabled(state, index) {
+        state.notify(
+            NoticeKind::Warning,
+            format!(
+                "{} is unavailable here: {}. Open a project folder instead.",
+                HOME_OPTIONS[index],
+                state
+                    .project_blocked
+                    .as_deref()
+                    .unwrap_or("no usable workspace")
+            ),
+        );
+        return Vec::new();
+    }
     match index {
+        // Continue in the current folder.
         0 => {
-            state.auth_return = Screen::Welcome;
-            enter_auth(state);
+            enter_chat(state);
             Vec::new()
         }
-        1 => {
+        1 => open_picker(state),
+        2 => {
+            state.recent = Some(RecentState::loading());
+            vec![Effect::LoadRecentProjects]
+        }
+        3 => {
+            start_new_conversation(state);
+            enter_chat(state);
+            Vec::new()
+        }
+        4 => {
+            enter_chat(state);
+            state.sidebar_open = true;
+            state.composer_focused = false;
+            vec![Effect::RefreshSessions {
+                query: String::new(),
+            }]
+        }
+        5 => {
+            state.account_return = Screen::Home;
+            state.screen = Screen::Account;
+            Vec::new()
+        }
+        6 => {
+            enter_chat(state);
+            state.preferences_open = true;
+            Vec::new()
+        }
+        7 => {
+            state.tool_output = Some(OutputPanel::info("help", home_help_lines(state)));
+            Vec::new()
+        }
+        8 => {
+            state.offline_return = Screen::Home;
             enter_offline(state);
             Vec::new()
         }
         _ => vec![Effect::Quit],
+    }
+}
+
+fn home_help_lines(state: &AppState) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "workspace  {} · {}",
+            state.project,
+            state.project_access.label()
+        ),
+        String::from("project tools (after /project trust):"),
+        String::from("  /project [trust|untrust|share session|off]"),
+        String::from(
+            "  /files [path] [--depth N]   /search-code <query>   /read <path> [start end]",
+        ),
+        String::from("  /evidence                  references from the last agent run"),
+        String::from("conversations: /new /chats /resume /search /rename /history"),
+        String::from("workspace: /home /open /projects /explorer /account"),
+        String::from("other: /settings /status /copy /legacy /login /logout /demo /quit"),
+        String::from(
+            "keys: Ctrl+O open folder · Ctrl+B sidebar · Ctrl+N new chat · Ctrl+K palette",
+        ),
+    ];
+    if let Some(blocked) = &state.project_blocked {
+        lines.insert(
+            0,
+            format!("note: this location cannot be a workspace ({blocked})."),
+        );
+    }
+    lines
+}
+
+/// Open the folder picker at the current workspace directory.
+fn open_picker(state: &mut AppState) -> Vec<Effect> {
+    let request_id = state.next_request_id;
+    state.next_request_id += 1;
+    let mut picker = PickerState::new(state.project_dir.clone());
+    picker.request_id = request_id;
+    picker.loading = true;
+    picker.entries.push(PickerEntry {
+        name: String::from("Use this folder"),
+        path: picker.current.clone(),
+        kind: PickerEntryKind::Action,
+    });
+    let path = picker.current.clone();
+    state.picker = Some(picker);
+    state.picker_return = state.screen;
+    state.screen = Screen::Picker;
+    vec![Effect::ListDirectory { request_id, path }]
+}
+
+/// Scroll keys for the read-only output panel. `None` when the key is not a
+/// panel key or no panel is open.
+fn output_panel_scroll_key(state: &mut AppState, key: Key) -> Option<Vec<Effect>> {
+    state.tool_output.as_ref()?;
+    match key {
+        Key::Up => {
+            state.scroll_output(-1);
+            Some(Vec::new())
+        }
+        Key::Down => {
+            state.scroll_output(1);
+            Some(Vec::new())
+        }
+        Key::PageUp => {
+            state.scroll_output(-10);
+            Some(Vec::new())
+        }
+        Key::PageDown => {
+            state.scroll_output(10);
+            Some(Vec::new())
+        }
+        Key::Home => {
+            if let Some(panel) = &mut state.tool_output {
+                panel.scroll = 0;
+            }
+            Some(Vec::new())
+        }
+        Key::End => {
+            let max = state.output_max_scroll();
+            if let Some(panel) = &mut state.tool_output {
+                panel.scroll = max;
+            }
+            Some(Vec::new())
+        }
+        _ => None,
     }
 }
 
@@ -1633,6 +2899,10 @@ fn toggle_preference(state: &mut AppState) -> Vec<Effect> {
             Effect::SetReducedMotion(!state.reduced_motion),
             Effect::SavePreferences,
         ],
+        2 => {
+            state.startup = state.startup.next();
+            vec![Effect::SavePreferences]
+        }
         _ => Vec::new(),
     }
 }
@@ -1743,6 +3013,9 @@ fn open_selected_session(state: &mut AppState) -> Vec<Effect> {
 }
 
 fn sidebar_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    if state.sidebar_view == SidebarView::Files {
+        return explorer_key(state, key);
+    }
     match state.sidebar_mode {
         SidebarMode::Search => match key {
             Key::Esc => {
@@ -1825,6 +3098,10 @@ fn sidebar_key(state: &mut AppState, key: Key) -> Vec<Effect> {
                 state.sidebar_open = false;
                 state.composer_focused = true;
                 Vec::new()
+            }
+            Key::Tab => {
+                state.sidebar_view = SidebarView::Files;
+                explorer_ensure_root(state)
             }
             Key::Up | Key::Char('k') => {
                 if !state.sidebar_new_selected {
@@ -2302,6 +3579,27 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
             }]
         }
         Some("/project") => project_command(state, text),
+        Some("/home") => {
+            enter_home(state);
+            Vec::new()
+        }
+        Some("/open") => open_picker(state),
+        Some("/projects") => {
+            state.recent = Some(RecentState::loading());
+            vec![Effect::LoadRecentProjects]
+        }
+        Some("/explorer") => {
+            state.sidebar_open = true;
+            state.composer_focused = false;
+            state.sidebar_view = SidebarView::Files;
+            explorer_ensure_root(state)
+        }
+        Some("/account") => {
+            state.account_return = Screen::Chat;
+            state.account_selected = 0;
+            state.screen = Screen::Account;
+            Vec::new()
+        }
         Some("/files") => files_command(state, text),
         Some("/read") => read_command(state, text),
         Some("/search-code") => search_code_command(state, text),
@@ -2659,6 +3957,7 @@ fn begin_tool(state: &mut AppState, request: ToolRequest, title: String) -> Vec<
     vec![Effect::RunTool {
         request_id,
         request,
+        purpose: ToolPurpose::Panel,
     }]
 }
 
@@ -2835,6 +4134,34 @@ fn cancel_tool(state: &mut AppState) -> Vec<Effect> {
 /// A terminal tool event. Stale or cancelled operations are dropped by
 /// identity, so a late result can never appear in another conversation.
 fn tool_finished(state: &mut AppState, request_id: u64, outcome: &ToolOutcome) -> Vec<Effect> {
+    // Explorer listings and previews are not chat-owned panel output.
+    if let Some((pending_id, path)) = state.explorer.pending.clone() {
+        if pending_id == request_id {
+            state.explorer.pending = None;
+            explorer_listing_loaded(state, &path, outcome);
+            return Vec::new();
+        }
+    }
+    if state.explorer.preview_pending == Some(request_id) {
+        state.explorer.preview_pending = None;
+        let mut lines = outcome.detail_lines();
+        if lines.is_empty() {
+            lines.push(outcome.summary());
+        }
+        let title = outcome
+            .read
+            .as_ref()
+            .map(|read| read.path.clone())
+            .unwrap_or_else(|| String::from("file"));
+        state.tool_output = Some(OutputPanel {
+            title: format!("preview · {title}"),
+            lines,
+            scroll: 0,
+            status: Some(outcome.status),
+            running: false,
+        });
+        return Vec::new();
+    }
     if state.tool_active != Some(request_id) {
         return Vec::new();
     }
@@ -3211,6 +4538,36 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
     effects
 }
 
+/// Fill the explorer listing for one directory from a completed list tool.
+fn explorer_listing_loaded(state: &mut AppState, path: &str, outcome: &ToolOutcome) {
+    let Some(list) = &outcome.list else {
+        state.explorer.error = Some(outcome.summary());
+        return;
+    };
+    let mut entries: Vec<ExplorerEntry> = list
+        .entries
+        .iter()
+        .map(|entry| ExplorerEntry {
+            path: entry.path.clone(),
+            name: entry
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&entry.path)
+                .to_string(),
+            is_dir: entry.kind == crate::tools::list::ListEntryKind::Directory,
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    state.explorer.error = None;
+    state.explorer.listings.insert(path.to_string(), entries);
+}
+
 fn cancel_active(state: &mut AppState, reason: CancelReason) -> Vec<Effect> {
     if !state.chat_phase.is_active() {
         return Vec::new();
@@ -3456,6 +4813,9 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     }
     if key == Key::CtrlB {
         return toggle_sidebar(state);
+    }
+    if key == Key::CtrlO {
+        return open_picker(state);
     }
     if key == Key::CtrlN {
         if start_new_conversation(state) {
@@ -3711,7 +5071,7 @@ mod tests {
         AppState::new(false, 100, 30)
     }
 
-    fn welcome() -> AppState {
+    fn home() -> AppState {
         AppState::new(true, 100, 30)
     }
 
@@ -3723,7 +5083,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_advances_smoothly_and_auto_enters_welcome() {
+    fn launch_advances_smoothly_and_auto_enters_home() {
         let mut app = state();
         assert_eq!(app.reveal_stage(), 0);
         assert!(app.needs_animation());
@@ -3743,7 +5103,7 @@ mod tests {
             },
         );
         assert_eq!(app.reveal_stage(), REVEAL_STAGES);
-        assert_eq!(app.screen, Screen::Welcome);
+        assert_eq!(app.screen, Screen::Home);
         assert!(!app.needs_animation());
     }
 
@@ -3764,38 +5124,45 @@ mod tests {
     fn any_key_skips_the_reveal() {
         let mut app = state();
         reduce(&mut app, AppEvent::Key(Key::Char('x')));
-        assert_eq!(app.screen, Screen::Welcome);
+        assert_eq!(app.screen, Screen::Home);
     }
 
     #[test]
     fn reduced_motion_starts_revealed() {
         let app = AppState::new(true, 100, 30);
         assert_eq!(app.reveal_stage(), REVEAL_STAGES);
-        assert_eq!(app.screen, Screen::Welcome);
+        assert_eq!(app.screen, Screen::Home);
         assert!(!app.needs_animation());
         assert_eq!(app.animation_interval(), None);
     }
 
     #[test]
-    fn welcome_navigation_wraps() {
-        let mut app = welcome();
+    fn home_navigation_follows_the_grid() {
+        let mut app = home();
+        // Two columns at width 100.
         reduce(&mut app, AppEvent::Key(Key::Up));
-        assert_eq!(app.selected, WELCOME_OPTIONS.len() - 1);
+        assert_eq!(
+            app.selected,
+            HOME_OPTIONS.len() - 2,
+            "wraps to the last row"
+        );
         reduce(&mut app, AppEvent::Key(Key::Down));
         assert_eq!(app.selected, 0);
         reduce(&mut app, AppEvent::Key(Key::Down));
-        assert_eq!(app.selected, 1);
+        assert_eq!(app.selected, 2, "one row down, same column");
+        reduce(&mut app, AppEvent::Key(Key::Right));
+        assert_eq!(app.selected, 3);
     }
 
     #[test]
-    fn welcome_connect_opens_auth_and_offline_opens_its_screen() {
-        let mut app = welcome();
+    fn home_actions_route_to_their_screens() {
+        let mut app = home();
         app.selected = 0;
         reduce(&mut app, AppEvent::Key(Key::Enter));
-        assert_eq!(app.screen, Screen::Auth);
+        assert_eq!(app.screen, Screen::Chat, "continue in current folder");
 
-        let mut app = welcome();
-        app.selected = 1;
+        let mut app = home();
+        app.selected = 8;
         reduce(&mut app, AppEvent::Key(Key::Enter));
         assert_eq!(app.screen, Screen::Offline);
         assert!(app
@@ -3803,12 +5170,17 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("offline fixtures"));
+
+        let mut app = home();
+        app.selected = 5;
+        reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert_eq!(app.screen, Screen::Account);
     }
 
     #[test]
-    fn welcome_quit_returns_the_quit_effect() {
-        let mut app = welcome();
-        app.selected = 2;
+    fn home_quit_returns_the_quit_effect() {
+        let mut app = home();
+        app.selected = HOME_OPTIONS.len() - 1;
         assert_eq!(
             reduce(&mut app, AppEvent::Key(Key::Enter)),
             vec![Effect::Quit]
@@ -3818,7 +5190,7 @@ mod tests {
     #[test]
     fn quit_keys_are_uniform() {
         for key in [Key::Esc, Key::CtrlC, Key::Char('q')] {
-            let mut app = welcome();
+            let mut app = home();
             assert_eq!(reduce(&mut app, AppEvent::Key(key)), vec![Effect::Quit]);
         }
     }
@@ -3839,9 +5211,10 @@ mod tests {
 
     #[test]
     fn mouse_click_selects_and_activates_an_option() {
-        let mut app = welcome();
-        let rects = layout::welcome_option_rects(app.width, app.height);
-        let target = rects[2];
+        let mut app = home();
+        let quit = HOME_OPTIONS.len() - 1;
+        let rects = layout::workspace_home_option_rects(app.width, app.height, HOME_OPTIONS.len());
+        let target = rects[quit];
         let effects = reduce(
             &mut app,
             AppEvent::Mouse {
@@ -3850,13 +5223,13 @@ mod tests {
                 pressed: true,
             },
         );
-        assert_eq!(app.selected, 2);
+        assert_eq!(app.selected, quit);
         assert_eq!(effects, vec![Effect::Quit]);
     }
 
     #[test]
     fn click_outside_options_does_nothing() {
-        let mut app = welcome();
+        let mut app = home();
         let effects = reduce(
             &mut app,
             AppEvent::Mouse {
@@ -3871,8 +5244,9 @@ mod tests {
 
     #[test]
     fn mouse_move_tracks_hover() {
-        let mut app = welcome();
-        let rect = layout::welcome_option_rects(app.width, app.height)[1];
+        let mut app = home();
+        let rect =
+            layout::workspace_home_option_rects(app.width, app.height, HOME_OPTIONS.len())[1];
         reduce(
             &mut app,
             AppEvent::MouseMove {
@@ -3880,9 +5254,9 @@ mod tests {
                 row: rect.y,
             },
         );
-        assert_eq!(app.hover, Some(1));
+        assert_eq!(app.home_hover, Some(1));
         reduce(&mut app, AppEvent::MouseMove { column: 0, row: 0 });
-        assert_eq!(app.hover, None);
+        assert_eq!(app.home_hover, None);
     }
 
     #[test]
@@ -4014,7 +5388,7 @@ mod tests {
         let mut app = auth_screen();
         reduce(&mut app, AppEvent::Paste(String::from("secret")));
         reduce(&mut app, AppEvent::Key(Key::Esc));
-        assert_eq!(app.screen, Screen::Welcome);
+        assert_eq!(app.screen, Screen::Home);
         assert!(app.auth_input.is_empty());
     }
 
@@ -4023,15 +5397,21 @@ mod tests {
         let mut app = auth_screen();
         app.auth_focus = AuthFocus::Back;
         reduce(&mut app, AppEvent::Key(Key::Enter));
-        assert_eq!(app.screen, Screen::Welcome);
+        assert_eq!(app.screen, Screen::Home);
     }
 
     #[test]
     fn auth_existing_credential_is_reflected() {
-        let mut app = welcome();
+        let mut app = home();
         app.connection = ConnectionView::stored();
-        app.selected = 0;
+        // Manage connection is the account surface; a replacement credential
+        // goes through the existing auth screen.
+        app.selected = 5;
         reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert_eq!(app.screen, Screen::Account);
+        app.account_selected = 1;
+        reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert_eq!(app.screen, Screen::Auth);
         assert!(app.auth_existing);
     }
 
@@ -4056,7 +5436,7 @@ mod tests {
                 pressed: true,
             },
         );
-        assert_eq!(app.screen, Screen::Welcome);
+        assert_eq!(app.screen, Screen::Home);
     }
 
     #[test]
@@ -4072,7 +5452,7 @@ mod tests {
         reduce(&mut still, AppEvent::Blink);
         assert_eq!(still.blink_on, before);
 
-        let mut elsewhere = welcome();
+        let mut elsewhere = home();
         let before = elsewhere.blink_on;
         reduce(&mut elsewhere, AppEvent::Blink);
         assert_eq!(elsewhere.blink_on, before);
@@ -4089,7 +5469,7 @@ mod tests {
                 elapsed_ms: REVEAL_TOTAL_MS,
             },
         );
-        assert_eq!(app.screen, Screen::Welcome);
+        assert_eq!(app.screen, Screen::Home);
         assert_eq!(app.animation_interval(), None);
         let mut auth = auth_screen();
         assert!(auth.animation_interval().is_some(), "cursor blink");
@@ -4099,20 +5479,20 @@ mod tests {
 
     #[test]
     fn offline_details_toggle_and_back() {
-        let mut app = welcome();
-        app.selected = 1;
+        let mut app = home();
+        app.selected = 8;
         reduce(&mut app, AppEvent::Key(Key::Enter));
         assert_eq!(app.screen, Screen::Offline);
         assert!(!app.offline_details);
         reduce(&mut app, AppEvent::Key(Key::Enter));
         assert!(app.offline_details);
         reduce(&mut app, AppEvent::Key(Key::Esc));
-        assert_eq!(app.screen, Screen::Welcome);
+        assert_eq!(app.screen, Screen::Home);
     }
 
     #[test]
-    fn paste_is_ignored_on_welcome() {
-        let mut app = welcome();
+    fn paste_is_ignored_on_home() {
+        let mut app = home();
         assert!(reduce(&mut app, AppEvent::Paste(String::from("text"))).is_empty());
         assert!(app.auth_input.is_empty());
     }
@@ -4676,11 +6056,9 @@ mod tests {
             app.composer.is_empty(),
             "the command is not typed into the composer"
         );
-        // The first registered command is /project: it opens the info panel.
+        // The first registered command is /home: it opens the workspace home.
         assert!(effects.is_empty());
-        let panel = app.tool_output.expect("the project panel opened");
-        assert!(panel.title.contains("project"));
-        assert!(panel.lines.iter().any(|line| line.contains("identity")));
+        assert_eq!(app.screen, Screen::Home);
     }
 
     #[test]
@@ -4990,6 +6368,7 @@ mod tests {
             [Effect::RunTool {
                 request_id,
                 request,
+                ..
             }] => (*request_id, request.clone()),
             other => panic!("expected one RunTool effect, got {other:?}"),
         }
@@ -5485,6 +6864,392 @@ mod tests {
         let effects = send_message(&mut plain, "hello");
         assert!(matches!(effects[0], Effect::SendChat { .. }));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- Workspace management ----
+
+    fn handle(dir: &std::path::Path) -> crate::project::WorkspaceHandle {
+        crate::project::WorkspaceHandle::open(dir).unwrap()
+    }
+
+    #[test]
+    fn switching_workspaces_resets_workspace_scoped_state_and_keeps_credentials() {
+        let first = temp_project("switch-a");
+        let second = temp_project("switch-b");
+        let mut app = trusted_state(&first);
+        app.connection = ConnectionView::stored();
+        app.provider_consent.grant_session();
+        app.transcript
+            .push(TranscriptEntry::new(ChatRole::User, "old question"));
+        app.composer.insert("unfinished draft");
+        app.tool_output = Some(OutputPanel::info("files", vec![String::from("a")]));
+        app.last_agent_run = Some(LastAgentRun {
+            stop: AgentStopReason::Completed,
+            observations: Vec::new(),
+            requests: 1,
+            tool_calls: 0,
+            total_ms: 5,
+            usage: crate::provider::UsageAccumulator::default(),
+        });
+        app.branch = Some(String::from("old-branch"));
+        app.sessions = vec![stored(0, 0)];
+        app.active_session = Some(stored(0, 0));
+        app.sidebar_view = SidebarView::Files;
+        let target = handle(&second);
+        let effects = switch_workspace(&mut app, &target);
+        assert_eq!(app.project_dir, target.root().to_path_buf());
+        assert_eq!(app.project_id, target.id());
+        assert_eq!(app.project_access, ProjectAccess::Untrusted, "trust resets");
+        assert!(
+            !app.provider_consent.session_granted(),
+            "provider sharing resets"
+        );
+        assert!(app.transcript.is_empty());
+        assert!(app.composer.is_empty());
+        assert!(app.tool_output.is_none());
+        assert!(app.last_agent_run.is_none());
+        assert!(app.sessions.is_empty());
+        assert!(app.active_session.is_none());
+        assert_eq!(app.sidebar_view, SidebarView::Chats);
+        assert!(app.branch.is_none() || app.branch.as_deref() != Some("old-branch"));
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::RefreshSessions { .. })));
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::RegisterProject { .. })));
+        assert_eq!(
+            app.connection,
+            ConnectionView::stored(),
+            "the credential survives"
+        );
+        assert!(
+            app.notice_text().unwrap().contains("draft"),
+            "loss is announced"
+        );
+        std::fs::remove_dir_all(&first).ok();
+        std::fs::remove_dir_all(&second).ok();
+    }
+
+    #[test]
+    fn switching_is_refused_while_an_agent_run_is_active() {
+        let first = temp_project("switch-busy-a");
+        let second = temp_project("switch-busy-b");
+        let mut app = trusted_state(&first);
+        app.agent_active = Some(3);
+        app.chat_phase = ChatPhase::Connecting { request_id: 3 };
+        let effects = switch_workspace(&mut app, &handle(&second));
+        assert!(effects.is_empty());
+        assert_eq!(app.project_dir, first);
+        assert_eq!(app.agent_active, Some(3));
+        assert!(app.notice_text().unwrap().contains("Wait"));
+        std::fs::remove_dir_all(&first).ok();
+        std::fs::remove_dir_all(&second).ok();
+    }
+
+    #[test]
+    fn late_workspace_results_are_dropped_and_failures_preserve_the_old_one() {
+        let dir = temp_project("late-workspace");
+        let mut app = chat_state();
+        app.pending_workspace = Some(10);
+        let effects = workspace_opened(&mut app, 9, Ok(handle(&dir)));
+        assert!(effects.is_empty(), "an older request is ignored");
+        assert_eq!(app.pending_workspace, Some(10));
+
+        let mut app = trusted_state(&dir);
+        let before = app.project_dir.clone();
+        app.pending_workspace = Some(4);
+        workspace_opened(&mut app, 4, Err(String::from("not a directory")));
+        assert_eq!(app.project_dir, before, "the previous workspace is kept");
+        assert_eq!(app.project_access, ProjectAccess::Trusted);
+        assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Error);
+
+        let effects = workspace_opened(&mut app, 4, Ok(handle(&dir)));
+        assert!(effects.is_empty(), "the request id was already consumed");
+        app.pending_workspace = Some(5);
+        let effects = workspace_opened(&mut app, 5, Ok(handle(&dir)));
+        assert!(!effects.is_empty());
+        assert_eq!(app.screen, Screen::Chat);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn picker_listing_is_sorted_and_stale_replies_are_dropped() {
+        let dir = temp_project("picker");
+        std::fs::create_dir_all(dir.join("zeta")).unwrap();
+        std::fs::create_dir_all(dir.join("alpha")).unwrap();
+        std::fs::write(dir.join("file.txt"), b"x").unwrap();
+        let mut app = chat_state();
+        open_picker(&mut app);
+        let effects = navigate_picker(&mut app, dir.clone());
+        let request_id = match &effects[0] {
+            Effect::ListDirectory { request_id, .. } => *request_id,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(app.screen, Screen::Picker);
+        // A stale listing for another request changes nothing.
+        directory_listed(&mut app, request_id + 1, dir.clone(), vec![], None);
+        assert_eq!(app.picker.as_ref().unwrap().entries.len(), 1);
+        directory_listed(
+            &mut app,
+            request_id,
+            dir.clone(),
+            vec![
+                (String::from("zeta"), true),
+                (String::from("alpha"), true),
+                (String::from("file.txt"), false),
+            ],
+            None,
+        );
+        let picker = app.picker.as_ref().unwrap();
+        let names: Vec<&str> = picker
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names.first(), Some(&".."), "parent first");
+        assert!(names.contains(&"alpha") && names.contains(&"zeta"));
+        assert!(!names.contains(&"file.txt"), "only directories are listed");
+        assert_eq!(picker.entries.last().unwrap().kind, PickerEntryKind::Action);
+        // Unreadable directories keep parent and action available.
+        directory_listed(
+            &mut app,
+            request_id,
+            dir.clone(),
+            vec![],
+            Some(String::from("denied")),
+        );
+        let picker = app.picker.as_ref().unwrap();
+        assert!(picker.error.is_some());
+        assert!(picker
+            .entries
+            .iter()
+            .any(|e| e.kind == PickerEntryKind::Parent));
+        assert!(picker
+            .entries
+            .iter()
+            .any(|e| e.kind == PickerEntryKind::Action));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn opening_a_folder_goes_through_the_engine_open() {
+        let dir = temp_project("picker-open");
+        let mut app = chat_state();
+        open_picker(&mut app);
+        let effects = open_workspace(&mut app, dir.clone());
+        match &effects[0] {
+            Effect::OpenWorkspace { request_id, path } => {
+                assert_eq!(path, &dir);
+                assert_eq!(app.pending_workspace, Some(*request_id));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Nothing is trusted or shared just by picking a folder.
+        assert_eq!(app.project_access, ProjectAccess::Untrusted);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn recent_projects_open_and_forget_without_deleting() {
+        let dir = temp_project("recent");
+        let mut app = home();
+        app.recent = Some(RecentState::loading());
+        reduce(
+            &mut app,
+            AppEvent::RecentLoaded(vec![RecentProject {
+                id: String::from("p-recent"),
+                name: String::from("demo"),
+                root: dir.to_string_lossy().into_owned(),
+                last_seen: 5,
+                available: true,
+                latest_chat: Some(String::from("Earlier chat")),
+            }]),
+        );
+        let effects = reduce(&mut app, AppEvent::Key(Key::Delete));
+        assert!(matches!(&effects[0], Effect::RemoveRecentProject { id } if id == "p-recent"));
+        assert!(dir.is_dir(), "removing a reference deletes nothing");
+        reduce(
+            &mut app,
+            AppEvent::RecentLoaded(vec![RecentProject {
+                id: String::from("p-recent"),
+                name: String::from("demo"),
+                root: dir.to_string_lossy().into_owned(),
+                last_seen: 5,
+                available: true,
+                latest_chat: None,
+            }]),
+        );
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(matches!(&effects[0], Effect::OpenWorkspace { .. }));
+        assert!(app.recent.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn list_outcome(base: &str, entries: &[(&str, bool)]) -> ToolOutcome {
+        use crate::tools::list::{ListEntry, ListEntryKind, ListResult};
+        ToolOutcome {
+            operation_id: String::from("op-list"),
+            workspace_id: String::from("p-explorer"),
+            tool: ToolKind::List,
+            status: ToolStatus::Succeeded,
+            failure: None,
+            list: Some(ListResult {
+                base: base.to_string(),
+                depth: 1,
+                entries: entries
+                    .iter()
+                    .map(|(path, is_dir)| ListEntry {
+                        path: (*path).to_string(),
+                        kind: if *is_dir {
+                            ListEntryKind::Directory
+                        } else {
+                            ListEntryKind::File
+                        },
+                        size: None,
+                    })
+                    .collect(),
+                truncated: false,
+            }),
+            read: None,
+            search: None,
+            stats: Default::default(),
+        }
+    }
+
+    fn read_outcome(path: &str) -> ToolOutcome {
+        use crate::tools::read::{DigestScope, ReadResult};
+        use crate::tools::{EvidenceRef, NumberedLine, SourceRevision};
+        ToolOutcome {
+            operation_id: String::from("op-read"),
+            workspace_id: String::from("p-explorer"),
+            tool: ToolKind::Read,
+            status: ToolStatus::Succeeded,
+            failure: None,
+            list: None,
+            read: Some(ReadResult {
+                path: path.to_string(),
+                requested: crate::tools::LineSpan::new(1, 1),
+                returned: Some(crate::tools::LineSpan::new(1, 1)),
+                lines: vec![NumberedLine {
+                    number: 1,
+                    text: String::from("fn main() {}"),
+                }],
+                total_lines: Some(1),
+                truncated: false,
+                long_lines_truncated: 0,
+                bytes_returned: 12,
+                digest: String::from("abc123"),
+                digest_scope: DigestScope::WholeFile,
+                evidence: EvidenceRef {
+                    path: path.to_string(),
+                    digest: Some(String::from("abc123")),
+                    span: Some(crate::tools::LineSpan::new(1, 1)),
+                    complete: true,
+                },
+                revision: SourceRevision::new(12, None),
+            }),
+            search: None,
+            stats: Default::default(),
+        }
+    }
+
+    #[test]
+    fn explorer_lists_lazily_and_previews_through_the_tool_pipeline() {
+        let dir = temp_project("explorer");
+        let mut app = trusted_state(&dir);
+        let effects = explorer_ensure_root(&mut app);
+        let (request_id, purpose) = match &effects[0] {
+            Effect::RunTool {
+                request_id,
+                purpose,
+                ..
+            } => (*request_id, purpose.clone()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            purpose,
+            ToolPurpose::Explorer {
+                path: String::from(".")
+            }
+        );
+        // Nothing is loaded until the listing returns.
+        assert!(explorer_rows(&app.explorer).is_empty());
+        let outcome = list_outcome("", &[("src", true), ("README.md", false)]);
+        tool_finished(&mut app, request_id, &outcome);
+        let rows = explorer_rows(&app.explorer);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].is_dir, "directories first");
+        assert_eq!(rows[0].name, "src");
+        // Expanding a directory issues exactly one lazy listing.
+        app.explorer.selected = 0;
+        let effects = explorer_activate(&mut app);
+        let (request_id, purpose) = match &effects[0] {
+            Effect::RunTool {
+                request_id,
+                purpose,
+                ..
+            } => (*request_id, purpose.clone()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            purpose,
+            ToolPurpose::Explorer {
+                path: String::from("src")
+            }
+        );
+        tool_finished(
+            &mut app,
+            request_id,
+            &list_outcome("src", &[("src/main.rs", false)]),
+        );
+        let rows = explorer_rows(&app.explorer);
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].expanded);
+        assert_eq!(rows[1].name, "main.rs");
+        // A file opens a bounded preview request, and its result goes to the panel.
+        app.explorer.selected = 1;
+        let effects = explorer_activate(&mut app);
+        let request_id = match &effects[0] {
+            Effect::RunTool {
+                request_id,
+                purpose: ToolPurpose::Preview,
+                ..
+            } => *request_id,
+            other => panic!("{other:?}"),
+        };
+        tool_finished(&mut app, request_id, &read_outcome("src/main.rs"));
+        let panel = app.tool_output.as_ref().expect("preview panel");
+        assert!(panel.title.contains("preview"));
+        assert!(panel.lines.iter().any(|line| line.contains("fn main()")));
+    }
+
+    #[test]
+    fn explorer_requires_trust_and_resets_on_workspace_switch() {
+        let dir = temp_project("explorer-trust");
+        let mut app = trusted_state(&dir);
+        app.project_access = ProjectAccess::Untrusted;
+        let effects = explorer_ensure_root(&mut app);
+        assert!(effects.is_empty());
+        assert!(app.notice_text().unwrap().contains("not authorized"));
+        let second = temp_project("explorer-switch");
+        app.project_access = ProjectAccess::Trusted;
+        app.explorer.listings.insert(String::from("."), Vec::new());
+        switch_workspace(&mut app, &handle(&second));
+        assert!(app.explorer.listings.is_empty(), "no stale tree survives");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&second).ok();
+    }
+
+    #[test]
+    fn a_stored_credential_does_not_skip_the_workspace_home() {
+        let mut app = AppState::new(true, 100, 30);
+        app.connection = ConnectionView::stored();
+        assert_eq!(app.screen, Screen::Home);
+        // Ctrl+O is the workspace shortcut in chat and on home.
+        let effects = reduce(&mut app, AppEvent::Key(Key::CtrlO));
+        assert!(matches!(effects[0], Effect::ListDirectory { .. }));
+        assert_eq!(app.screen, Screen::Picker);
     }
 
     // ---- Reliability regressions from live testing ----

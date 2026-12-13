@@ -183,6 +183,64 @@ impl<'a> AuthorizedProject<'a> {
     }
 }
 
+/// A workspace validated and ready to be used by a client, with its current
+/// Git branch when it has one. Opening a handle changes no process-wide state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceHandle {
+    pub workspace: ProjectWorkspace,
+    pub branch: Option<String>,
+}
+
+impl WorkspaceHandle {
+    pub fn open(path: &Path) -> Result<Self, ProjectError> {
+        let workspace = ProjectWorkspace::open(path)?;
+        let branch = git_branch(&workspace.root);
+        Ok(Self { workspace, branch })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.workspace.root
+    }
+
+    pub fn id(&self) -> &str {
+        self.workspace.id()
+    }
+
+    /// Whether two handles name the same workspace identity.
+    pub fn same_workspace(&self, other: &Self) -> bool {
+        self.workspace.id() == other.workspace.id()
+    }
+}
+
+/// Current Git branch of a checkout; a local read of `git`, never network.
+pub fn git_branch(root: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    if name.is_empty() || name == "HEAD" {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// A command-line argument that names a directory rather than a subcommand.
+/// Subcommands always win; `--project` disambiguates a folder that shares a
+/// subcommand's name.
+pub fn looks_like_project_path(argument: &str) -> bool {
+    argument == "."
+        || argument == ".."
+        || argument.contains('/')
+        || argument.contains('\\')
+        || Path::new(argument).is_dir()
+}
+
 /// A location too broad to authorize automatically.
 ///
 /// The check is intentionally conservative: a project is a subdirectory of
@@ -698,5 +756,36 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(relative_display(Path::new(r"a\b.txt")), "a/b.txt");
         }
+    }
+
+    #[test]
+    fn path_arguments_are_distinguished_from_subcommands() {
+        assert!(looks_like_project_path("."));
+        assert!(looks_like_project_path(".."));
+        assert!(looks_like_project_path(r"D:\Projects\Website"));
+        assert!(looks_like_project_path("crates/recall"));
+        assert!(!looks_like_project_path("demo"));
+        assert!(!looks_like_project_path("project"));
+        let dir = temp_dir("looks-like");
+        assert!(
+            looks_like_project_path(&dir.to_string_lossy()),
+            "an existing directory"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workspace_handles_are_stable_and_comparable() {
+        let dir = temp_dir("handle");
+        let first = WorkspaceHandle::open(&dir).unwrap();
+        let second = WorkspaceHandle::open(&dir).unwrap();
+        assert!(first.same_workspace(&second));
+        assert_eq!(first.id(), second.id());
+        assert_eq!(first.root(), second.root());
+        let other = temp_dir("handle-other");
+        let third = WorkspaceHandle::open(&other).unwrap();
+        assert!(!first.same_workspace(&third));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&other).ok();
     }
 }
