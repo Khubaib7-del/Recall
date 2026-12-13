@@ -48,12 +48,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// ordinary programs working on every platform while nothing sensitive is
 /// leaked by accident. Anything a program genuinely needs is set explicitly
 /// on its [`ProcessSpec`].
-pub const ENV_ALLOWLIST: [&str; 15] = [
+///
+/// Besides the shell, locale and temporary-directory variables, the list
+/// carries the ordinary Windows installation layout (`SystemDrive`,
+/// `ProgramData`, `ProgramFiles`, ...). Toolchains use them to discover
+/// themselves: rustc's MSVC support finds Visual Studio and the Windows SDK
+/// through the instance data under `%ProgramData%`, so without it a perfectly
+/// installed linker is reported as missing. These variables describe where
+/// software is installed; they are not credentials and contain no secrets.
+pub const ENV_ALLOWLIST: [&str; 20] = [
     "PATH",
     "Path",
     "PATHEXT",
     "SYSTEMROOT",
     "SystemRoot",
+    "SystemDrive",
     "WINDIR",
     "COMSPEC",
     "TEMP",
@@ -61,6 +70,10 @@ pub const ENV_ALLOWLIST: [&str; 15] = [
     "TMPDIR",
     "HOME",
     "USERPROFILE",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
     "LANG",
     "LC_ALL",
     "TZ",
@@ -346,17 +359,18 @@ impl std::fmt::Display for ProcessSpec {
     }
 }
 
+/// A portable environment variable name.
+///
+/// The operating systems forbid exactly `=` and NUL in a name (a leading `=`
+/// marks Windows drive-current-directory entries, which are never passed
+/// explicitly). Control characters are refused defensively. Names such as
+/// `ProgramFiles(x86)` are ordinary on Windows and must not be rejected.
 fn valid_env_name(name: &str) -> bool {
     !name.is_empty()
+        && !name.starts_with('=')
         && !name.contains('=')
         && !name.contains('\0')
-        && name
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || character == '_')
-        && !name
-            .chars()
-            .next()
-            .is_some_and(|first| first.is_ascii_digit())
+        && !name.chars().any(char::is_control)
 }
 
 /// A disposable, authorized working tree for one verification program.
@@ -875,8 +889,13 @@ mod tests {
         }
         assert!(!valid_env_name(""));
         assert!(!valid_env_name("A=B"));
-        assert!(!valid_env_name("1A"));
-        assert!(!valid_env_name("A B"));
+        assert!(!valid_env_name("=C:"));
+        assert!(!valid_env_name("A\0B"));
+        assert!(!valid_env_name("A\nB"));
+        // Windows-style names are legitimate; the old alnum-only rule
+        // rejected the very variable that toolchain discovery needs.
+        assert!(valid_env_name("ProgramFiles(x86)"));
+        assert!(valid_env_name("1_RECALL"));
     }
 
     #[test]
