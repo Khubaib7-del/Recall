@@ -5,6 +5,7 @@
 //! loop, long-context comparison and durable operation recovery. Interactive
 //! and cross-platform surfaces build on these modules.
 
+pub mod agent;
 pub mod arms;
 pub mod async_transport;
 pub mod atlas;
