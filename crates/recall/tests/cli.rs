@@ -36,7 +36,12 @@ fn version_is_reported() {
     let output = run(&["--version"]);
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).expect("utf-8 output");
-    assert!(stdout.starts_with("recall "));
+    // The workspace version is the single source of truth; the binary must
+    // report exactly it, and the command name stays `recall`.
+    assert_eq!(
+        stdout.trim(),
+        format!("recall {}", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]
