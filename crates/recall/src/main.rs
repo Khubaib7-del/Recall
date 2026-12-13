@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const USAGE: &str =
-    "usage: recall [tui|chat|demo|decide|run|replay|compare|journal|support|--version]
+    "usage: recall [tui|chat|demo|decide|run|replay|compare|journal|project|support|--version]
 
   (no arguments)              interactive session on a terminal; demo when piped
   chat                        interactive SubQ conversation (same as bare invocation)
@@ -29,6 +29,12 @@ const USAGE: &str =
   replay <run-id>             print a saved run record (no network)
   compare [--offline]         three-arm comparison, saved under runs/
   journal                     recovery demo: crash, reopen, recover once
+  project list [path] [--root DIR] [--depth N]
+                              list project files (offline, read-only)
+  project read <path> [start end] [--root DIR]
+                              read a file or line range (offline)
+  project search <query> [--regex] [-i] [--glob G] [--context N] [--root DIR]
+                              search project text (offline)
   support                     print the platform support matrix";
 
 fn main() -> ExitCode {
@@ -51,6 +57,7 @@ fn main() -> ExitCode {
         Some("replay") => replay(&args[1..]),
         Some("compare") => compare(),
         Some("journal") => journal_demo(),
+        Some("project") => project(&args[1..]),
         Some("support") => support(),
         Some("--version") | Some("-V") => {
             println!("recall {}", env!("CARGO_PKG_VERSION"));
@@ -61,6 +68,195 @@ fn main() -> ExitCode {
             eprintln!("{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+/// Scriptable project inspection. Naming an explicit `--root` is the
+/// authorization for a command-line invocation; broad locations stay refused.
+fn project(args: &[String]) -> ExitCode {
+    use recall::project::{ProjectAccess, ProjectWorkspace};
+    use recall::tools::{
+        new_operation_id, AuthorizedScope, Cancellation, ListArgs, ReadArgs, SearchArgs, ToolKind,
+        ToolLimits, ToolRequest,
+    };
+
+    let mut root: Option<std::path::PathBuf> = None;
+    let mut depth: Option<usize> = None;
+    let mut regex = false;
+    let mut case_insensitive = false;
+    let mut globs: Vec<String> = Vec::new();
+    let mut context = 2usize;
+    let mut positional: Vec<String> = Vec::new();
+    let mut index = 0;
+    let take_value = |index: &mut usize, name: &str| -> Option<String> {
+        let value = args.get(*index + 1).cloned();
+        if value.is_none() {
+            eprintln!("{name} needs a value");
+        }
+        *index += 2;
+        value
+    };
+    while index < args.len() {
+        match args[index].as_str() {
+            "--root" => match take_value(&mut index, "--root") {
+                Some(value) => root = Some(std::path::PathBuf::from(value)),
+                None => return ExitCode::from(2),
+            },
+            "--depth" => match take_value(&mut index, "--depth") {
+                Some(value) => match value.parse::<usize>() {
+                    Ok(parsed) if parsed >= 1 => depth = Some(parsed),
+                    _ => {
+                        eprintln!("--depth must be a positive integer");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => return ExitCode::from(2),
+            },
+            "--glob" => match take_value(&mut index, "--glob") {
+                Some(value) => globs.push(value),
+                None => return ExitCode::from(2),
+            },
+            "--context" => match take_value(&mut index, "--context") {
+                Some(value) => match value.parse::<usize>() {
+                    Ok(parsed) => context = parsed,
+                    Err(_) => {
+                        eprintln!("--context must be a number");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => return ExitCode::from(2),
+            },
+            "--regex" => {
+                regex = true;
+                index += 1;
+            }
+            "-i" | "--ignore-case" => {
+                case_insensitive = true;
+                index += 1;
+            }
+            other if other.starts_with("--") => {
+                eprintln!("project: unknown option {other:?}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+            other => {
+                positional.push(other.to_string());
+                index += 1;
+            }
+        }
+    }
+    let Some(action) = positional.first().cloned() else {
+        eprintln!("project requires an action: list, read or search\n{USAGE}");
+        return ExitCode::from(2);
+    };
+
+    let root = root.unwrap_or_else(|| {
+        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+    });
+    let workspace = match ProjectWorkspace::open(&root) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            eprintln!("project: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let authorized = match workspace.authorize(ProjectAccess::Trusted) {
+        Ok(authorized) => authorized,
+        Err(error) => {
+            eprintln!("project: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let scope = match AuthorizedScope::open(&authorized) {
+        Ok(scope) => scope,
+        Err(failure) => {
+            eprintln!("project: {failure}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cancel = Cancellation::new();
+    let _ = ctrlc::set_handler({
+        let token = cancel.clone();
+        move || token.cancel()
+    });
+
+    let request = match action.as_str() {
+        "list" => ToolRequest::list(
+            new_operation_id(ToolKind::List),
+            ListArgs {
+                path: positional.get(1).cloned(),
+                depth,
+            },
+            ToolLimits::listing(),
+        ),
+        "read" => {
+            let Some(path) = positional.get(1).cloned() else {
+                eprintln!("project read requires a path\n{USAGE}");
+                return ExitCode::from(2);
+            };
+            let (start, end) = match (positional.get(2), positional.get(3)) {
+                (None, None) => (None, None),
+                (Some(start), Some(end)) => match (start.parse::<usize>(), end.parse::<usize>()) {
+                    (Ok(start), Ok(end)) => (Some(start), Some(end)),
+                    _ => {
+                        eprintln!("line numbers must be positive integers");
+                        return ExitCode::from(2);
+                    }
+                },
+                _ => {
+                    eprintln!("project read takes a path and optionally start and end lines");
+                    return ExitCode::from(2);
+                }
+            };
+            ToolRequest::read(
+                new_operation_id(ToolKind::Read),
+                ReadArgs {
+                    path,
+                    start_line: start,
+                    end_line: end,
+                },
+                ToolLimits::reading(),
+            )
+        }
+        "search" => {
+            let query = positional[1..].join(" ");
+            if query.trim().is_empty() {
+                eprintln!("project search requires a query\n{USAGE}");
+                return ExitCode::from(2);
+            }
+            ToolRequest::search(
+                new_operation_id(ToolKind::Search),
+                SearchArgs {
+                    query,
+                    regex,
+                    case_insensitive,
+                    path: None,
+                    globs,
+                    context_lines: context,
+                },
+                ToolLimits::search(),
+            )
+        }
+        other => {
+            eprintln!("project: unknown action {other:?}; use list, read or search\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    println!(
+        "workspace {} · {} · {}",
+        workspace.name(),
+        workspace.kind.label(),
+        workspace.id()
+    );
+    let outcome = request.execute(&scope, &cancel);
+    println!("{}", outcome.summary());
+    for line in outcome.detail_lines() {
+        println!("{line}");
+    }
+    if outcome.status.is_success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
