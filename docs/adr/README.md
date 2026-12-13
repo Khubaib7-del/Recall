@@ -20,3 +20,5 @@ not rewritten later: a superseding decision gets a new number.
 | [0012](0012-conversation-lifecycle-and-notifications.md) | Conversation lifecycle, notifications and sidebar interaction | Accepted |
 | [0013](0013-project-workspace-and-filesystem-authorization.md) | Project workspace, filesystem authorization and read-only tool contracts | Accepted |
 | [0014](0014-agent-runtime-and-provider-data-authorization.md) | Agent runtime, provider decision protocol and provider-data authorization | Accepted |
+| [0015](0015-workspace-home-and-navigation.md) | Workspace home, switching and navigation | Accepted |
+| [0016](0016-agent-run-telemetry-and-consent.md) | Request-owned transcripts, run telemetry and consent presentation | Accepted |

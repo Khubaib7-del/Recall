@@ -50,6 +50,7 @@ Statuses are explicit: **implemented** (in the code, tested), **experimental** (
 | Offline evidence tooling | Implemented | Fixture demo, decision requests, bounded edit loop, three-arm comparison, durable journal |
 | Project tools (list/search/read) | Implemented | Read-only, capability-scoped filesystem access after explicit trust; runs fully offline |
 | Model-driven project Q&A | Implemented (offline-verified) | The engine agent loop decides which read-only tools to run, with separate consent before any project content goes to a provider; no live run is published |
+| Workspace management | Implemented | Workspace home, in-session project switching, folder picker, recent projects, account screen, Files explorer |
 | Live model evidence | Experimental | Needs your own `SUBQ_API_KEY`; no live receipt is published |
 | Real code editing and verification | Planned | The edit loop runs on an in-memory fixture today |
 | Sandboxing, Atlas graph memory, skills, MCP, routing, desktop | Planned | See the [roadmap](docs/ROADMAP.md) |
@@ -90,7 +91,11 @@ cargo run --locked --bin recall --
 ## Quickstart
 
 ```sh
-recall               # workspace-first: the TUI on a terminal, demo output when piped
+recall               # workspace home (or your startup preference)
+recall .             # open this folder
+recall D:\Projects\Website
+recall --home        # force the workspace home
+recall --resume      # open the workspace and resume its latest conversation
 recall tui           # force the full-screen workspace
 recall chat --plain  # line-based REPL
 recall demo          # offline fixture report, no network
@@ -98,7 +103,7 @@ recall project list  # list files of the project in the current directory
 recall support       # platform support matrix
 ```
 
-On first launch the welcome screen offers **Connect SubQ**, **Explore offline demo** and **Quit**. Once a credential exists, `recall` opens the workspace directly.
+The workspace home offers Continue in current folder, Open folder, Recent projects, New conversation, Resume conversation, Manage connection, Settings, Help, Offline demo and Quit. A saved credential is reused silently; broad locations (home, drive root, system directories) disable workspace actions and explain why. Nothing calls a model at startup.
 
 ## Authentication and model configuration
 
@@ -113,6 +118,12 @@ On first launch the welcome screen offers **Connect SubQ**, **Explore offline de
 
 `recall` / `recall tui` open the workspace: header with project and branch, streaming conversation, composer, and a collapsible sidebar.
 
+- **Workspace home** - the default surface after the launch reveal: current folder, connection state, and every workspace action (continue, open folder, recent projects, new/resume conversation, connection, settings, help, offline demo, quit). Broad locations disable workspace actions with an explanation.
+- **Workspace switching** - open another folder without restarting. Identity, conversations, drafts, tool output, evidence, local trust and provider sharing reset; credentials and settings survive. Switching waits for an active operation.
+- **Folder picker** - terminal-native browsing with an editable path, parent navigation, Windows drives, keyboard and mouse, Unicode paths and friendly errors. Selecting a folder grants no trust.
+- **Recent projects** - from the existing project registry, with availability and the latest conversation. Removing an entry deletes nothing.
+- **Account** - `/account`: provider, model, verification state, credential storage, and the existing connect/replace/temporary/sign-out flows.
+- **Files explorer** - the sidebar's Files view: a lazy project tree over the authorized scope with bounded previews in the read-only panel.
 - **Sidebar** - docked on wide terminals, an opaque overlay drawer on narrow ones. Date-grouped conversations with search, resume, rename, delete-with-confirmation, its own bounded scrolling, and mouse hover/click. `Ctrl+B` toggles it.
 - **Sessions** - saved locally per workspace identity (the normalized Git root), so two projects with the same folder name never share history. `/new` starts a clean conversation; the previous one is detached, never appended to.
 - **Markdown** - headings, lists, tables, quotes, links and fenced code with syntax highlighting; code blocks copy by clicking their header or with `/copy`.
@@ -120,7 +131,7 @@ On first launch the welcome screen offers **Connect SubQ**, **Explore offline de
 - **Notifications** - one row above the composer: success/info expire after 3 seconds, warnings and errors stay until `Esc`.
 - **Preferences** - `/settings` toggles history storage (local SQLite or session-only) and reduced motion. Choices persist in `preferences.conf`; an environment variable overrides them on launch.
 - **Project tools** - `/project` shows the workspace and its access state; `/project trust` authorizes read-only inspection for the session. `/files`, `/search-code <query>` and `/read <path> [start end]` run fully offline and show results in a scrollable panel. Tool output never enters the conversation, history or model context, and no provider request is made. `/search` still searches conversations.
-- **Agent questions** - once a project is trusted, an ordinary question about it runs through the engine agent loop: the model chooses read-only tools, the host enforces scope, exclusions and budgets, and the answer cites host-assigned evidence ids like `[E1]`. Before any project content is sent to the provider, a separate approval prompt names the workspace, provider and host; allow once, allow for the session or deny. `/project share off` revokes consent immediately, `/evidence` shows the last run's references. Activity lines are real events only and are never persisted.
+- **Agent questions** - once a project is trusted, an ordinary question about it runs through the engine agent loop: the model chooses read-only tools, the host enforces scope, exclusions and budgets, and the answer cites host-assigned evidence ids like `[E1]`. Before any project content is sent to the provider, a separate approval prompt names the workspace, provider and host; allow once, allow for the session or deny. `/project share off` revokes consent immediately, `/evidence` shows the last run's references. Activity lines are real events only and are never persisted; the run reports measured duration, provider/tool/approval time and cumulative token usage.
 
 Environment variables:
 
@@ -128,6 +139,7 @@ Environment variables:
 |---|---|
 | `SUBQ_API_KEY` | Provider key for automation (prefer the credential store interactively) |
 | `RECALL_HISTORY` | `off`, `0` or `false` forces session-only history |
+| `RECALL_STARTUP` | `home` (default), `current` or `previous` - where the workspace opens |
 | `RECALL_REDUCED_MOTION` | `1` or `true` disables animation |
 | `RECALL_THEME` | `graphite` (default), `limited` (16 colors) or `mono` |
 | `RECALL_GRAPHICS` | `auto`, `truecolor`, `limited`, `mono` or `none` for the silk mark |
@@ -140,7 +152,9 @@ CLI:
 
 | Command | Purpose |
 |---|---|
-| `recall`, `recall tui` | Interactive terminal workspace |
+| `recall`, `recall tui` | Workspace home / full-screen workspace |
+| `recall .`, `recall <path>`, `recall --project <path>` | Open a project directly |
+| `recall --home`, `recall --resume` | Force the home screen / resume the latest conversation |
 | `recall chat [--plain]` | Same session; `--plain` keeps the line REPL |
 | `recall demo` | Offline fixture report |
 | `recall decide --case A\|B\|C [--offline\|--dry-run\|--live]` | One decision request |
@@ -153,12 +167,12 @@ CLI:
 | `recall project search <query> [--regex] [-i] [--glob G] [--context N] [--root DIR]` | Search project text |
 | `recall support` | Platform support matrix |
 
-Slash commands in the workspace: `/project [trust|untrust|share ...]` `/files [path] [--depth N]` `/search-code <query> [--regex] [-i] [--glob G] [--path P] [--context N]` `/read <path> [start end]` `/evidence` `/new` `/clear` `/chats` `/resume` `/search` `/rename` `/history` `/settings` `/copy [n]` `/legacy` `/status` `/login` `/logout` `/demo` `/help` `/quit` (alias `/exit`).
+Slash commands in the workspace: `/home` `/open` `/projects` `/explorer` `/account` `/project [trust|untrust|share ...]` `/files [path] [--depth N]` `/search-code <query> [--regex] [-i] [--glob G] [--path P] [--context N]` `/read <path> [start end]` `/evidence` `/new` `/clear` `/chats` `/resume` `/search` `/rename` `/history` `/settings` `/copy [n]` `/legacy` `/status` `/login` `/logout` `/demo` `/help` `/quit` (alias `/exit`).
 
 Keyboard:
 
 - **Composer** - `Enter` send, `Alt+Enter` / `Shift+Enter` newline, `Ctrl+V` paste, `Ctrl+X` cut, `Ctrl+Z` undo, `Ctrl+Y` redo, `Ctrl+A` select all, `Shift+arrows` select, `Ctrl+arrows` words, `Ctrl+Home/End` draft boundaries.
-- **Workspace** - `Ctrl+K` command palette, `Ctrl+N` new chat, `Ctrl+B` sidebar, `PgUp/PgDn` scroll, `Ctrl+L` jump to latest, `Esc` cancel or close, `Ctrl+C` copy selection, else cancel, else quit with an empty draft.
+- **Workspace** - `Ctrl+K` command palette, `Ctrl+O` open folder, `Ctrl+N` new chat, `Ctrl+B` sidebar, `PgUp/PgDn` scroll, `Ctrl+L` jump to latest, `Esc` cancel or close, `Ctrl+C` copy selection, else cancel, else quit with an empty draft.
 - **Sidebar** - `Up/Down` (`k`/`j`), `Enter` open, `r`/`F2` rename, `d`/`Delete` delete, `n` new chat, `/` or `Ctrl+F` search, `Esc` close.
 - **Mouse** - wheel routes by pointer position (sidebar, composer or transcript); clicks open sidebar rows, the New chat entry, palette rows and code headers; the composer supports click, drag and double-click.
 
@@ -191,7 +205,7 @@ flowchart TB
 
 How it is built today:
 
-- **Implemented** - terminal workspace, SQLite session history, SubQ chat adapter with streaming and cancellation, credential handling, the offline evidence pipeline, read-only project tools, the provider-neutral agent runtime.
+- **Implemented** - terminal workspace, workspace home and switching, SQLite session history, SubQ chat adapter with streaming and cancellation, credential handling, the offline evidence pipeline, read-only project tools, the provider-neutral agent runtime.
 - **Experimental** - live provider use (needs a key; unverified in public evidence), the bounded edit loop on in-memory fixtures, the scripted three-arm comparison, live model-driven project answers.
 - **Planned** - compiler- and test-verified edits on real code, sandboxed workers, Atlas graph memory, skills and MCP, model routing, the desktop client.
 

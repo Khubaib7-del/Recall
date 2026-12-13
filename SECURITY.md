@@ -77,6 +77,16 @@ the owner approved. Treat a workspace as data you are willing to share before
 approving, and report any case where excluded content, credentials or content
 from outside the workspace reaches an outgoing request.
 
+### Workspace references and navigation
+
+Recent projects keep only the workspace identity, display name, root and last-seen time in the local
+history database - never credentials or authorization grants. Removing a
+reference deletes nothing on disk. The folder picker browses the local
+filesystem for the user; it grants no project trust or provider consent, and
+its listings never enter model context. Switching workspaces resets local trust
+and provider sharing, so content from one project cannot reach a run in
+another.
+
 ## Handling secrets
 
 Never include API keys, tokens or personal data in an issue, pull request,

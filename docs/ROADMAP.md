@@ -71,8 +71,8 @@ system must pass privacy and consent gates first and can never override
 permissions, sandboxing, credential boundaries or user approval.
 ## Near-term order
 
-1. Model-driven tool loop over the trusted project tools (PR #24).
-2. Edit and verify on real code: real compiler and test runner, owner-applied diff.
+1. Workspace management and agent run telemetry (PR #25, in review).
+2. Edit and verify on real code: real compiler and test runner, owner-applied diff (PR #26).
 3. Competition evidence: the same loop with matched context arms and a replay.
 4. Memory, recovery and sandboxing slices pulled forward as capacity allows.
 
