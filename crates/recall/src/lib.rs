@@ -19,6 +19,7 @@ pub mod grader;
 pub mod harness;
 pub mod journal;
 pub mod platform;
+pub mod process_runtime;
 pub mod project;
 pub mod provider;
 pub mod run;
