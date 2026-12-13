@@ -210,7 +210,7 @@ pub fn project_identity(path: &std::path::Path) -> ProjectIdentity {
 }
 
 /// Git checkout root for `path`, if any (a local read of `git`).
-fn git_toplevel(path: &std::path::Path) -> Option<std::path::PathBuf> {
+pub(crate) fn git_toplevel(path: &std::path::Path) -> Option<std::path::PathBuf> {
     let output = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(path)

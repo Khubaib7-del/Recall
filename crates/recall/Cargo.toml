@@ -30,5 +30,8 @@ pulldown-cmark = "0.13"
 arboard = "3"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
+cap-std = "3"
+ignore = "0.4"
+regex = "1"
 
 [dev-dependencies]

@@ -8,8 +8,9 @@ testable and useful.
 
 ## Where we are
 
-`v0.1.0-alpha.1` is the first preview: offline foundations and the interactive
-terminal workspace are merged; live provider evidence is not yet published.
+`v0.2.0-alpha.1` is the current preview: offline foundations, the interactive
+terminal workspace and the read-only project tools are merged or in review;
+live provider evidence is not yet published.
 
 | # | Milestone | Status | Exit condition |
 |---|---|---|---|
@@ -19,7 +20,7 @@ terminal workspace are merged; live provider evidence is not yet published.
 | 3 | Bounded edit loop | Done (live pending) | A/B different tested diffs; C asks; repair path tested |
 | 4 | Long-context comparison | Done (live pending) | Three matched arms, tie detection, ablation |
 | 5 | Interactive session and sign-in | Done (live pending) | Chat with saved or session-only credentials; no prompt when redirected |
-| 6 | Project tools | Planned | List, search and read tools in a trusted project |
+| 6 | Project tools | Done (offline, read-only) | List, search and read tools in a trusted project |
 | 7 | Edit and verify on real code | Planned | Compiler and real tests on a disposable copy; owner applies the diff |
 | 8 | Memory and recovery | Planned | Rename and exception survive restart; stale rules revalidate |
 | 9 | Production execution and sandboxing | Planned | Disconnected client, killed worker, forbidden access, unknown outcome |
@@ -70,7 +71,7 @@ system must pass privacy and consent gates first and can never override
 permissions, sandboxing, credential boundaries or user approval.
 ## Near-term order
 
-1. Project tools: scoped list, search and read on a trusted project.
+1. Model-driven tool loop over the trusted project tools (PR #24).
 2. Edit and verify on real code: real compiler and test runner, owner-applied diff.
 3. Competition evidence: the same loop with matched context arms and a replay.
 4. Memory, recovery and sandboxing slices pulled forward as capacity allows.

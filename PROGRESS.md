@@ -3,6 +3,15 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-13 · Project-aware workspace and filesystem tools (PR #23)
+
+- **Status:** PR open for owner review on `feat/project-workspace-tools`.
+- **Done:** `project::ProjectWorkspace` discovers the project root (Git checkout root from nested directories, otherwise the directory) and reuses the existing normalized identity; broad locations (drive root, home, user profile, temp root, system directories) are refused. Access is explicit and session-scoped (`/project trust`); tools accept only an authorized project. `tools/` adds typed contracts (`ToolRequest`, `ToolOutcome`, `ToolLimits`, `ToolFailure`, `ToolStats`, evidence refs) and bounded list, search and read implementations over one `cap_std::fs::Dir` capability handle. Path validation rejects absolute/prefix/UNC/device paths, `..` and Windows stream components; resolution and open-time enforcement are handle-relative. An exclusion policy covers VCS internals, build/dependency output, credential stores, `.env` files, keys, Recall runtime data and internal research. TUI commands `/project`, `/files`, `/search-code`, `/read` render in an opaque scrollable panel with cancellation (Esc/Ctrl+C), stale-result rejection and no model request; `/search` keeps its conversation meaning. CLI `recall project list|read|search` is scriptable and offline. ADR 0013; README, ARCHITECTURE, ROADMAP, SECURITY updated.
+- **Evidence:** fmt clean; Clippy `-D warnings` clean; 515 tests pass locally (467 unit, 16 transport, 7 CLI, 14 pipeline, 11 project-tool integration). Real temporary trees cover Git and non-Git discovery, nested dirs, same-named isolation, Unicode and space names, Windows separators, CRLF/LF, long lines, binary and non-UTF-8, ignore rules, exclusions, traversal, symlink/junction behavior, permission denial (Unix), cancellation, deadlines, limits, determinism, stale-source detection and workspace immutability. TUI renders are TestBackend at 61x19, 80x24, 100x30 and 140x40; no real-terminal recording here.
+- **Measured (release build, Windows 11, rustc 1.100.1):** on this repository (100 files searched, 1.4 MiB scanned) list 11 ms and search 42 ms; a bounded read 0-1 ms; process start 18 ms. On a synthetic 2,000-file / 11.8 MiB tree: list 102 ms (2,000 entries, truncated at the default cap) and a full no-match search 371-380 ms. Cancellation latency measured from `cancel()` to a stopped search: 0.35 ms (20 MB fixture). No benchmark claims beyond these fixtures.
+- **Known limitations:** read-only scoping is not a process sandbox; a blocking OS call in progress is not hard-cancelled; trust lasts one session; search evidence carries a revision, not a content digest (a later read provides it).
+- **Next:** PR #24 - the model-driven agent execution loop over these trusted tools.
+
 ## 2026-12-13 · Professional README, documentation and public presentation (PR #21)
 
 - **Status:** PR open for owner review on `docs/professional-readme`.

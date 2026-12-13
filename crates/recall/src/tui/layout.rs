@@ -490,6 +490,25 @@ pub fn autocomplete_rect(width: u16, height: u16, composer_lines: u16, rows: u16
         height: box_height,
     }
 }
+
+/// Output panel: an opaque, bordered overlay inset from the conversation
+/// column so the workspace stays visible around it.
+pub fn output_rect(conversation: Rect) -> Rect {
+    let margin_x = 2u16.min(conversation.width.saturating_sub(20) / 2);
+    let margin_y = 1u16.min(conversation.height.saturating_sub(5) / 2);
+    Rect {
+        x: conversation.x + margin_x,
+        y: conversation.y + margin_y,
+        width: conversation.width.saturating_sub(margin_x * 2).max(1),
+        height: conversation.height.saturating_sub(margin_y * 2).max(1),
+    }
+}
+
+/// Content rows inside the output panel's border.
+pub fn output_inner_rows(conversation: Rect) -> usize {
+    output_rect(conversation).height.saturating_sub(2) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

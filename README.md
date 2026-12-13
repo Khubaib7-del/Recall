@@ -48,8 +48,9 @@ Statuses are explicit: **implemented** (in the code, tested), **experimental** (
 | Cancellable async transport | Implemented | Per-request cancellation, explicit timeouts, bounded queues |
 | Credential storage | Implemented | OS credential store or session-only; no plaintext fallback |
 | Offline evidence tooling | Implemented | Fixture demo, decision requests, bounded edit loop, three-arm comparison, durable journal |
+| Project tools (list/search/read) | Implemented | Read-only, capability-scoped filesystem access after explicit trust; runs fully offline |
 | Live model evidence | Experimental | Needs your own `SUBQ_API_KEY`; no live receipt is published |
-| Real code editing and project tools | Planned | The edit loop runs on an in-memory fixture today |
+| Real code editing and verification | Planned | The edit loop runs on an in-memory fixture today |
 | Sandboxing, Atlas graph memory, skills, MCP, routing, desktop | Planned | See the [roadmap](docs/ROADMAP.md) |
 
 ## Installation
@@ -92,6 +93,7 @@ recall               # workspace-first: the TUI on a terminal, demo output when 
 recall tui           # force the full-screen workspace
 recall chat --plain  # line-based REPL
 recall demo          # offline fixture report, no network
+recall project list  # list files of the project in the current directory
 recall support       # platform support matrix
 ```
 
@@ -116,6 +118,7 @@ On first launch the welcome screen offers **Connect SubQ**, **Explore offline de
 - **Streaming** - replies stream in; `Esc` cancels the request and the partial answer is marked cancelled and excluded from later context.
 - **Notifications** - one row above the composer: success/info expire after 3 seconds, warnings and errors stay until `Esc`.
 - **Preferences** - `/settings` toggles history storage (local SQLite or session-only) and reduced motion. Choices persist in `preferences.conf`; an environment variable overrides them on launch.
+- **Project tools** - `/project` shows the workspace and its access state; `/project trust` authorizes read-only inspection for the session. `/files`, `/search-code <query>` and `/read <path> [start end]` run fully offline and show results in a scrollable panel. Tool output never enters the conversation, history or model context, and no provider request is made. `/search` still searches conversations.
 
 Environment variables:
 
@@ -143,9 +146,12 @@ CLI:
 | `recall replay <run-id>` | Print a saved run record |
 | `recall compare [--offline]` | Three-arm context comparison |
 | `recall journal` | Crash/recover demonstration |
+| `recall project list [path] [--root DIR] [--depth N]` | List project files (offline, read-only) |
+| `recall project read <path> [start end] [--root DIR]` | Read a file or line range |
+| `recall project search <query> [--regex] [-i] [--glob G] [--context N] [--root DIR]` | Search project text |
 | `recall support` | Platform support matrix |
 
-Slash commands in the workspace: `/new` `/clear` `/chats` `/resume` `/search` `/rename` `/history` `/settings` `/copy [n]` `/legacy` `/status` `/login` `/logout` `/demo` `/help` `/quit` (alias `/exit`).
+Slash commands in the workspace: `/project [trust|untrust]` `/files [path] [--depth N]` `/search-code <query> [--regex] [-i] [--glob G] [--path P] [--context N]` `/read <path> [start end]` `/new` `/clear` `/chats` `/resume` `/search` `/rename` `/history` `/settings` `/copy [n]` `/legacy` `/status` `/login` `/logout` `/demo` `/help` `/quit` (alias `/exit`).
 
 Keyboard:
 
@@ -183,9 +189,9 @@ flowchart TB
 
 How it is built today:
 
-- **Implemented** - terminal workspace, SQLite session history, SubQ chat adapter with streaming and cancellation, credential handling, the offline evidence pipeline.
+- **Implemented** - terminal workspace, SQLite session history, SubQ chat adapter with streaming and cancellation, credential handling, the offline evidence pipeline, read-only project tools.
 - **Experimental** - live provider use (needs a key; unverified in public evidence), the bounded edit loop on in-memory fixtures, the scripted three-arm comparison.
-- **Planned** - real project tools (list/search/read), compiler- and test-verified edits on real code, sandboxed workers, Atlas graph memory, skills and MCP, model routing, the desktop client.
+- **Planned** - compiler- and test-verified edits on real code, sandboxed workers, Atlas graph memory, skills and MCP, model routing, the desktop client.
 
 Full detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Decisions: [docs/adr](docs/adr).
 
@@ -209,6 +215,7 @@ No large-context workload, benchmark number or competition result is claimed her
 
 - Conversation history is local (SQLite on this machine) and can be turned off; session-only mode keeps it in memory.
 - No analytics, telemetry or training data collection. Nothing is sent anywhere except the model provider you configured, and only conversation text.
+- Project tools stay local: they read files only after explicit trust, never write, and their output is never added to conversation history or sent to a provider. Credential stores, environment files, private keys and internal research material are excluded even when named directly.
 - Credentials live in the OS store or the session; they are never written to history or output.
 - Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
