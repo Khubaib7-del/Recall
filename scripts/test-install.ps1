@@ -219,12 +219,16 @@ try {
     $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = $realVersion; InstallDir = $upgradeDir; PathScope = "Process" }
     Check "a downgrade with a user-modified README still succeeds" ($result.Code -eq 0) $result.Output
     Check "the user-modified README is preserved" ((Get-Content -LiteralPath (Join-Path $upgradeDir "README.md")) -eq "EDITED BY THE USER")
+    $pathBefore = @($env:Path -split ";" | Where-Object { $_ -ne $upgradeDir })
     $result = Invoke-Installer @{ Uninstall = $true; InstallDir = $upgradeDir; PathScope = "Process" }
     Check "uninstall succeeds" ($result.Code -eq 0) $result.Output
     Check "the owned executable is removed" (-not (Test-Path -LiteralPath (Join-Path $upgradeDir "recall.exe")))
     Check "the modified README survives uninstall" (Test-Path -LiteralPath (Join-Path $upgradeDir "README.md"))
     Check "unknown files are left in place" (Test-Path -LiteralPath (Join-Path $upgradeDir "user-marker.txt"))
     Check "the install directory leaves the process PATH" (-not ($env:Path -split ";" -contains $upgradeDir))
+    $pathAfter = @($env:Path -split ";")
+    $lostEntries = @($pathBefore | Where-Object { $_ -ne "" -and $pathAfter -notcontains $_ })
+    Check "unrelated PATH entries survive uninstall" ($lostEntries.Count -eq 0) ($lostEntries -join ";")
     Check "the manifest is removed" (-not (Test-Path -LiteralPath (Join-Path $upgradeDir $manifestName)))
 
     Write-Host "missing or invalid ownership records"
@@ -260,6 +264,19 @@ try {
     }
 
     Write-Host "other installation channels"
+    $npmBin = New-Dir "npm-global-bin"
+    Copy-Item -LiteralPath $Binary -Destination (Join-Path $npmBin "recall.exe")
+    $savedPath = $env:Path
+    try {
+        $env:Path = "$npmBin;$env:Path"
+        $npmDir = New-Dir "npm-channel"
+        $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = $realVersion; InstallDir = $npmDir; PathScope = "None" }
+        Check "an existing npm-style channel on PATH is reported" ($result.Code -eq 0 -and $result.Output -match "another Recall is installed")
+        Check "the npm-style channel is untouched" (Test-Path -LiteralPath (Join-Path $npmBin "recall.exe"))
+        $result = Invoke-Installer @{ Uninstall = $true; InstallDir = $npmDir; PathScope = "None" }
+    } finally {
+        $env:Path = $savedPath
+    }
     $fakeProfile = New-Dir "fake-profile"
     $cargoBin = Join-Path $fakeProfile ".cargo\bin"
     New-Item -ItemType Directory -Force -Path $cargoBin | Out-Null
