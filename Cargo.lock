@@ -1550,6 +1550,7 @@ dependencies = [
  "ctrlc",
  "ignore",
  "keyring",
+ "libc",
  "pulldown-cmark",
  "ratatui",
  "regex",
@@ -1563,6 +1564,7 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-rust",
  "unicode-width 0.2.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

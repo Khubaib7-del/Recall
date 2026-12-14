@@ -7,8 +7,11 @@
 //! streams, read stdin, sleep, inspect their environment and exit with a code.
 
 use recall::process_runtime::{
-    run_process, run_process_with_id, run_verification, DisposableDir, ExitKind, ProcessError,
-    ProcessLimits, ProcessSpec, ProcessStatus, VerificationProgram,
+    isolation_capabilities, run_authorized, run_process, run_process_with_id, run_verification,
+    ApprovalEvidence, ApprovalScope, DenialReason, DisposableDir, EnvironmentPolicy,
+    ExecutionAuthority, ExecutionGate, ExecutionOperation, ExecutionRequest, ExitKind,
+    FilesystemPolicy, IsolationPolicy, NetworkPolicy, ProcessError, ProcessLimits, ProcessSpec,
+    ProcessStatus, VerificationProgram,
 };
 use recall::tools::Cancellation;
 use std::path::PathBuf;
@@ -84,6 +87,57 @@ fn fixture_child() {
         "sleep" => {
             std::thread::sleep(Duration::from_secs(30));
         }
+        // Spawn another copy of this fixture with an explicit mode, so a
+        // grandchild never re-enters the parent's mode.
+        "tree" => {
+            spawn_grandchild("heartbeat");
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        "background" => {
+            spawn_grandchild("heartbeat");
+            // The child exits at once; the grandchild would outlive it.
+        }
+        "heartbeat" => {
+            std::thread::sleep(Duration::from_secs(2));
+            std::fs::write("grandchild-heartbeat.txt", b"the grandchild survived").unwrap();
+        }
+        "forker" => {
+            let mut started = 0;
+            for _ in 0..3 {
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                command
+                    .args(["fixture_child", "--exact", "--nocapture"])
+                    .env(FIXTURE_ENV, "short");
+                if command.spawn().is_ok() {
+                    started += 1;
+                }
+            }
+            writeln!(stdout.lock(), "started={started}").unwrap();
+        }
+        "short" => {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        "hog-memory" => {
+            // Touch every page so the limit applies to real use, not just
+            // reserved address space.
+            let mut block = vec![0u8; 512 * 1024 * 1024];
+            for index in (0..block.len()).step_by(4096) {
+                block[index] = 1;
+            }
+            writeln!(stdout.lock(), "allocated").unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        "hog-cpu" => {
+            let started = Instant::now();
+            let mut spinner: u64 = 0;
+            while started.elapsed() < Duration::from_secs(20) {
+                spinner = spinner.wrapping_mul(6364136223846793005).wrapping_add(1);
+            }
+            writeln!(stdout.lock(), "spinner={spinner}").unwrap();
+        }
+        "write-file" => {
+            std::fs::write("big.bin", vec![b'x'; 1024 * 1024]).unwrap();
+        }
         "touch" => {
             std::fs::write("created-by-child.txt", b"child was here").unwrap();
         }
@@ -98,6 +152,20 @@ fn fixture_child() {
                 std::process::exit(3);
             }
         }
+        "write-outside" => {
+            let target = std::env::var("RECALL_FIXTURE_TARGET").unwrap();
+            match std::fs::write(&target, b"escaped") {
+                Ok(()) => writeln!(stdout.lock(), "escaped").unwrap(),
+                Err(error) => writeln!(stdout.lock(), "blocked: {error}").unwrap(),
+            }
+        }
+        "connect" => {
+            let target = std::env::var("RECALL_FIXTURE_TARGET").unwrap();
+            match std::net::TcpStream::connect(&target) {
+                Ok(_) => writeln!(stdout.lock(), "connected").unwrap(),
+                Err(error) => writeln!(stdout.lock(), "blocked: {error}").unwrap(),
+            }
+        }
         other => panic!("unknown fixture mode {other}"),
     }
 }
@@ -108,6 +176,20 @@ fn fixture(mode: &str) -> ProcessSpec {
     ProcessSpec::new(exe)
         .args(["fixture_child", "--exact", "--nocapture"])
         .env(FIXTURE_ENV, mode)
+}
+
+/// Start another copy of the fixture from inside the child process.
+///
+/// The handle is deliberately not waited on: the point of these fixtures is
+/// that the containment backend, not the parent program, must terminate the
+/// grandchild.
+#[allow(clippy::zombie_processes)]
+fn spawn_grandchild(mode: &str) {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["fixture_child", "--exact", "--nocapture"])
+        .env(FIXTURE_ENV, mode)
+        .spawn()
+        .unwrap();
 }
 
 #[test]
@@ -138,7 +220,9 @@ fn a_successful_program_reports_spawn_argv_cwd_and_measured_receipt() {
     assert_eq!(outcome.receipt.argument_count, 5);
     assert!(outcome.receipt.duration_ms < 30_000);
     assert!(!outcome.receipt.truncated);
-    assert!(outcome.receipt.descendants_may_survive);
+    assert!(!outcome.receipt.output_incomplete);
+    assert!(outcome.receipt.cleanup.tree_contained);
+    assert!(!outcome.receipt.cleanup.incomplete);
 }
 
 #[test]
@@ -261,6 +345,13 @@ fn cancellation_stops_a_running_child() {
     assert_eq!(outcome.status, ProcessStatus::Cancelled);
     assert_eq!(outcome.exit, ExitKind::Cancelled);
     assert!(started.elapsed() < Duration::from_secs(20));
+    // Measured: cancellation is polled every 10 ms, so the run ends shortly
+    // after the request, not at the 30 s sleep.
+    assert!(
+        outcome.receipt.duration_ms < 5_000,
+        "cancelled after {} ms",
+        outcome.receipt.duration_ms
+    );
 }
 
 #[test]
@@ -355,4 +446,470 @@ fn the_spec_describes_the_command_but_the_receipt_does_not() {
     // Paths are not part of the receipt either.
     let work: PathBuf = dir.work().to_path_buf();
     assert!(!outcome.summary().contains(&work.display().to_string()));
+}
+
+#[test]
+fn a_cancelled_run_terminates_descendants_too() {
+    let dir = DisposableDir::new().unwrap();
+    let cancel = Cancellation::new();
+    let token = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        token.cancel();
+    });
+    let outcome = run_process(&fixture("tree"), &dir, &cancel).unwrap();
+    canceller.join().unwrap();
+    assert_eq!(outcome.status, ProcessStatus::Cancelled);
+    assert!(outcome.receipt.cleanup.terminated);
+    // The grandchild writes its heartbeat after two seconds. Wait past that
+    // and prove it never ran: killing only the direct child used to leave it.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        !dir.work().join("grandchild-heartbeat.txt").exists(),
+        "the grandchild survived cancellation"
+    );
+}
+
+#[test]
+fn a_normally_exiting_child_leaves_no_background_descendants() {
+    let dir = DisposableDir::new().unwrap();
+    let started = Instant::now();
+    let outcome = run_process(&fixture("background"), &dir, &Cancellation::new()).unwrap();
+    assert!(outcome.status.is_success());
+    // The grandchild inherits stdout; the run must not wait on it forever.
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        !dir.work().join("grandchild-heartbeat.txt").exists(),
+        "a background descendant survived a normal exit"
+    );
+}
+
+#[test]
+fn the_process_count_limit_is_enforced_where_the_host_supports_it() {
+    let dir = DisposableDir::new().unwrap();
+    let limits = ProcessLimits::defaults()
+        .with_max_processes(2)
+        .with_timeout(Duration::from_secs(30));
+    let outcome = run_process(
+        &fixture("forker").limits(limits),
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap();
+    let text = outcome.stdout.text();
+    let started: u32 = text
+        .lines()
+        .find_map(|line| line.strip_prefix("started="))
+        .expect("the forker reports its children")
+        .parse()
+        .unwrap();
+    if cfg!(windows) {
+        // One slot belongs to the child itself, so at most one grandchild.
+        assert!(started <= 1, "started={started}: {text}");
+    }
+    // Elsewhere RLIMIT_NPROC counts every process of the user, so the limit is
+    // documented as approximate instead of asserted here.
+}
+
+#[test]
+fn the_memory_limit_stops_a_runaway_child() {
+    let dir = DisposableDir::new().unwrap();
+    let limits = ProcessLimits::defaults()
+        .with_memory_bytes(256 * 1024 * 1024)
+        .with_timeout(Duration::from_secs(60));
+    let outcome = run_process(
+        &fixture("hog-memory").limits(limits),
+        &dir,
+        &Cancellation::new(),
+    )
+    .expect("a limited child still returns an outcome");
+    if cfg!(target_os = "macos") {
+        // RLIMIT_AS cannot be lowered on Darwin; the matrix says so instead
+        // of claiming enforcement.
+        assert!(!outcome.receipt.enforcement.memory.is_enforced());
+    } else {
+        assert!(
+            !outcome.status.is_success(),
+            "a 512 MiB allocation under a 256 MiB limit must not succeed"
+        );
+    }
+}
+
+#[test]
+fn the_cpu_time_limit_stops_a_spinning_child() {
+    let dir = DisposableDir::new().unwrap();
+    let limits = ProcessLimits::defaults()
+        .with_cpu_time(Duration::from_secs(1))
+        .with_timeout(Duration::from_secs(60));
+    let started = Instant::now();
+    let outcome = run_process(
+        &fixture("hog-cpu").limits(limits),
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap();
+    assert!(!outcome.status.is_success());
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+#[test]
+fn the_file_size_limit_is_enforced_where_the_host_supports_it() {
+    let dir = DisposableDir::new().unwrap();
+    let limits = ProcessLimits::defaults().with_file_bytes(64 * 1024);
+    let outcome = run_process(
+        &fixture("write-file").limits(limits),
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap();
+    if cfg!(windows) {
+        // Documented as unavailable: the write goes through.
+        assert!(outcome.status.is_success());
+    } else {
+        assert!(
+            !outcome.status.is_success(),
+            "RLIMIT_FSIZE must stop a 1 MiB write"
+        );
+    }
+}
+
+#[test]
+fn cancellation_shortly_after_spawn_returns_promptly() {
+    let dir = DisposableDir::new().unwrap();
+    let cancel = Cancellation::new();
+    let token = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        token.cancel();
+    });
+    let started = Instant::now();
+    let outcome = run_process(&fixture("sleep"), &dir, &cancel).unwrap();
+    canceller.join().unwrap();
+    assert_eq!(outcome.status, ProcessStatus::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn the_receipt_reports_containment_and_accounting() {
+    let dir = DisposableDir::new().unwrap();
+    let outcome = run_process(&fixture("background"), &dir, &Cancellation::new()).unwrap();
+    assert!(outcome.receipt.cleanup.tree_contained);
+    assert!(!outcome.receipt.cleanup.incomplete);
+    assert!(outcome.receipt.enforcement.process_tree.is_enforced());
+    if cfg!(windows) {
+        // The job reports zero live processes after cleanup.
+        assert_eq!(outcome.receipt.cleanup.survivors_observed, Some(0));
+        assert!(
+            outcome.receipt.accounting.total_processes.unwrap_or(0) >= 2,
+            "the job counted the child and its grandchild: {:?}",
+            outcome.receipt.accounting
+        );
+    }
+}
+
+#[test]
+fn confined_filesystem_access_is_enforced_or_refused() {
+    let dir = DisposableDir::new().unwrap();
+    let outside = dir
+        .root()
+        .parent()
+        .unwrap()
+        .join(format!("recall-escape-{}.txt", std::process::id()));
+    // Filesystem confinement only: on a host that can enforce it, the
+    // Landlock/sandbox-exec path is really exercised (a policy that also
+    // required network isolation would be refused earlier on Linux).
+    let policy = IsolationPolicy {
+        filesystem: FilesystemPolicy::confined(),
+        network: NetworkPolicy::Inherit,
+    };
+    let spec = fixture("write-outside")
+        .env("RECALL_FIXTURE_TARGET", outside.display().to_string())
+        .isolation(policy);
+    let capabilities = isolation_capabilities();
+    match run_process(&spec, &dir, &Cancellation::new()) {
+        Ok(outcome) => {
+            assert!(
+                capabilities.filesystem.is_available(),
+                "a run only happens when the policy is enforceable"
+            );
+            let text = outcome.stdout.text();
+            assert!(
+                text.contains("blocked"),
+                "the child wrote outside its workspace: {text}"
+            );
+            assert!(!outside.exists(), "a confined child must not escape");
+        }
+        Err(ProcessError::Unsupported { what, .. }) => {
+            assert!(what.contains("isolation"));
+            assert!(
+                !capabilities.filesystem.is_available() || !capabilities.network.is_available()
+            );
+        }
+        Err(other) => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn confined_network_access_is_enforced_or_refused() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let dir = DisposableDir::new().unwrap();
+    // Network denial only: filesystem isolation would otherwise be refused
+    // first on hosts that lack one of the two.
+    let policy = IsolationPolicy {
+        filesystem: FilesystemPolicy::Unrestricted,
+        network: NetworkPolicy::Deny,
+    };
+    let spec = fixture("connect")
+        .env("RECALL_FIXTURE_TARGET", address)
+        .isolation(policy);
+    let capabilities = isolation_capabilities();
+    match run_process(&spec, &dir, &Cancellation::new()) {
+        Ok(outcome) => {
+            assert!(capabilities.network.is_available());
+            let text = outcome.stdout.text();
+            assert!(
+                text.contains("blocked"),
+                "the child reached a local endpoint despite the deny policy: {text}"
+            );
+        }
+        Err(ProcessError::Unsupported { what, .. }) => {
+            assert!(what.contains("isolation"));
+            assert!(
+                !capabilities.network.is_available() || !capabilities.filesystem.is_available()
+            );
+        }
+        Err(other) => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn a_relative_isolation_path_is_refused() {
+    let dir = DisposableDir::new().unwrap();
+    let spec =
+        fixture("echo").isolation(IsolationPolicy::confined().with_read_only("relative/path"));
+    assert!(matches!(
+        run_process(&spec, &dir, &Cancellation::new()),
+        Err(ProcessError::InvalidSpec { .. })
+    ));
+}
+
+fn request_for(
+    spec: &ProcessSpec,
+    dir: &DisposableDir,
+    workspace: &str,
+    snapshot: &str,
+) -> ExecutionRequest {
+    let mut environment = EnvironmentPolicy::allowlist_only();
+    for (name, value) in spec.environment() {
+        environment = environment.with(name.clone(), value.clone());
+    }
+    ExecutionRequest::new(
+        workspace,
+        snapshot,
+        spec.program().to_path_buf(),
+        spec.arguments().to_vec(),
+        dir.work().to_path_buf(),
+        environment,
+        spec.process_limits().clone(),
+        spec.isolation_policy().clone(),
+        ExecutionOperation::Other,
+    )
+}
+
+#[test]
+fn an_authorized_execution_is_bound_and_recorded() {
+    let dir = DisposableDir::new().unwrap();
+    let spec = fixture("echo").arg("reviewed");
+    let request = request_for(&spec, &dir, "project-1", "snapshot-1");
+    let authority = ExecutionAuthority::new();
+    let mut grant = authority.approve_once(&request);
+    let grant_id = grant.id().to_string();
+    let outcome = run_authorized(
+        &authority,
+        &request,
+        Some(&mut grant),
+        &spec,
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap();
+    assert!(outcome.status.is_success());
+    assert_eq!(
+        outcome.receipt.approval,
+        ApprovalEvidence::Authorized {
+            grant_id,
+            scope: ApprovalScope::Once
+        }
+    );
+    let binding = outcome.receipt.binding.expect("an authorized run is bound");
+    assert_eq!(binding.request_fingerprint, request.fingerprint());
+    assert_eq!(binding.snapshot_digest, "snapshot-1");
+    // The workspace identity is recorded only as a digest.
+    assert_ne!(binding.workspace_digest, "project-1");
+    assert_eq!(
+        binding.workspace_digest,
+        recall::sha256::sha256_hex(b"project-1")
+    );
+}
+
+#[test]
+fn execution_without_approval_is_refused_and_runs_nothing() {
+    let dir = DisposableDir::new().unwrap();
+    let spec = fixture("touch");
+    let request = request_for(&spec, &dir, "project-1", "snapshot-1");
+    let authority = ExecutionAuthority::new();
+    let error = run_authorized(
+        &authority,
+        &request,
+        None,
+        &spec,
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap_err();
+    assert_eq!(error, ProcessError::Denied(DenialReason::NoGrant));
+    assert!(
+        !dir.work().join("created-by-child.txt").exists(),
+        "nothing may run without approval"
+    );
+}
+
+#[test]
+fn a_revoked_approval_is_refused() {
+    let dir = DisposableDir::new().unwrap();
+    let spec = fixture("touch");
+    let request = request_for(&spec, &dir, "project-1", "snapshot-1");
+    let authority = ExecutionAuthority::new();
+    let mut grant = authority.approve_session(&request);
+    authority.revoke();
+    let error = run_authorized(
+        &authority,
+        &request,
+        Some(&mut grant),
+        &spec,
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap_err();
+    assert_eq!(error, ProcessError::Denied(DenialReason::Revoked));
+    assert!(!dir.work().join("created-by-child.txt").exists());
+}
+
+#[test]
+fn approvals_never_cross_workspaces_or_snapshots() {
+    let dir = DisposableDir::new().unwrap();
+    let spec = fixture("touch");
+    let authority = ExecutionAuthority::new();
+    let approved = request_for(&spec, &dir, "project-1", "snapshot-1");
+
+    let mut grant = authority.approve_once(&approved);
+    let other_workspace = request_for(&spec, &dir, "project-2", "snapshot-1");
+    assert_eq!(
+        run_authorized(
+            &authority,
+            &other_workspace,
+            Some(&mut grant),
+            &spec,
+            &dir,
+            &Cancellation::new()
+        )
+        .unwrap_err(),
+        ProcessError::Denied(DenialReason::Mismatch { field: "workspace" })
+    );
+
+    let mut grant = authority.approve_once(&approved);
+    let stale_snapshot = request_for(&spec, &dir, "project-1", "snapshot-2");
+    assert_eq!(
+        run_authorized(
+            &authority,
+            &stale_snapshot,
+            Some(&mut grant),
+            &spec,
+            &dir,
+            &Cancellation::new()
+        )
+        .unwrap_err(),
+        ProcessError::Denied(DenialReason::Mismatch { field: "snapshot" })
+    );
+    assert!(!dir.work().join("created-by-child.txt").exists());
+}
+
+#[test]
+fn a_request_must_describe_the_process_it_authorizes() {
+    let dir = DisposableDir::new().unwrap();
+    let spec = fixture("echo").arg("approved");
+    let request = request_for(&spec, &dir, "project-1", "snapshot-1");
+    let authority = ExecutionAuthority::new();
+    let mut grant = authority.approve_once(&request);
+    // Same approval, different command: the binding check refuses it.
+    let other = fixture("echo").arg("not-approved");
+    let error = run_authorized(
+        &authority,
+        &request,
+        Some(&mut grant),
+        &other,
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, ProcessError::InvalidSpec { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn workspace_storage_is_measured_and_exceeding_the_limit_is_exhaustion() {
+    let dir = DisposableDir::new().unwrap();
+    let limits = ProcessLimits::defaults().with_workspace_bytes(64 * 1024);
+    let outcome = run_process(
+        &fixture("write-file").limits(limits),
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap();
+    let measured = outcome
+        .receipt
+        .workspace_bytes
+        .expect("a configured limit is measured");
+    assert!(
+        measured >= 1024 * 1024,
+        "the 1 MiB file was counted: {measured}"
+    );
+    assert!(outcome.receipt.workspace_exceeded);
+    assert!(
+        !outcome.is_success(),
+        "resource exhaustion is never success"
+    );
+
+    // Under the limit the same run is not flagged.
+    let dir = DisposableDir::new().unwrap();
+    let limits = ProcessLimits::defaults().with_workspace_bytes(8 * 1024 * 1024);
+    let outcome = run_process(
+        &fixture("write-file").limits(limits),
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap();
+    assert!(!outcome.receipt.workspace_exceeded);
+    assert!(outcome.is_success());
+}
+
+#[test]
+fn the_execution_gate_bounds_parallel_runs() {
+    let gate = ExecutionGate::new(1);
+    let first = gate.acquire();
+    assert!(
+        gate.try_acquire().is_none(),
+        "no second slot while one is held"
+    );
+    drop(first);
+    let second = gate.acquire_timeout(Duration::from_secs(1)).unwrap();
+    drop(second);
 }

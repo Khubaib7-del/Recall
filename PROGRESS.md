@@ -3,6 +3,17 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-14 · PR #30: distribution corrections and execution containment
+
+- **PR #29 findings, root causes and fixes (Workstream A):**
+  1. *Installer data loss.* `install.ps1` copied `LICENSE`/`README.md` with `-Force` over any existing file, and uninstall deleted those names without proof of ownership. It now keeps a versioned ownership manifest (`recall-install.json`, per-file SHA-256) beside the executable, plans every operation before modifying anything, refuses collisions with unowned files, preserves user-modified files (and drops them from the manifest), stages and rolls back atomically, refuses reparse-point/relative/root/system destinations, and removes a PATH entry only when the manifest says the installer added it.
+  2. *Version mismatch accepted.* The installer only warned when the executable reported a different version and exited 0. The archive checksum and the executable's reported version must now both equal the requested version before the destination, the previous installation or PATH change; `-Force` does not bypass it. The rehearsal's fixtures were the same executable relabeled; they are now byte-patched copies of the real binary, each executed and required to report exactly its labeled version.
+  3. *Retired release runners.* `release.yml` requested `macos-13`/`macos-14`. Current GitHub documentation lists `macos-15` (arm64) and `macos-15-intel` (x86_64), which the matrix now uses. The dispatch version reaches shell steps through the environment (not interpolation), is pattern-checked, is compared with `Cargo.toml` and `Cargo.lock`, and the smoke test checks the executable's version. CI validates runner labels against an allowlist.
+- **Execution work (Workstream B, ADR 0022):** process-tree containment (Windows Job Object with kill-on-close and verified assignment; Unix process group), hard limits (job limits / `setrlimit`), honest cleanup and accounting in receipts, incomplete-stream detection, typed execution approvals bound to workspace/snapshot/command/limits/isolation with once/session scopes and epoch revocation, `run_authorized`, an isolation policy enforced with Landlock + network namespace on Linux and `sandbox-exec` on macOS (refused with a typed error on Windows), a bounded `ExecutionGate`, and workspace-storage measurement.
+- **Evidence (local, Windows):** 767 workspace tests pass (648 unit, 19 transport, 7 CLI, 14 pipeline, 33 process, 11 project tools, 5 real toolchain, 27 Atlas, 3 doc); formatting and strict Clippy clean; release build, npm rehearsal and the installer rehearsal pass on PowerShell 5.1 (56 executed checks). Descendant cleanup is proven by a grandchild heartbeat that must never appear after cancellation or normal exit.
+- **Not verified:** Linux and macOS behavior (hosted CI only; Landlock and network namespaces may be unavailable and are then refused), PowerShell 7 locally (not installed on this machine), a confined real compiler build, and any Windows filesystem/network isolation (none implemented - fail closed).
+- **Next:** PR #31 wires authorized verification into the edit loop using these contracts.
+
 ## 2026-12-14 · Atlas incremental correctness and distribution preparation (PR #29)
 
 - **Status:** PR open for owner review on `codex/atlas-release-prep` (base `b5372eb`, includes the documentation commit `683e203`).

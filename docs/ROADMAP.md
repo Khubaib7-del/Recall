@@ -98,12 +98,15 @@ needs matched runs and replay evidence.
 ## Outstanding after the process runtime
 
 The process runtime (PR #27) is completed infrastructure; a user-accessible
-verified coding loop is not. These remain outstanding and are tracked
+verified coding loop is not. PR #30 added process-tree containment, hard
+limits, typed execution approvals and an isolation policy (ADR 0022) but did
+not wire them into the agent loop. These remain outstanding and are tracked
 separately:
 
-- Execution permissions and process containment.
-- Trusted cross-platform toolchain discovery.
-- Agent-driven compilation and test execution.
+- Windows filesystem/network isolation (fail-closed today; AppContainer is the
+  candidate mechanism).
+- Trusted cross-platform toolchain discovery under confinement.
+- Agent-driven compilation and test execution (PR #31).
 - Disposable full-project verification.
 - Structured compiler diagnostics.
 - Bounded autonomous repair.
