@@ -309,3 +309,6 @@ if ($failures -ne 0) {
     throw "$failures installer check(s) failed"
 }
 Write-Host "installer rehearsal passed" -ForegroundColor Green
+# The ARM64 probe deliberately runs a failing child; never let its exit code
+# become this script's exit code.
+exit 0
