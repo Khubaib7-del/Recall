@@ -26,14 +26,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: The requested version must match the workspace
+      - name: The requested version must match the workspace and the lockfile
         shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          # The dispatch input is data, never shell code: it only arrives
+          # through the environment.
+          if [[ ! "$REQUESTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Malformed version '$REQUESTED_VERSION'."
+            exit 1
+          fi
           version=$(sed -n '/^\[workspace.package\]/,/^\[/p' Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -n1)
-          echo "Cargo.toml: $version · requested: ${{ inputs.version }}"
-          if [ -z "$version" ] || [ "$version" != "${{ inputs.version }}" ]; then
+          lock=$(sed -n '/^name = "recall-agent"$/,/^$/p' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p' | head -n1)
+          echo "Cargo.toml: $version · Cargo.lock: $lock · requested: $REQUESTED_VERSION"
+          if [ -z "$version" ] || [ "$version" != "$REQUESTED_VERSION" ]; then
             echo "::error::The requested version does not match the single source of truth in Cargo.toml."
+            exit 1
+          fi
+          if [ "$lock" != "$version" ]; then
+            echo "::error::Cargo.lock disagrees with Cargo.toml; run cargo update --workspace and commit the lockfile."
             exit 1
           fi
 
@@ -48,10 +61,11 @@ jobs:
             target: x86_64-pc-windows-msvc
           - runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          - runner: macos-14
+          # macos-15 is the arm64 image; macos-15-intel is the x86_64 image.
+          # Older macOS images are retired and rejected by the CI label check.
+          - runner: macos-15
             target: aarch64-apple-darwin
-          # macOS on Intel is supported only while GitHub offers this runner.
-          - runner: macos-13
+          - runner: macos-15-intel
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     steps:
@@ -82,19 +96,29 @@ jobs:
       - name: Build
         run: cargo build --locked --release --bin recall
         shell: bash
-      - name: Smoke test the executable
+      - name: Smoke test the executable and its version
         shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           target/release/recall --version
           target/release/recall demo > /dev/null
+          reported=$(target/release/recall --version | awk '{print $2}')
+          if [ "$reported" != "$REQUESTED_VERSION" ]; then
+            echo "::error::The executable reports '$reported', expected '$REQUESTED_VERSION'."
+            exit 1
+          fi
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          TARGET: ${{ matrix.target }}
         run: |
           $ErrorActionPreference = "Stop"
-          $version = "${{ inputs.version }}"
-          $target = "${{ matrix.target }}"
+          $version = $env:REQUESTED_VERSION
+          $target = $env:TARGET
           $stage = Join-Path $env:RUNNER_TEMP "recall-$version-$target"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target/release/recall.exe $stage
@@ -106,10 +130,13 @@ jobs:
       - name: Package (Unix)
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          version="${{ inputs.version }}"
-          target="${{ matrix.target }}"
+          version="$REQUESTED_VERSION"
+          target="$TARGET"
           stage="recall-$version-$target"
           mkdir -p "$stage"
           cp target/release/recall "$stage/"
@@ -139,12 +166,21 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-      - name: Combine the per-artifact checksums
+      - name: Combine and verify the per-artifact checksums
         shell: bash
         run: |
           set -euo pipefail
           cat artifacts/*.sha256 | sort -k2 > artifacts/SHA256SUMS
           cat artifacts/SHA256SUMS
+          # Every archive must have exactly one entry, and the combined file
+          # must verify against the archives as downloaded.
+          (cd artifacts && sha256sum --check --strict SHA256SUMS)
+          archives=$(ls artifacts/*.zip artifacts/*.tar.gz 2>/dev/null | wc -l)
+          entries=$(wc -l < artifacts/SHA256SUMS)
+          if [ "$archives" -ne "$entries" ]; then
+            echo "::error::$archives archives but $entries checksum entries."
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: SHA256SUMS
