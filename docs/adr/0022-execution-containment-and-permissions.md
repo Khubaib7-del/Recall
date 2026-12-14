@@ -99,3 +99,12 @@ policy is refused with a typed `Unsupported` outcome. AppContainer remains the
 candidate mechanism; it needs a custom `CreateProcessW` path with a
 `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` attribute list and ACL grants for
 every toolchain path, which this milestone did not implement.
+
+## PR #32 note
+
+The terminal no longer selects trusted-host execution automatically.
+Agent-generated code runs confined by default; where confinement is unavailable
+the run is refused and the owner may make one separate informed opt-in for
+unconfined execution in that run (ADR 0023). That decision is not project
+trust, not an edit or stage approval, and is never a retry after a failed
+confined run. The capability matrix and its refusals are unchanged.

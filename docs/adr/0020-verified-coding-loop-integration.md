@@ -113,3 +113,21 @@ Application changes file digests, so the affected Atlas file records become stal
   labeled unverified change.
 - Bounded autonomous repair (feeding diagnostics back into a new proposal) is
   deliberately not implemented here; it is PR #32.
+
+## Implementation notes (PR #32)
+
+- Repair is implemented in `agent::repair`: only compiler/test failures are
+  repairable, the budget is separate from protocol repairs and fully accounted,
+  and each revision is a new proposal whose predecessor's evidence is
+  superseded (ADR 0023).
+- The write now needs a second, post-verification owner approval bound to the
+  proposal bytes, the evidence inputs and the outcome. A changed subset is
+  re-verified before it can be written.
+- The host's required capabilities (`build`, `test`) cannot be removed by a
+  narrower model request. A skipped stage, a zero-test harness, truncated
+  output or incomplete cleanup is never `Passed`.
+- Live inputs (snapshot, toolchain, plan, policy, workspace) are recomputed
+  immediately before application; any change invalidates the evidence.
+- Read observations expose the complete whole-file digest to the model, and an
+  edit may reference an earlier whole-file observation that the engine
+  resolves and revalidates.

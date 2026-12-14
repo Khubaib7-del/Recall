@@ -112,7 +112,9 @@ engine (ADR 0013). They are deliberately offline and independent of the model.
 - **Evidence** - results are workspace-relative with SHA-256 digests of the
   returned bytes, line spans, completeness flags and source revisions for
   staleness detection. Raw content is never persisted into conversation
-  history.
+  history. The model-facing read observation prints the complete whole-file
+  digest (and says when it is partial); abbreviated digests are for human
+  display only.
 
 The terminal exposes them as `/project`, `/files`, `/search-code` and `/read`
 with a scrollable output panel, and the CLI as `recall project
@@ -290,12 +292,19 @@ It is independent of the TUI, any model provider and any desktop framework:
 5. **Agent integration** - after the owner's patch review and before
    application, `run_agent` prepares the snapshot, requests the programs, and
    applies the reviewed subset only when the policy permits the outcome. A
-   non-passing verification never authorizes a write.
+   non-passing verification never authorizes a write. The host's required
+   capabilities are always planned; a model request can only add to them.
 6. **Structured diagnostics** (`verification::diagnostics`) - cargo's JSON
    message stream, libtest summaries and panic locations, and rustfmt
    differences become typed findings with workspace-relative paths, severities,
    codes, positions and notes. All text is sanitized (control sequences
    removed) and bounded; outside paths are withheld.
+7. **Repair and final approval** (ADR 0023) - an actionable compiler or test
+   failure may be returned to the model with bounded, structured diagnostics
+   under a separate, fully accounted repair budget (`agent::repair`). Each
+   revision is a new proposal; a passing one is then re-approved by the owner,
+   bound to the exact bytes and evidence, and its live inputs are recomputed
+   before the write. A changed subset is re-verified first.
 
 The engine exposes `invalidate_after_application`, which re-indexes exactly
 the paths an approved application wrote in an Atlas index; the chat session

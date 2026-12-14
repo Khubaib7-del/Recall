@@ -246,4 +246,33 @@ mod tests {
         let text = screen_with(prompt, 100, 30);
         assert!(text.contains("approval refused"), "{text}");
     }
+
+    #[test]
+    fn the_final_review_shows_the_evidence_history_and_warnings() {
+        let proposal = crate::tools::edit::sample_proposal("render-final");
+        let count = proposal.patch_count();
+        let request = crate::agent::patch_review::FinalReviewRequest {
+            workspace: String::from("demo"),
+            proposal,
+            context: crate::agent::patch_review::FinalReviewContext {
+                outcome: crate::verification::VerificationOutcome::Passed,
+                failure: None,
+                verified: true,
+                unverified: false,
+                evidence_digest: String::from("0123456789abcdef"),
+                verified_selection: (0..count).collect(),
+                stage_lines: vec![String::from("build: passed · build passed · 1.0s")],
+                diagnostic_lines: vec![String::from("src/lib.rs:1:1: a warning")],
+                attempt_lines: vec![String::from("attempt 1 · patch-old · failed")],
+                warnings: vec![String::from("execution was NOT confined")],
+            },
+        };
+        let prompt = PatchReviewPrompt::final_review(3, request);
+        for (width, height) in [(61, 19), (80, 24), (100, 30), (140, 40)] {
+            let text = screen_with(prompt.clone(), width, height);
+            assert!(text.contains("Final review"), "{width}x{height}");
+            assert!(text.contains("attempt 1"), "{width}x{height}");
+            assert!(text.contains("NOT confined"), "{width}x{height}");
+        }
+    }
 }
