@@ -1084,7 +1084,7 @@ pub struct AppState {
     pub patch_review: Option<PatchReviewPrompt>,
     /// Pending execution approval for a verification stage.
     pub verification: Option<VerificationPrompt>,
-    /// The last verification result, for display and `/evidence`.
+    /// The last verification result, for display.
     pub last_verification: Option<VerificationReport>,
     /// Evidence references from the last completed agent run, in order.
     pub last_agent_evidence: Vec<String>,

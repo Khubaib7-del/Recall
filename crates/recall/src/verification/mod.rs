@@ -381,7 +381,7 @@ impl VerificationApproval {
             format!("program: {}", self.program.display()),
             format!("arguments: {:?}", self.arguments),
             format!(
-                "environment: allowlisted host variables plus [{}]",
+                "environment (frozen at approval): [{}]",
                 self.environment_names.join(", ")
             ),
             format!(
