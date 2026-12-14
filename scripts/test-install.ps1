@@ -43,28 +43,39 @@ function Check([string]$Name, [bool]$Condition, [string]$Detail = "") {
     }
 }
 
-$fixtureCounter = 0
-# Compile a tiny console executable that reports one exact version. Two
-# versions are then genuinely different binaries with different checksums,
-# unlike relabeling the same file.
-function New-FixtureExe([string]$Version, [string]$Directory) {
-    $script:fixtureCounter++
-    $class = "RecallInstallerFixture$($script:fixtureCounter)"
-    $out = Join-Path $Directory ("fixture-$Version.exe")
-    $source = @"
-public class $class {
-  public static int Main(string[] args) {
-    if (args.Length > 0 && args[0] == "--version") { System.Console.WriteLine("recall $Version"); return 0; }
-    return 0;
-  }
-}
-"@
-    Add-Type -TypeDefinition $source -OutputAssembly $out -OutputType ConsoleApplication
-    return $out
-}
-
 $realVersion = ((& $Binary --version) -replace "^recall\s+", "").Trim()
 if ([string]::IsNullOrEmpty($realVersion)) { throw "the binary did not report a version" }
+
+# A second version with the same string length, so the version bytes in a
+# copy of the executable can be replaced without shifting anything. Bumping
+# the last number (or lowering it when the width would change) keeps it valid.
+function New-AlternateVersion([string]$Version) {
+    $match = [regex]::Match($Version, '(\d+)(?!.*\d)')
+    if (-not $match.Success) { throw "cannot derive an alternate version from $Version" }
+    $number = [int]$match.Value
+    $candidate = $number + 1
+    if (("$candidate").Length -ne $match.Value.Length) { $candidate = $number - 1 }
+    if ($candidate -lt 0 -or "$candidate".Length -ne $match.Value.Length) {
+        throw "cannot derive an alternate version from $Version"
+    }
+    return $Version.Substring(0, $match.Index) + "$candidate" + $Version.Substring($match.Index + $match.Value.Length)
+}
+
+# Produce a genuinely distinct executable that reports one exact version: the
+# real binary with its embedded version bytes replaced. Latin-1 maps every
+# byte to one char, so the round trip is lossless. The copy is verified by
+# running it - a patch that did not take effect fails the rehearsal.
+function New-VersionedBinary([string]$Version, [string]$Directory) {
+    if ($Version -eq $realVersion) { return $Binary }
+    $out = Join-Path $Directory ("recall-$Version.exe")
+    $encoding = [System.Text.Encoding]::GetEncoding(28591)
+    $text = $encoding.GetString([System.IO.File]::ReadAllBytes($Binary))
+    if (-not $text.Contains($realVersion)) { throw "the version string is not in the binary" }
+    [System.IO.File]::WriteAllBytes($out, $encoding.GetBytes($text.Replace($realVersion, $Version)))
+    $reported = ((& $out --version) -replace "^recall\s+", "").Trim()
+    if ($reported -ne $Version) { throw "the versioned copy reports '$reported', expected '$Version'" }
+    return $out
+}
 
 function New-Artifact {
     param(
@@ -156,46 +167,46 @@ try {
     Write-Host "upgrade between genuinely distinct versions"
     $upgradeDir = New-Dir "upgrade"
     $fixtureRoot = New-Dir "fixtures"
-    $fixture1 = New-FixtureExe "0.0.1-test" $fixtureRoot
-    $fixture2 = New-FixtureExe "0.0.2-test" $fixtureRoot
-    $artifact1 = New-Artifact -Version "0.0.1-test" -Exe $fixture1
-    $artifact2 = New-Artifact -Version "0.0.2-test" -Exe $fixture2
+    $upgradeVersion = New-AlternateVersion $realVersion
+    $upgradedBinary = New-VersionedBinary $upgradeVersion $fixtureRoot
+    $artifact1 = New-Artifact -Version $realVersion -Exe $Binary
+    $artifact2 = New-Artifact -Version $upgradeVersion -Exe $upgradedBinary
     $sha1 = Get-Sha $artifact1
     $sha2 = Get-Sha $artifact2
-    Check "the two fixtures are different binaries" ((Get-Sha $fixture1) -ne (Get-Sha $fixture2))
-    $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = "0.0.1-test"; InstallDir = $upgradeDir; PathScope = "Process" }
+    Check "the two versions are different binaries" ((Get-Sha $Binary) -ne (Get-Sha $upgradedBinary))
+    $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = $realVersion; InstallDir = $upgradeDir; PathScope = "Process" }
     Check "the first version installs" ($result.Code -eq 0) $result.Output
     Set-Content -LiteralPath (Join-Path $upgradeDir "user-marker.txt") -Value "kept"
-    $result = Invoke-Installer @{ ArtifactPath = $artifact2; Checksum = $sha2; Version = "0.0.2-test"; InstallDir = $upgradeDir; PathScope = "Process" }
+    $result = Invoke-Installer @{ ArtifactPath = $artifact2; Checksum = $sha2; Version = $upgradeVersion; InstallDir = $upgradeDir; PathScope = "Process" }
     Check "the upgrade succeeds" ($result.Code -eq 0) $result.Output
-    Check "the executable really changed version" ((& (Join-Path $upgradeDir "recall.exe") --version) -eq "recall 0.0.2-test")
+    Check "the executable really changed version" ((& (Join-Path $upgradeDir "recall.exe") --version) -eq "recall $upgradeVersion")
     Check "unrelated files in the install directory are preserved" (Test-Path -LiteralPath (Join-Path $upgradeDir "user-marker.txt"))
 
     Write-Host "version integrity"
     $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = "0.9.9-test"; InstallDir = $upgradeDir; PathScope = "Process" }
     Check "a wrong version with a valid checksum is rejected" ($result.Code -ne 0) $result.Output
-    Check "the previous installation survives a version mismatch" ((& (Join-Path $upgradeDir "recall.exe") --version) -eq "recall 0.0.2-test")
+    Check "the previous installation survives a version mismatch" ((& (Join-Path $upgradeDir "recall.exe") --version) -eq "recall $upgradeVersion")
     $command = "& '$installer' -ArtifactPath '$artifact1' -Checksum '$sha1' -Version '0.9.9-test' -InstallDir '$upgradeDir' -PathScope None"
     $ErrorActionPreference = "Continue"
     $childOutput = & powershell -NoProfile -ExecutionPolicy Bypass -Command $command 2>&1
     $childCode = $LASTEXITCODE
     $ErrorActionPreference = "Stop"
     Check "the version mismatch exits nonzero from a real process" ($childCode -ne 0) "exit $childCode"
-    Check "the mismatch names both versions" (($childOutput -join "`n") -match "0\.0\.1-test" -and ($childOutput -join "`n") -match "0\.9\.9-test")
+    Check "the mismatch names both versions" (($childOutput -join "`n") -match [regex]::Escape($realVersion) -and ($childOutput -join "`n") -match "0\.9\.9-test")
     $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = "not-a-version"; InstallDir = $upgradeDir; PathScope = "None" }
     Check "a malformed version is rejected" ($result.Code -ne 0) $result.Output
-    $noExe = New-Artifact -Version "0.0.3-test" -Exe $fixture1 -OmitExe
-    $result = Invoke-Installer @{ ArtifactPath = $noExe; Checksum = (Get-Sha $noExe); Version = "0.0.3-test"; InstallDir = $upgradeDir; PathScope = "None" }
+    $noExe = New-Artifact -Version $upgradeVersion -Exe $upgradedBinary -OmitExe
+    $result = Invoke-Installer @{ ArtifactPath = $noExe; Checksum = (Get-Sha $noExe); Version = $upgradeVersion; InstallDir = $upgradeDir; PathScope = "None" }
     Check "an archive without recall.exe is rejected" ($result.Code -ne 0) $result.Output
-    $silent = Join-Path $fixtureRoot "silent.exe"
-    Add-Type -TypeDefinition 'public class SilentFixture { public static int Main(string[] args) { return 1; } }' -OutputAssembly $silent -OutputType ConsoleApplication
-    $silentArtifact = New-Artifact -Version "0.0.4-test" -Exe $silent
-    $result = Invoke-Installer @{ ArtifactPath = $silentArtifact; Checksum = (Get-Sha $silentArtifact); Version = "0.0.4-test"; InstallDir = $upgradeDir; PathScope = "None" }
+    $broken = Join-Path $fixtureRoot "broken.exe"
+    Set-Content -LiteralPath $broken -Value "this is not an executable"
+    $brokenArtifact = New-Artifact -Version $upgradeVersion -Exe $broken
+    $result = Invoke-Installer @{ ArtifactPath = $brokenArtifact; Checksum = (Get-Sha $brokenArtifact); Version = $upgradeVersion; InstallDir = $upgradeDir; PathScope = "None" }
     Check "an executable that cannot report its version is rejected" ($result.Code -ne 0) $result.Output
-    Check "the previous installation survives every rejected artifact" ((& (Join-Path $upgradeDir "recall.exe") --version) -eq "recall 0.0.2-test")
+    Check "the previous installation survives every rejected artifact" ((& (Join-Path $upgradeDir "recall.exe") --version) -eq "recall $upgradeVersion")
 
     Write-Host "checksums"
-    $result = Invoke-Installer @{ ArtifactPath = $artifact2; Checksum = $sha1; Version = "0.0.2-test"; InstallDir = $upgradeDir; PathScope = "Process" }
+    $result = Invoke-Installer @{ ArtifactPath = $artifact2; Checksum = $sha1; Version = $upgradeVersion; InstallDir = $upgradeDir; PathScope = "Process" }
     Check "a wrong checksum fails" ($result.Code -ne 0)
     Check "the previous installation survives a bad checksum" (Test-Path -LiteralPath (Join-Path $upgradeDir "recall.exe"))
     $result = Invoke-Installer @{ ArtifactPath = (Join-Path $root "missing.zip"); Checksum = $sha2; InstallDir = $upgradeDir; PathScope = "None" }
@@ -205,7 +216,7 @@ try {
 
     Write-Host "modified managed files"
     Set-Content -LiteralPath (Join-Path $upgradeDir "README.md") -Value "EDITED BY THE USER"
-    $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = "0.0.1-test"; InstallDir = $upgradeDir; PathScope = "Process" }
+    $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = $realVersion; InstallDir = $upgradeDir; PathScope = "Process" }
     Check "a downgrade with a user-modified README still succeeds" ($result.Code -eq 0) $result.Output
     Check "the user-modified README is preserved" ((Get-Content -LiteralPath (Join-Path $upgradeDir "README.md")) -eq "EDITED BY THE USER")
     $result = Invoke-Installer @{ Uninstall = $true; InstallDir = $upgradeDir; PathScope = "Process" }
@@ -218,29 +229,29 @@ try {
 
     Write-Host "missing or invalid ownership records"
     $orphanDir = New-Dir "orphan"
-    Copy-Item -LiteralPath $fixture1 -Destination (Join-Path $orphanDir "recall.exe")
+    Copy-Item -LiteralPath $Binary -Destination (Join-Path $orphanDir "recall.exe")
     $result = Invoke-Installer @{ Uninstall = $true; InstallDir = $orphanDir; PathScope = "None" }
     Check "uninstall without a manifest deletes nothing" (Test-Path -LiteralPath (Join-Path $orphanDir "recall.exe"))
     $invalidDir = New-Dir "invalid-manifest"
-    Copy-Item -LiteralPath $fixture1 -Destination (Join-Path $invalidDir "recall.exe")
+    Copy-Item -LiteralPath $Binary -Destination (Join-Path $invalidDir "recall.exe")
     Set-Content -LiteralPath (Join-Path $invalidDir $manifestName) -Value "{ not json"
     $result = Invoke-Installer @{ Uninstall = $true; InstallDir = $invalidDir; PathScope = "None" }
     Check "uninstall with an invalid manifest deletes nothing" (Test-Path -LiteralPath (Join-Path $invalidDir "recall.exe"))
-    $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = "0.0.1-test"; InstallDir = $invalidDir; PathScope = "None" }
+    $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = $realVersion; InstallDir = $invalidDir; PathScope = "None" }
     Check "install over an invalid manifest is refused" ($result.Code -ne 0) $result.Output
 
     Write-Host "unsafe destinations"
-    $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = "0.0.1-test"; InstallDir = "relative\Recall"; PathScope = "None" }
+    $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = $realVersion; InstallDir = "relative\Recall"; PathScope = "None" }
     Check "a relative destination is refused" ($result.Code -ne 0) $result.Output
-    $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = "0.0.1-test"; InstallDir = "C:\"; PathScope = "None" }
+    $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = $realVersion; InstallDir = "C:\"; PathScope = "None" }
     Check "a drive root is refused" ($result.Code -ne 0) $result.Output
-    $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = "0.0.1-test"; InstallDir = $env:USERPROFILE; PathScope = "None" }
+    $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = $realVersion; InstallDir = $env:USERPROFILE; PathScope = "None" }
     Check "the user profile root is refused" ($result.Code -ne 0) $result.Output
     $junctionTarget = New-Dir "junction-target"
     $junction = Join-Path $root "junction-link"
     cmd /c mklink /J "$junction" "$junctionTarget" | Out-Null
     if (Test-Path -LiteralPath $junction) {
-        $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = "0.0.1-test"; InstallDir = $junction; PathScope = "None" }
+        $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = $realVersion; InstallDir = $junction; PathScope = "None" }
         Check "a junction destination is refused" ($result.Code -ne 0) $result.Output
         Check "nothing was written through the junction" (-not (Test-Path -LiteralPath (Join-Path $junctionTarget "recall.exe")))
         [System.IO.Directory]::Delete($junction)
@@ -252,12 +263,12 @@ try {
     $fakeProfile = New-Dir "fake-profile"
     $cargoBin = Join-Path $fakeProfile ".cargo\bin"
     New-Item -ItemType Directory -Force -Path $cargoBin | Out-Null
-    Copy-Item -LiteralPath $fixture1 -Destination (Join-Path $cargoBin "recall.exe")
+    Copy-Item -LiteralPath $Binary -Destination (Join-Path $cargoBin "recall.exe")
     $savedProfile = $env:USERPROFILE
     try {
         $env:USERPROFILE = $fakeProfile
         $otherDir = New-Dir "other-channel"
-        $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = "0.0.1-test"; InstallDir = $otherDir; PathScope = "None" }
+        $result = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = $realVersion; InstallDir = $otherDir; PathScope = "None" }
         Check "an existing cargo channel is reported" ($result.Code -eq 0 -and $result.Output -match "another Recall is installed")
         Check "the other channel is untouched" (Test-Path -LiteralPath (Join-Path $cargoBin "recall.exe"))
     } finally {
@@ -268,7 +279,7 @@ try {
     $cycleDir = New-Dir "cycle"
     $cycleOk = $true
     for ($index = 0; $index -lt 2; $index++) {
-        $install = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = "0.0.1-test"; InstallDir = $cycleDir; PathScope = "Process" }
+        $install = Invoke-Installer @{ ArtifactPath = $artifact1; Checksum = $sha1; Version = $realVersion; InstallDir = $cycleDir; PathScope = "Process" }
         $remove = Invoke-Installer @{ Uninstall = $true; InstallDir = $cycleDir; PathScope = "Process" }
         if ($install.Code -ne 0 -or $remove.Code -ne 0) { $cycleOk = $false }
         if (Test-Path -LiteralPath (Join-Path $cycleDir "recall.exe")) { $cycleOk = $false }
@@ -276,7 +287,7 @@ try {
     Check "two install/remove cycles leave nothing behind" $cycleOk
 
     Write-Host "unsupported architecture"
-    $command = "`$env:PROCESSOR_ARCHITECTURE='ARM64'; & '$installer' -ArtifactPath '$artifact1' -Checksum '$sha1' -Version '0.0.1-test' -InstallDir '$cycleDir' -PathScope None"
+    $command = "`$env:PROCESSOR_ARCHITECTURE='ARM64'; & '$installer' -ArtifactPath '$artifact1' -Checksum '$sha1' -Version '' -InstallDir '$cycleDir' -PathScope None"
     $ErrorActionPreference = "Continue"
     $output = & powershell -NoProfile -NonInteractive -Command $command 2>&1
     $armCode = $LASTEXITCODE
