@@ -1,6 +1,6 @@
 # ADR 0020 · Verified coding loop: binding verification to a proposal
 
-- **Status:** Proposed (2026-12-14). Design record only - the integration is not implemented yet.
+- **Status:** Accepted (2026-12-14), implemented by PR #31. The lifecycle, binding identities and outcome vocabulary below are unchanged; PR #31's implementation notes are collected at the end of this record.
 - **Context:** The pieces of a verified coding loop now exist separately: the agent runtime proposes edits and asks the owner (ADR 0014, 0017), the edit engine applies approved patches with digest and rollback guarantees (ADR 0017), the process runtime runs host-selected verification programs over a disposable directory with bounded capture and content-free receipts (ADR 0018), and Atlas indexes the project (ADR 0019). But the runtime currently moves from patch review straight to application: `run_verification()` is never called, so a change can be applied without ever being compiled or tested. This ADR fixes the lifecycle, the binding identities and the outcome vocabulary before the wiring is built, so that no intermediate state can claim "verified" without evidence.
 
 ## Target lifecycle
@@ -85,3 +85,31 @@ Application changes file digests, so the affected Atlas file records become stal
 - Structured diagnostics need a parser per toolchain; a first version can classify only error/warning lines and keep the raw bounded output as evidence.
 - Full-project snapshots and real compilations cost time and disk; the process runtime's limits and the disposable directory already bound them.
 - Process-tree containment and untrusted-code isolation remain prerequisites for running verification on projects the owner does not trust.
+
+## Implementation notes (PR #31)
+
+- The engine module is `verification/`: `snapshot` (disposable project copy and
+  deterministic manifest), `profile` (host-owned Rust programs and toolchain
+  discovery), `diagnostics` (structured findings) and `mod` (outcome
+  vocabulary, authorization, evidence, invalidation).
+- Snapshots are bounded in files, bytes and time, respect the read tools'
+  exclusion policy, never follow links, and copy the current working tree
+  (uncommitted changes included). The manifest is measured from the staged
+  bytes; it is re-checked before execution and before a stage result is
+  attached.
+- The effective child environment and the standard-input binding are frozen
+  into the execution request identity, so an approval can never silently cover
+  a different environment or input (see ADR 0022's PR #31 note).
+- Only `cargo` subcommands built by the host profile are runnable: `check`,
+  `build`, `test`, `fmt --check` and `clippy`. The model names capabilities in
+  its edit call; unknown names are rejected.
+- Evidence carries the outcome, per-stage receipts and diagnostics, cleanup,
+  request fingerprints and receipt identities, and the full input tuple.
+  `VerificationEvidence::invalidated_by` names the first changed fact.
+- Application remains a separate decision: after verification the edit engine
+  re-checks every binding and writes only the reviewed subset. A non-passing
+  verification never authorizes a write, and `NotRequested` (owner skip) or an
+  unsupported project can be applied only when the policy explicitly permits a
+  labeled unverified change.
+- Bounded autonomous repair (feeding diagnostics back into a new proposal) is
+  deliberately not implemented here; it is PR #32.

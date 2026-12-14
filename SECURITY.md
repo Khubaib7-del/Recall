@@ -60,8 +60,37 @@ Workspace trust authorizes local inspection only. Four authorizations stay
 separate and none implies another: local project inspection (`/project
 trust`), provider content sharing (a per-run or per-session approval),
 individual file modification (a per-patch decision in the edit review) and
-process execution (the engine's process runtime, host-only; the agent has no
-shell or execution tool).
+process execution (a per-program approval of the engine's verification run).
+
+### Verification of proposed changes
+
+After the owner reviews a proposal, Recall may compile and test the selected
+patches in a disposable copy of the project (ADR 0020). The model may only ask
+for a registered capability by name; it never supplies a program, argument,
+environment variable or working directory. The host builds the exact `cargo`
+invocation, freezes the child environment before approval, and shows the
+program, arguments, limits and isolation facts. Each stage is a separate
+authorized execution, and only a result that passed every requested stage with
+complete output, no error diagnostics, valid receipts and acceptable cleanup is
+labeled verified. A failed, cancelled, timed-out, denied or incomplete
+verification never authorizes a write.
+
+The snapshot copies the current working tree (including uncommitted changes),
+respects the same exclusion policy as the read tools, never follows links, and
+is bounded in files, bytes and time. Its deterministic manifest is re-checked
+before execution and before a result is attached; a changed input invalidates
+the result. The checkout is byte-identical until the owner separately approves
+the final application.
+
+Compiler and test output is untrusted data: terminal control sequences are
+removed, paths outside the snapshot are withheld, findings are bounded, and
+nothing is echoed raw. Project build scripts, procedural macros and tests are
+executable code - a compiler run is not a sandbox - so verify only projects
+you trust unless the host enforces the isolation you require.
+
+Report any way to make an unverified result appear verified, to change the
+approved program or snapshot after approval, to run project code outside the
+disposable copy, or to apply a patch whose verification no longer matches it.
 
 ### Process execution and containment
 
@@ -70,9 +99,12 @@ disposable directory (ADR 0018, ADR 0022). Before anything starts, the request
 is checked against a typed execution approval that binds the workspace,
 snapshot, executable, arguments, working directory, environment policy,
 limits, isolation policy and operation; missing, stale, revoked or mismatched
-approvals are refused. The child is contained immediately after spawn (a Job
-Object on Windows, its own process group on Unix) and the whole tree is
-terminated on cancellation, on deadline and after a normal exit.
+approvals are refused. On Windows the child is created suspended and only
+resumed after it is verified inside a Job Object; on Unix it is spawned as its
+own process group. The whole tree is terminated on cancellation, on deadline
+and after a normal exit. The approval also binds standard input (presence,
+length and digest) and the effective child environment by digest, so neither
+can change between approval and execution.
 
 Isolation is enforced only where the host can: Linux uses Landlock and a
 network namespace, macOS uses `sandbox-exec` write confinement and network
@@ -116,8 +148,10 @@ workspace identity, the canonical path, the exclusion policy, symlink aliases,
 overwrite rules and the base SHA-256 bound at review time, and it verifies the
 written digest afterwards. A failure rolls back the patches already written by
 the same proposal, and a rollback never overwrites a concurrent change. Edits
-are limited to UTF-8 text files whose parent directory already exists; there is
-no shell, compiler or test execution in this capability.
+are limited to UTF-8 text files whose parent directory already exists. The
+edit capability itself never executes anything; compiling and testing a
+selected subset is a separate verification step with its own execution
+approvals.
 
 Report any way to write a file without an explicit approval, to write bytes
 that differ from the approved digest, to reach an excluded path, to escape the

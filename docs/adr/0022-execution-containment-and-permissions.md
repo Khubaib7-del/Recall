@@ -67,3 +67,35 @@ ADR 0020's enum stays unchanged; the runtime supplies each value:
 - Verification programs may be run with tree containment and hard limits on all three platforms today; isolated execution is available on Linux and macOS and refused on Windows until an AppContainer backend exists.
 - A confined compiler run needs the toolchain and caches passed as explicit inputs; the integration in PR #31 must design those allowances rather than inherit the user's environment.
 - The receipt schema is now the evidence contract for the verified loop: a result can be checked against the request it claims to answer.
+
+## PR #31 corrections
+
+Independent inspection after PR #30 found four lifecycle gaps. Each was fixed and covered by a regression:
+
+1. **Standard input was not bound.** `ExecutionRequest` now carries a
+   `StdinBinding` (presence, length, SHA-256 of the exact bytes - never the
+   bytes) and the request/spec comparison checks it. An approval for one input
+   never authorizes another.
+2. **The effective environment was not bound.** `ProcessSpec::freeze_environment`
+   materializes the allowlist-derived child environment before approval;
+   `run_authorized` refuses an unfrozen spec, and the request binds a digest of
+   the effective environment (names plus a digest per value). A later host
+   change cannot alter an approved execution.
+3. **Snapshot integrity relied on a supplied digest.** The verification
+   coordinator now measures a deterministic manifest from the staged bytes and
+   re-validates exactly the recorded inputs before execution and before
+   attaching a result. Added build output is expected; a changed or missing
+   input invalidates the evidence.
+4. **Windows created the child before the job was attached.** The child is now
+   created suspended (`CREATE_SUSPENDED`), assigned to the Job Object,
+   verified with `IsProcessInJob`, and only then resumed through its primary
+   thread. A unit test proves the child cannot run before assignment. If
+   assignment or resumption fails, the child is terminated, reaped, and the run
+   is refused.
+
+Windows still has no filesystem or network isolation backend. The verification
+approval states that only containment and hard limits apply, and a confined
+policy is refused with a typed `Unsupported` outcome. AppContainer remains the
+candidate mechanism; it needs a custom `CreateProcessW` path with a
+`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` attribute list and ACL grants for
+every toolchain path, which this milestone did not implement.

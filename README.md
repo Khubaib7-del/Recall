@@ -51,11 +51,11 @@ Statuses are explicit: **implemented** (in the code, tested), **experimental** (
 | Project tools (list/search/read) | Implemented | Read-only, capability-scoped filesystem access after explicit trust; runs fully offline |
 | Atlas source graph | Implemented (foundation) | Engine-owned Rust symbol graph: typed edges with confidence, incremental digest-based updates, duplicate candidates; read-only, in-memory, never uploaded |
 | Model-driven project Q&A | Implemented (offline-verified) | The engine agent loop decides which read-only tools to run, with separate consent before any project content goes to a provider; no live run is published |
-| Owner-approved file edits | Implemented (offline-verified) | The agent proposes bounded create/update patches; the exact diff is reviewed patch by patch and written only after approval, with drift checks and rollback. No compiler or test verification yet |
+| Owner-approved file edits | Implemented (offline-verified) | The agent proposes bounded create/update patches; the exact diff is reviewed patch by patch and written only after approval, with drift checks and rollback |
+| Compiler- and test-verified edits | Implemented (offline-verified) | Selected patches are compiled and tested in a disposable project snapshot before application; only a passing result earns a verified label, and the final write still needs its own approval (ADR 0020, [guide](docs/VERIFICATION.md)) |
+| Contained verification processes | Implemented | Process-tree containment, hard limits, typed execution approvals and isolation policy (ADR 0022), wired into the agent loop |
 | Workspace management | Implemented | Workspace home, in-session project switching, folder picker, recent projects, account screen, Files explorer |
 | Live model evidence | Experimental | Needs your own `SUBQ_API_KEY`; no live receipt is published |
-| Compiler- and test-verified edits | Planned | The reviewed write path exists; running the project's checks on the result is the next milestone |
-| Contained verification processes | Implemented (engine) | Process-tree containment, hard limits, typed execution approvals and isolation policy (ADR 0022); not yet wired into the agent loop |
 | Sandboxing, Atlas graph memory, skills, MCP, routing, desktop | Planned | See the [roadmap](docs/ROADMAP.md) |
 
 ## Installation
@@ -214,10 +214,10 @@ flowchart TB
 
 How it is built today:
 
-- **Implemented** - terminal workspace, workspace home and switching, SQLite session history, SubQ chat adapter with streaming and cancellation, credential handling, the offline evidence pipeline, read-only project tools, the provider-neutral agent runtime, owner-reviewed edit proposals with bound approval and rollback.
+- **Implemented** - terminal workspace, workspace home and switching, SQLite session history, SubQ chat adapter with streaming and cancellation, credential handling, the offline evidence pipeline, read-only project tools, the provider-neutral agent runtime, owner-reviewed edit proposals with bound approval and rollback, and agent-driven verification of selected patches in a disposable project snapshot before application.
 - **Experimental** - live provider use (needs a key; unverified in public evidence), the bounded edit loop on in-memory fixtures, the scripted three-arm comparison, live model-driven project answers.
-- **Available from source** — `recall atlas` inspects Rust symbols and relationships offline. The host can run trusted verification programs separately from chat, now with process-tree containment, hard resource limits and typed execution approvals; filesystem/network isolation is enforced on Linux and macOS and refused on Windows (ADR 0022).
-- **Planned** — agent-driven verification, sandboxed workers, Atlas queries in chat, persistent graph memory, skills and MCP, model routing and the desktop client.
+- **Available from source** — `recall atlas` inspects Rust symbols and relationships offline. Verification runs host-selected `cargo` programs with process-tree containment, hard resource limits, frozen environment identity and typed execution approvals; filesystem/network isolation is enforced on Linux and macOS and refused on Windows, where the approval states that only containment and limits apply (ADR 0022).
+- **Planned** - bounded autonomous repair, sandboxed workers, Atlas queries in chat, persistent graph memory, skills and MCP, model routing and the desktop client.
 
 The [roadmap](docs/ROADMAP.md) targets Atlas chat for PR #35. The first
 [packaged preview](docs/RELEASING.md) for Windows PowerShell, npm and Cargo
