@@ -220,6 +220,8 @@ pub struct AgentStats {
     pub requests: usize,
     pub tool_calls: usize,
     pub repairs: usize,
+    /// Revised edit proposals requested after an actionable verification failure.
+    pub repair_revisions: usize,
     pub observation_bytes: u64,
     pub duplicate_calls: usize,
     /// Cumulative provider-reported usage (unmeasured fields stay `None`).
@@ -246,6 +248,9 @@ impl AgentStats {
         ];
         if self.repairs > 0 {
             parts.push(format!("{} repair turn(s)", self.repairs));
+        }
+        if self.repair_revisions > 0 {
+            parts.push(format!("{} code repair(s)", self.repair_revisions));
         }
         if let Some(prompt) = self.usage.prompt_tokens {
             parts.push(format!("{prompt} prompt tokens"));
@@ -293,6 +298,124 @@ impl AgentStats {
     }
 }
 
+/// What the task achieved, separately from whether the model's turn closed.
+///
+/// `AgentState::Completed` means the run ended normally; it does not mean the
+/// requested work happened. This is derived from actual tool, application and
+/// verification evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskOutcome {
+    /// The requested work is evidenced (a change was applied, or a question answered).
+    Completed,
+    /// Some patches were applied and others were rejected or failed.
+    PartiallyCompleted,
+    /// Nothing was applied because an approval, consent or policy refused it.
+    Blocked,
+    /// The run ended with a question that needs the owner's input.
+    AwaitingInput,
+    /// The run itself failed.
+    Failed,
+    /// Changes were proposed but verification never passed.
+    VerificationFailed,
+    /// The owner cancelled.
+    Cancelled,
+}
+
+impl TaskOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskOutcome::Completed => "task completed",
+            TaskOutcome::PartiallyCompleted => "task partially completed",
+            TaskOutcome::Blocked => "task blocked",
+            TaskOutcome::AwaitingInput => "awaiting your input",
+            TaskOutcome::Failed => "task failed",
+            TaskOutcome::VerificationFailed => "verification failed",
+            TaskOutcome::Cancelled => "task cancelled",
+        }
+    }
+
+    pub fn is_success(self) -> bool {
+        self == TaskOutcome::Completed
+    }
+}
+
+/// Derive the task outcome from the measured evidence, never from the model's
+/// claim that it finished.
+fn derive_task_outcome(
+    stop: &AgentStopReason,
+    answer: Option<&AgentAnswer>,
+    observations: &[Observation],
+    last_verification: Option<VerificationOutcome>,
+) -> TaskOutcome {
+    match stop {
+        AgentStopReason::Cancelled => TaskOutcome::Cancelled,
+        AgentStopReason::Failed(_) | AgentStopReason::BudgetExhausted(_) => TaskOutcome::Failed,
+        AgentStopReason::NoProgress(_)
+        | AgentStopReason::ProviderAccessDenied
+        | AgentStopReason::ProviderAccessRevoked => TaskOutcome::Blocked,
+        AgentStopReason::Completed => {
+            if answer.is_some_and(|answer| matches!(answer.kind, AnswerKind::Clarification { .. }))
+            {
+                return TaskOutcome::AwaitingInput;
+            }
+            let edits: Vec<&Observation> = observations
+                .iter()
+                .filter(|observation| observation.outcome.edit.is_some())
+                .collect();
+            if edits.is_empty() {
+                // A read-only answer or ordinary conversation: nothing was
+                // promised to be written.
+                return TaskOutcome::Completed;
+            }
+            let applied = edits
+                .iter()
+                .filter(|observation| {
+                    observation
+                        .outcome
+                        .edit
+                        .as_ref()
+                        .and_then(|edit| edit.apply.as_ref())
+                        .is_some_and(|report| !report.applied.is_empty())
+                })
+                .count();
+            if applied == 0 {
+                // A proposal that was only reviewed (or rejected) is never an
+                // applied implementation.
+                if last_verification.is_some_and(|outcome| !outcome.is_verified()) {
+                    return TaskOutcome::VerificationFailed;
+                }
+                return TaskOutcome::Blocked;
+            }
+            let all_clean = edits.iter().all(|observation| {
+                observation
+                    .outcome
+                    .edit
+                    .as_ref()
+                    .and_then(|edit| edit.apply.as_ref())
+                    .is_some_and(|report| report.is_success())
+            });
+            if applied == edits.len() && all_clean {
+                TaskOutcome::Completed
+            } else {
+                TaskOutcome::PartiallyCompleted
+            }
+        }
+    }
+}
+
+/// What a run learned about the credential, from real provider responses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CredentialOutcome {
+    #[default]
+    Unknown,
+    /// At least one provider response succeeded.
+    Accepted,
+    /// The provider rejected the credentials (401/403).
+    Rejected,
+    /// Throttled, timed out or unreachable: the credential is not invalidated.
+    Temporary,
+}
+
 /// Final state of a run. Kept even when a budget stops the work, so observed
 /// evidence is never discarded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,6 +423,10 @@ pub struct AgentOutcome {
     pub run_id: String,
     pub state: AgentState,
     pub stop: AgentStopReason,
+    /// What the task achieved, distinct from `state`.
+    pub task: TaskOutcome,
+    /// What the provider responses said about the credential.
+    pub credential: CredentialOutcome,
     pub answer: Option<AgentAnswer>,
     pub observations: Vec<Observation>,
     pub stats: AgentStats,
@@ -315,10 +442,13 @@ impl AgentOutcome {
             AgentStopReason::BudgetExhausted(_) => AgentState::BudgetExhausted,
             _ => AgentState::Failed,
         };
+        let task = derive_task_outcome(&stop, None, &[], None);
         Self {
             run_id: run_id.into(),
             state,
             stop,
+            task,
+            credential: CredentialOutcome::Unknown,
             answer: None,
             observations: Vec::new(),
             stats: AgentStats::default(),
@@ -516,6 +646,10 @@ struct Progress {
     partial_text: String,
     deadline: Option<tokio::time::Instant>,
     started: std::time::Instant,
+    /// The most recent verification outcome, for the task-outcome derivation.
+    last_verification: Option<VerificationOutcome>,
+    /// What the provider responses have said about the credential.
+    credential: CredentialOutcome,
 }
 
 impl Progress {
@@ -556,10 +690,18 @@ impl Progress {
             _ => AgentState::Failed,
         };
         self.stats.total_ms = self.started.elapsed().as_millis() as u64;
+        let task = derive_task_outcome(
+            &stop,
+            answer.as_ref(),
+            &self.observations,
+            self.last_verification,
+        );
         let outcome = AgentOutcome {
             run_id: std::mem::take(&mut self.run_id),
             state,
             stop,
+            task,
+            credential: self.credential,
             answer,
             observations: std::mem::take(&mut self.observations),
             stats: std::mem::take(&mut self.stats),
@@ -612,6 +754,8 @@ pub async fn run_agent<T: AgentTransport>(
             .deadline
             .map(|duration| tokio::time::Instant::now() + duration),
         started: std::time::Instant::now(),
+        last_verification: None,
+        credential: CredentialOutcome::Unknown,
     };
     let mut run_consent = RunConsent::new(&consent);
     let mut conversation = Conversation::new(
@@ -756,11 +900,20 @@ pub async fn run_agent<T: AgentTransport>(
                 continue;
             }
             Err(error) => {
+                progress.credential = match &error {
+                    ProviderError::Unauthorized => CredentialOutcome::Rejected,
+                    ProviderError::Throttled
+                    | ProviderError::Timeout
+                    | ProviderError::Network(_)
+                    | ProviderError::ServerError(_) => CredentialOutcome::Temporary,
+                    _ => progress.credential,
+                };
                 return progress
                     .finish(events, AgentStopReason::Failed(error.to_string()), None)
                     .await;
             }
         };
+        progress.credential = CredentialOutcome::Accepted;
         let call_ms = call_started.elapsed().as_millis() as u64;
         progress.stats.provider_ms += call_ms;
         progress.stats.per_request.push(RequestStat {
@@ -1092,6 +1245,7 @@ pub async fn run_agent<T: AgentTransport>(
                 &mut repair,
                 &mut repair_baseline,
                 &mut progress.stats,
+                &mut progress.last_verification,
                 &cancel,
                 progress.deadline,
                 events,
@@ -1598,6 +1752,7 @@ async fn handle_edit_candidate(
     repair: &mut RepairCoordinator,
     baseline: &mut Option<edit::EditProposal>,
     stats: &mut AgentStats,
+    last_verification: &mut Option<VerificationOutcome>,
     cancel: &watch::Receiver<bool>,
     deadline: Option<tokio::time::Instant>,
     events: &mut Sender<AgentEvent>,
@@ -1713,6 +1868,7 @@ async fn handle_edit_candidate(
         events,
     )
     .await;
+    *last_verification = Some(report.outcome);
     if *cancel.borrow() || report.outcome == VerificationOutcome::Cancelled {
         return EditStep::Stop(AgentStopReason::Cancelled);
     }
@@ -1720,6 +1876,7 @@ async fn handle_edit_candidate(
     if !permitted {
         match decide_failure(&report, &proposal, repair, baseline, events).await {
             FailureNext::Repair(note) => {
+                stats.repair_revisions += 1;
                 block_outcome(&mut outcome, &proposal, &report);
                 return EditStep::Continue {
                     outcome: Box::new(outcome),
@@ -1818,6 +1975,7 @@ async fn handle_edit_candidate(
                 events,
             )
             .await;
+            *last_verification = Some(report.outcome);
             if *cancel.borrow() || report.outcome == VerificationOutcome::Cancelled {
                 return EditStep::Stop(AgentStopReason::Cancelled);
             }
@@ -1825,6 +1983,7 @@ async fn handle_edit_candidate(
             if !permitted {
                 match decide_failure(&report, &proposal, repair, baseline, events).await {
                     FailureNext::Repair(note) => {
+                        stats.repair_revisions += 1;
                         block_outcome(&mut outcome, &proposal, &report);
                         return EditStep::Continue {
                             outcome: Box::new(outcome),
@@ -2183,6 +2342,8 @@ mod tests {
             run_id: String::from("run-1"),
             state: AgentState::Completed,
             stop: AgentStopReason::Completed,
+            task: TaskOutcome::Completed,
+            credential: CredentialOutcome::Unknown,
             answer: None,
             observations: Vec::new(),
             stats: AgentStats {

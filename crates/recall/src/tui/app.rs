@@ -1220,6 +1220,8 @@ pub struct AppState {
     pub agent_usage: crate::provider::UsageAccumulator,
     /// Summary of the last finished run, for `/evidence`.
     pub last_agent_run: Option<LastAgentRun>,
+    /// What the last run's task actually achieved, distinct from its lifecycle.
+    pub last_task_outcome: Option<crate::agent::TaskOutcome>,
 }
 
 /// What the last agent run did, without its raw output.
@@ -1556,6 +1558,7 @@ impl AppState {
             agent_started_ms: None,
             agent_usage: crate::provider::UsageAccumulator::default(),
             last_agent_run: None,
+            last_task_outcome: None,
         }
     }
 
@@ -1587,8 +1590,23 @@ impl AppState {
             self.height,
             self.sidebar_open,
             self.sidebar_docked(),
-            self.composer.lines().len() as u16,
+            self.composer_layout().visible_rows as u16,
         )
+    }
+
+    /// The one visual layout of the composer for the current terminal size.
+    /// Rendering, the cursor, scrolling and mouse hit-testing all read it.
+    pub fn composer_layout(&self) -> crate::tui::text::ComposerLayout {
+        let probe = layout::workspace(
+            self.width,
+            self.height,
+            self.sidebar_open,
+            self.sidebar_docked(),
+            1,
+        );
+        let inner_width = probe.composer.width.saturating_sub(2);
+        self.composer
+            .visual_layout(inner_width, layout::composer_visible_rows(self.height))
     }
 
     /// Whether the empty-state home composition is showing.
@@ -1601,7 +1619,11 @@ impl AppState {
     pub fn composer_rect(&self) -> ratatui::layout::Rect {
         let rects = self.workspace_rects();
         if self.at_home() {
-            layout::home_layout(rects.conversation, self.composer.lines().len() as u16).composer
+            layout::home_layout(
+                rects.conversation,
+                self.composer_layout().visible_rows as u16,
+            )
+            .composer
         } else {
             rects.composer
         }
@@ -3259,11 +3281,11 @@ fn composer_pointer(state: &mut AppState, column: u16, row: u16, extend: bool) -
     {
         return false;
     }
-    let (cursor_line, _) = state.composer.cursor_position();
-    let start = layout::composer_view_start(cursor_line, inner_h as usize);
-    let line = start + (row - inner_y) as usize;
+    let composer_layout = state.composer_layout();
     let column = (column - inner_x) as usize;
-    let index = state.composer.index_at(line, column);
+    let index = state
+        .composer
+        .index_at_visual(&composer_layout, (row - inner_y) as usize, column);
     if extend {
         state.composer.set_cursor(index, true);
         return true;
@@ -3737,17 +3759,25 @@ fn complete_slash(state: &mut AppState) {
 }
 
 fn chat_send(state: &mut AppState) -> Vec<Effect> {
-    let text = state.composer.trimmed();
-    if text.is_empty() {
+    // The exact draft is submitted: intentional leading indentation, empty
+    // lines and trailing newlines are the user's text, not noise to trim.
+    let text = state.composer.text();
+    if text.trim().is_empty() {
         return Vec::new();
     }
     // Commands stay available while a request runs (quit, status, cancel by
     // /new's refusal); only ordinary messages wait for the active request.
-    if text.starts_with('/') {
+    let trimmed = text.trim();
+    if trimmed.starts_with('/') {
         state.composer.clear();
-        return execute_command(state, &text);
+        return execute_command(state, trimmed);
     }
     if state.chat_phase.is_active() {
+        // Never lose input while a request runs: a line break from a paste
+        // that arrived as key events stays in the draft instead of vanishing.
+        if !state.composer.is_empty() {
+            state.composer.insert("\n");
+        }
         return Vec::new();
     }
     let request_id = state.next_request_id;
@@ -3807,6 +3837,7 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
     state.agent_state = Some(crate::agent::AgentState::Preparing);
     state.agent_started_ms = Some(state.elapsed_ms);
     state.agent_usage = crate::provider::UsageAccumulator::default();
+    state.last_task_outcome = None;
     state.follow_tail = true;
     let mut effects = vec![Effect::StartAgent {
         request_id,
@@ -5222,6 +5253,13 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
     state.agent_answer_open = false;
     state.agent_state = Some(outcome.state);
     state.agent_started_ms = None;
+    state.last_task_outcome = Some(outcome.task);
+    // A real provider response is the only evidence that the credential works.
+    match outcome.credential {
+        crate::agent::CredentialOutcome::Accepted => state.connection = ConnectionView::verified(),
+        crate::agent::CredentialOutcome::Rejected => state.connection = ConnectionView::rejected(),
+        _ => {}
+    }
     // Cumulative usage: one add per provider response, never per streamed
     // update, so repeated usage frames cannot double count.
     let mut usage = crate::provider::UsageAccumulator::default();
@@ -5272,9 +5310,31 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
                 .text
                 .push_str(&format!("  stopped: {}\n", outcome.summary()));
         }
+        // The task outcome is separate from the model turn: a proposal that was
+        // never applied is not a completed coding task.
+        entry
+            .text
+            .push_str(&format!("  task · {}\n", outcome.task.label()));
         entry
             .text
             .push_str(&format!("  run · {}", outcome.stats.telemetry_line()));
+    }
+    if !outcome.task.is_success() {
+        let kind = match outcome.task {
+            crate::agent::TaskOutcome::Failed => NoticeKind::Error,
+            crate::agent::TaskOutcome::Blocked
+            | crate::agent::TaskOutcome::VerificationFailed
+            | crate::agent::TaskOutcome::PartiallyCompleted => NoticeKind::Warning,
+            _ => NoticeKind::Info,
+        };
+        state.notify(
+            kind,
+            format!(
+                "{} · the model turn {}.",
+                outcome.task.label(),
+                outcome.stop.label()
+            ),
+        );
     }
     state.chat_phase = match &outcome.stop {
         AgentStopReason::Completed => ChatPhase::Completed {
@@ -5462,6 +5522,8 @@ fn chat_finished(
                 request_id,
                 elapsed_ms,
             };
+            // The provider answered, so the credential is proven for this session.
+            state.connection = ConnectionView::verified();
             if usage.is_some() {
                 state.last_usage = usage.clone();
             }
@@ -5477,7 +5539,17 @@ fn chat_finished(
                 entry.cancelled = true;
             }
         }
-        ChatOutcome::Failed { message, .. } => {
+        ChatOutcome::Failed { message, kind } => {
+            // Only a real rejection invalidates the credential; a throttle,
+            // timeout or outage keeps it stored.
+            match kind {
+                FailureKind::Unauthorized => state.connection = ConnectionView::rejected(),
+                FailureKind::Throttled
+                | FailureKind::Timeout
+                | FailureKind::Network
+                | FailureKind::Server => {}
+                FailureKind::Other => {}
+            }
             state.chat_phase = ChatPhase::Failed {
                 request_id,
                 message: message.clone(),
@@ -7503,6 +7575,8 @@ mod tests {
             run_id: String::from("run-1"),
             state: crate::agent::AgentState::Completed,
             stop: AgentStopReason::Completed,
+            task: crate::agent::TaskOutcome::Completed,
+            credential: crate::agent::CredentialOutcome::Unknown,
             answer: Some(crate::agent::decision::AgentAnswer {
                 kind: crate::agent::decision::AnswerKind::Answer,
                 text: text.to_string(),
@@ -7620,6 +7694,129 @@ mod tests {
             other => panic!("expected a review resolution, got {other:?}"),
         }
         assert!(app.patch_review.is_none());
+    }
+
+    #[test]
+    fn final_review_is_a_separate_post_verification_decision() {
+        let mut app = agent_state(21);
+        let proposal = crate::tools::edit::sample_proposal("app-final");
+        let proposal_id = proposal.proposal_id.clone();
+        let count = proposal.patch_count();
+        let request = crate::agent::patch_review::FinalReviewRequest {
+            workspace: String::from("demo"),
+            proposal,
+            context: crate::agent::patch_review::FinalReviewContext {
+                outcome: crate::verification::VerificationOutcome::Passed,
+                failure: None,
+                verified: true,
+                unverified: false,
+                evidence_digest: String::from("evidence-digest"),
+                verified_selection: (0..count).collect(),
+                stage_lines: vec![String::from("build: passed in 1.0s")],
+                diagnostic_lines: Vec::new(),
+                attempt_lines: vec![String::from("attempt 1 · failed")],
+                warnings: Vec::new(),
+            },
+        };
+        let binding = request.binding();
+        feed_agent(
+            &mut app,
+            21,
+            AgentEvent::FinalReviewNeeded {
+                request: Box::new(request),
+            },
+        );
+        assert!(app.patch_review.as_ref().unwrap().is_final());
+        reduce(&mut app, AppEvent::Key(Key::Char('a')));
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        match &effects[0] {
+            Effect::ResolveFinalReview { request_id, answer } => {
+                assert_eq!(*request_id, 21);
+                assert_eq!(answer.proposal_id, proposal_id);
+                assert_eq!(answer.binding, binding, "bound to what was shown");
+                assert_eq!(answer.decisions, vec![PatchDecision::Apply; count]);
+            }
+            other => panic!("expected a final review resolution, got {other:?}"),
+        }
+        assert!(app.patch_review.is_none());
+    }
+
+    #[test]
+    fn the_unconfined_opt_in_defaults_to_refusing() {
+        let mut app = agent_state(22);
+        let request = crate::verification::UnconfinedOptIn {
+            workspace: String::from("demo"),
+            profile: String::from("rust-cargo"),
+            requested_isolation: String::from("filesystem confined, network denied"),
+            enforceable: String::from("containment and limits only"),
+            stages: vec![crate::verification::VerificationCapability::Build],
+        };
+        feed_agent(
+            &mut app,
+            22,
+            AgentEvent::Verification(Box::new(
+                crate::agent::VerificationUpdate::UnconfinedOptInNeeded(Box::new(request.clone())),
+            )),
+        );
+        assert!(app.isolation.is_some());
+        // Enter takes the safe first option: refuse.
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert_eq!(
+            effects,
+            vec![Effect::ResolveIsolation {
+                request_id: 22,
+                allow: false,
+            }]
+        );
+        assert!(app.isolation.is_none());
+        // An explicit 'y' is the only way to allow it.
+        feed_agent(
+            &mut app,
+            22,
+            AgentEvent::Verification(Box::new(
+                crate::agent::VerificationUpdate::UnconfinedOptInNeeded(Box::new(request)),
+            )),
+        );
+        let effects = reduce(&mut app, AppEvent::Key(Key::Char('y')));
+        assert_eq!(
+            effects,
+            vec![Effect::ResolveIsolation {
+                request_id: 22,
+                allow: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_blocked_task_is_not_shown_as_completed_and_a_real_reply_verifies_the_credential() {
+        let mut app = agent_state(23);
+        app.connection = ConnectionView::stored();
+        let mut outcome = answer_outcome("Done.");
+        outcome.task = crate::agent::TaskOutcome::Blocked;
+        outcome.credential = crate::agent::CredentialOutcome::Accepted;
+        feed_agent(&mut app, 23, AgentEvent::Finished(Box::new(outcome)));
+        assert_eq!(app.connection, ConnectionView::verified());
+        assert_eq!(
+            app.last_task_outcome,
+            Some(crate::agent::TaskOutcome::Blocked)
+        );
+        assert!(app.notice_text().unwrap().contains("task blocked"));
+        let line =
+            crate::tui::render::chat::activity_line(&app, &crate::tui::theme::Theme::graphite())
+                .unwrap();
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.to_string())
+            .collect();
+        assert!(text.contains("task blocked"), "{text}");
+        // A rejected credential is shown as rejected, not as verified.
+        let mut app = agent_state(24);
+        app.connection = ConnectionView::stored();
+        let mut outcome = answer_outcome("Rejected.");
+        outcome.credential = crate::agent::CredentialOutcome::Rejected;
+        feed_agent(&mut app, 24, AgentEvent::Finished(Box::new(outcome)));
+        assert_eq!(app.connection, ConnectionView::rejected());
     }
 
     #[test]

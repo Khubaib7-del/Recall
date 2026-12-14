@@ -203,7 +203,12 @@ pub fn agent_activity_label(state: crate::agent::AgentState) -> &'static str {
 /// One row of the activity indicator: a shimmering infinity mark, the state
 /// label and measured elapsed time. Only real engine states are shown.
 pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
-    let agent_label = state.agent_state.map(agent_activity_label);
+    // Once a run ends, what is shown is what the task achieved - not the
+    // model's turn lifecycle, which always says "Completed".
+    let agent_label = match (state.agent_active, state.last_task_outcome) {
+        (None, Some(task)) => Some(task.label()),
+        _ => state.agent_state.map(agent_activity_label),
+    };
     let label = match agent_label {
         Some(label) => label,
         None => match &state.chat_phase {
@@ -342,35 +347,55 @@ fn user_message(entry: &TranscriptEntry, width: usize, theme: &Theme) -> Vec<Lin
     lines
 }
 
-fn composer_content(state: &AppState, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
-    let lines = state.composer.lines();
-    let (cursor_line, cursor_column) = state.composer.cursor_position();
-    let start = cursor_line.saturating_sub(rows.saturating_sub(1));
+fn composer_content(
+    state: &AppState,
+    layout: &crate::tui::text::ComposerLayout,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    use crate::tui::text::char_cells;
+    let selection = state.composer.selection();
     let mut out = Vec::new();
-    for (index, text) in lines.iter().enumerate().skip(start).take(rows) {
-        if index == cursor_line {
-            let (before, after) = split_at_column(text, cursor_column);
-            let mut spans = vec![Span::styled(before, Style::default().fg(theme.text))];
-            spans.push(Span::styled(" ", Style::default().bg(theme.peach)));
-            spans.push(Span::styled(after, Style::default().fg(theme.text)));
-            out.push(Line::from(spans));
-        } else {
-            out.push(Line::from(Span::styled(
-                text.clone(),
-                Style::default().fg(theme.text),
-            )));
+    for (offset, row) in layout.visible().enumerate() {
+        let row_index = layout.start_row + offset;
+        let base = state.composer.line_base(row.line) + row.start;
+        let cursor_here = row_index == layout.cursor_row;
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut text = String::new();
+        let mut style = Style::default().fg(theme.text);
+        let mut cells = 0usize;
+        let mut cursor_drawn = !cursor_here;
+        fn flush(spans: &mut Vec<Span<'static>>, text: &mut String, style: Style) {
+            if !text.is_empty() {
+                spans.push(Span::styled(std::mem::take(text), style));
+            }
         }
+        for (index_in_row, character) in row.text.chars().enumerate() {
+            if !cursor_drawn && cells >= layout.cursor_column as usize {
+                flush(&mut spans, &mut text, style);
+                spans.push(Span::styled(" ", Style::default().bg(theme.peach)));
+                cursor_drawn = true;
+            }
+            let index = base + index_in_row;
+            let selected = selection.is_some_and(|(start, end)| index >= start && index < end);
+            let wanted = if selected {
+                Style::default().fg(theme.ink).bg(theme.assistant)
+            } else {
+                Style::default().fg(theme.text)
+            };
+            if wanted != style {
+                flush(&mut spans, &mut text, style);
+                style = wanted;
+            }
+            text.push(character);
+            cells += char_cells(character, cells);
+        }
+        flush(&mut spans, &mut text, style);
+        if !cursor_drawn {
+            spans.push(Span::styled(" ", Style::default().bg(theme.peach)));
+        }
+        out.push(Line::from(spans));
     }
     out
-}
-
-fn split_at_column(text: &str, column: usize) -> (String, String) {
-    let split = text
-        .char_indices()
-        .nth(column)
-        .map(|(index, _)| index)
-        .unwrap_or(text.len());
-    (text[..split].to_string(), text[split..].to_string())
 }
 
 fn draw_composer_at(
@@ -378,6 +403,7 @@ fn draw_composer_at(
     state: &AppState,
     theme: &Theme,
     rect: ratatui::layout::Rect,
+    composer_layout: &crate::tui::text::ComposerLayout,
 ) {
     let border = if state.palette_open {
         theme.iris
@@ -391,7 +417,7 @@ fn draw_composer_at(
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     frame.render_widget(
-        Paragraph::new(composer_content(state, inner.height as usize, theme)),
+        Paragraph::new(composer_content(state, composer_layout, theme)),
         inner,
     );
 }
@@ -419,6 +445,7 @@ fn draw_home(
     theme: &Theme,
     level: GraphicsLevel,
     home: layout::HomeLayout,
+    composer_layout: &crate::tui::text::ComposerLayout,
 ) {
     let mark = silk::large(level, layout::HOME_MARK_WIDTH as usize, None);
     frame.render_widget(Paragraph::new(mark), home.mark);
@@ -442,7 +469,7 @@ fn draw_home(
         .alignment(Alignment::Center),
         home.text,
     );
-    draw_composer_at(frame, state, theme, home.composer);
+    draw_composer_at(frame, state, theme, home.composer, composer_layout);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             "/ commands · Ctrl+K palette · type to begin",
@@ -460,6 +487,7 @@ fn draw_conversation(
     rects: layout::WorkspaceRects,
     cache: &mut TranscriptCache,
     _level: GraphicsLevel,
+    composer_layout: &crate::tui::text::ComposerLayout,
 ) {
     let transcript_rect = rects.transcript;
     let reading = (transcript_rect.width.saturating_sub(6)).min(MAX_READING_WIDTH) as usize;
@@ -636,30 +664,32 @@ fn draw_conversation(
         );
     }
 
-    draw_composer_at(frame, state, theme, rects.composer);
+    draw_composer_at(frame, state, theme, rects.composer, composer_layout);
     frame.render_widget(Paragraph::new(footer_line(state, theme)), rects.footer);
 }
 
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut TranscriptCache) {
     // One geometry for rendering and hit-testing: a docked sidebar shrinks the
-    // conversation column, an overlay drawer floats above it.
+    // conversation column, an overlay drawer floats above it. The composer's
+    // visual layout is shared with the reducer's hit-testing.
+    let composer_layout = state.composer_layout();
     let rects = layout::workspace(
         frame.area().width,
         frame.area().height,
         state.sidebar_open,
         state.sidebar_docked(),
-        state.composer.lines().len() as u16,
+        composer_layout.visible_rows as u16,
     );
     let level = GraphicsLevel::from_env(theme).unwrap_or(GraphicsLevel::Mono);
     let home = state.transcript.is_empty() && state.composer.is_empty();
     let home_rects =
-        home.then(|| layout::home_layout(rects.conversation, state.composer.lines().len() as u16));
+        home.then(|| layout::home_layout(rects.conversation, composer_layout.visible_rows as u16));
 
     frame.render_widget(Paragraph::new(header_line(state, theme)), rects.header);
 
     match home_rects {
-        Some(home_rects) => draw_home(frame, state, theme, level, home_rects),
-        None => draw_conversation(frame, state, theme, rects, cache, level),
+        Some(home_rects) => draw_home(frame, state, theme, level, home_rects, &composer_layout),
+        None => draw_conversation(frame, state, theme, rects, cache, level, &composer_layout),
     }
 
     // One notification row immediately above the composer, wherever the
