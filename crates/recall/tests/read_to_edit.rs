@@ -860,7 +860,8 @@ async fn calculator_acceptance_reads_repairs_verifies_and_applies() {
         }
     }
     let outcome = run.await.unwrap();
-    assert_eq!(outcome.stop, AgentStopReason::Completed, "{reports:#?}");
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    assert_eq!(outcome.task, recall::agent::TaskOutcome::Completed);
     assert!(final_review_seen, "the final review happened");
 
     // The provider genuinely consumed the observation's identity.

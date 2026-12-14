@@ -390,39 +390,35 @@ fn derive_task_outcome(
                 // promised to be written.
                 return TaskOutcome::Completed;
             }
-            let applied = edits
-                .iter()
-                .filter(|observation| {
-                    observation
-                        .outcome
-                        .edit
-                        .as_ref()
-                        .and_then(|edit| edit.apply.as_ref())
-                        .is_some_and(|report| !report.applied.is_empty())
-                })
-                .count();
-            if applied == 0 {
-                // A proposal that was only reviewed (or rejected) is never an
-                // applied implementation.
-                if last_verification.is_some_and(|outcome| {
-                    !outcome.is_verified() && outcome != VerificationOutcome::NotRequested
-                }) {
-                    return TaskOutcome::VerificationFailed;
+            // The latest candidate is authoritative: an earlier failed
+            // proposal that was superseded by a repair revision says nothing
+            // about the task's final state (the attempt history is shown
+            // separately).
+            let last = edits.last().copied().unwrap();
+            let apply = last
+                .outcome
+                .edit
+                .as_ref()
+                .and_then(|edit| edit.apply.as_ref());
+            match apply {
+                Some(report) if !report.applied.is_empty() => {
+                    if report.is_success() && report.rejected.is_empty() {
+                        TaskOutcome::Completed
+                    } else {
+                        TaskOutcome::PartiallyCompleted
+                    }
                 }
-                return TaskOutcome::Blocked;
-            }
-            let all_clean = edits.iter().all(|observation| {
-                observation
-                    .outcome
-                    .edit
-                    .as_ref()
-                    .and_then(|edit| edit.apply.as_ref())
-                    .is_some_and(|report| report.is_success())
-            });
-            if applied == edits.len() && all_clean {
-                TaskOutcome::Completed
-            } else {
-                TaskOutcome::PartiallyCompleted
+                _ => {
+                    // A proposal that was only reviewed (or rejected) is never
+                    // an applied implementation.
+                    if last_verification.is_some_and(|outcome| {
+                        !outcome.is_verified() && outcome != VerificationOutcome::NotRequested
+                    }) {
+                        TaskOutcome::VerificationFailed
+                    } else {
+                        TaskOutcome::Blocked
+                    }
+                }
             }
         }
     }
