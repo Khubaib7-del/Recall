@@ -4718,6 +4718,10 @@ fn verification_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             state.verification = Some(prompt);
             Vec::new()
         }
+        Key::CtrlC => {
+            state.verification = None;
+            cancel_active(state, CancelReason::CtrlC)
+        }
         _ => Vec::new(),
     }
 }

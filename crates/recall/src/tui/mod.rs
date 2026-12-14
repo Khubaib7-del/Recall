@@ -413,9 +413,13 @@ impl Worker {
                     Ok((config, scope)) => {
                         // The host owns the profile and the programs; the
                         // model only names capabilities. Isolation is offered
-                        // only where the host can enforce it.
-                        let mode = crate::verification::VerificationProfile::host_isolation_mode();
-                        let session =
+                        // only where the host can enforce it, and a project
+                        // without a registered profile is not called
+                        // unverified by mistake: verification is simply not
+                        // requested there.
+                        let session = if project_dir.join("Cargo.toml").is_file() {
+                            let mode =
+                                crate::verification::VerificationProfile::host_isolation_mode();
                             match crate::verification::VerificationProfile::discover_rust(mode) {
                                 Ok(profile) => crate::verification::VerificationSession::enabled(
                                     crate::verification::Verifier::new(
@@ -429,7 +433,10 @@ impl Worker {
                                         error.to_string(),
                                     )
                                 }
-                            };
+                            }
+                        } else {
+                            crate::verification::VerificationSession::disabled()
+                        };
                         let verification = crate::agent::VerificationRun {
                             session,
                             gate: crate::verification::VerificationGate::Channel(verification_rx),
