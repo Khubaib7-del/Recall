@@ -8,10 +8,10 @@
 
 use recall::process_runtime::{
     isolation_capabilities, run_authorized, run_process, run_process_with_id, run_verification,
-    ApprovalEvidence, ApprovalScope, DenialReason, DisposableDir, EnvironmentPolicy,
-    ExecutionAuthority, ExecutionGate, ExecutionOperation, ExecutionRequest, ExitKind,
-    FilesystemPolicy, IsolationPolicy, NetworkPolicy, ProcessError, ProcessLimits, ProcessSpec,
-    ProcessStatus, VerificationProgram,
+    ApprovalEvidence, ApprovalScope, DenialReason, DisposableDir, ExecutionAuthority,
+    ExecutionGate, ExecutionOperation, ExecutionRequest, ExitKind, FilesystemPolicy,
+    IsolationPolicy, NetworkPolicy, ProcessError, ProcessLimits, ProcessSpec, ProcessStatus,
+    VerificationProgram,
 };
 use recall::tools::Cancellation;
 use std::path::PathBuf;
@@ -705,27 +705,17 @@ fn request_for(
     workspace: &str,
     snapshot: &str,
 ) -> ExecutionRequest {
-    let mut environment = EnvironmentPolicy::allowlist_only();
-    for (name, value) in spec.environment() {
-        environment = environment.with(name.clone(), value.clone());
-    }
-    ExecutionRequest::new(
-        workspace,
-        snapshot,
-        spec.program().to_path_buf(),
-        spec.arguments().to_vec(),
-        dir.work().to_path_buf(),
-        environment,
-        spec.process_limits().clone(),
-        spec.isolation_policy().clone(),
-        ExecutionOperation::Other,
-    )
+    assert!(
+        spec.environment_is_frozen(),
+        "an authorized request binds a frozen environment"
+    );
+    ExecutionRequest::for_spec(workspace, snapshot, spec, dir, ExecutionOperation::Other)
 }
 
 #[test]
 fn an_authorized_execution_is_bound_and_recorded() {
     let dir = DisposableDir::new().unwrap();
-    let spec = fixture("echo").arg("reviewed");
+    let spec = fixture("echo").arg("reviewed").freeze_environment();
     let request = request_for(&spec, &dir, "project-1", "snapshot-1");
     let authority = ExecutionAuthority::new();
     let mut grant = authority.approve_once(&request);
@@ -735,7 +725,7 @@ fn an_authorized_execution_is_bound_and_recorded() {
         &request,
         Some(&mut grant),
         &spec,
-        &dir,
+        dir.work(),
         &Cancellation::new(),
     )
     .unwrap();
@@ -761,7 +751,7 @@ fn an_authorized_execution_is_bound_and_recorded() {
 #[test]
 fn execution_without_approval_is_refused_and_runs_nothing() {
     let dir = DisposableDir::new().unwrap();
-    let spec = fixture("touch");
+    let spec = fixture("touch").freeze_environment();
     let request = request_for(&spec, &dir, "project-1", "snapshot-1");
     let authority = ExecutionAuthority::new();
     let error = run_authorized(
@@ -769,7 +759,7 @@ fn execution_without_approval_is_refused_and_runs_nothing() {
         &request,
         None,
         &spec,
-        &dir,
+        dir.work(),
         &Cancellation::new(),
     )
     .unwrap_err();
@@ -783,7 +773,7 @@ fn execution_without_approval_is_refused_and_runs_nothing() {
 #[test]
 fn a_revoked_approval_is_refused() {
     let dir = DisposableDir::new().unwrap();
-    let spec = fixture("touch");
+    let spec = fixture("touch").freeze_environment();
     let request = request_for(&spec, &dir, "project-1", "snapshot-1");
     let authority = ExecutionAuthority::new();
     let mut grant = authority.approve_session(&request);
@@ -793,7 +783,7 @@ fn a_revoked_approval_is_refused() {
         &request,
         Some(&mut grant),
         &spec,
-        &dir,
+        dir.work(),
         &Cancellation::new(),
     )
     .unwrap_err();
@@ -804,7 +794,7 @@ fn a_revoked_approval_is_refused() {
 #[test]
 fn approvals_never_cross_workspaces_or_snapshots() {
     let dir = DisposableDir::new().unwrap();
-    let spec = fixture("touch");
+    let spec = fixture("touch").freeze_environment();
     let authority = ExecutionAuthority::new();
     let approved = request_for(&spec, &dir, "project-1", "snapshot-1");
 
@@ -816,7 +806,7 @@ fn approvals_never_cross_workspaces_or_snapshots() {
             &other_workspace,
             Some(&mut grant),
             &spec,
-            &dir,
+            dir.work(),
             &Cancellation::new()
         )
         .unwrap_err(),
@@ -831,7 +821,7 @@ fn approvals_never_cross_workspaces_or_snapshots() {
             &stale_snapshot,
             Some(&mut grant),
             &spec,
-            &dir,
+            dir.work(),
             &Cancellation::new()
         )
         .unwrap_err(),
@@ -843,7 +833,7 @@ fn approvals_never_cross_workspaces_or_snapshots() {
 #[test]
 fn a_request_must_describe_the_process_it_authorizes() {
     let dir = DisposableDir::new().unwrap();
-    let spec = fixture("echo").arg("approved");
+    let spec = fixture("echo").arg("approved").freeze_environment();
     let request = request_for(&spec, &dir, "project-1", "snapshot-1");
     let authority = ExecutionAuthority::new();
     let mut grant = authority.approve_once(&request);
@@ -854,7 +844,7 @@ fn a_request_must_describe_the_process_it_authorizes() {
         &request,
         Some(&mut grant),
         &other,
-        &dir,
+        dir.work(),
         &Cancellation::new(),
     )
     .unwrap_err();

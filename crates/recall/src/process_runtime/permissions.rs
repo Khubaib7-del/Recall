@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::sandbox::{IsolationPolicy, NetworkPolicy};
-use super::ProcessLimits;
+use super::{DisposableDir, ProcessLimits, ProcessSpec};
 
 /// What a program is being run for. Bound into the approval: a build approval
 /// never covers a test run.
@@ -134,6 +134,53 @@ impl Default for EnvironmentPolicy {
     }
 }
 
+/// How standard input is bound to an approval.
+///
+/// The bytes themselves are never stored here: only whether stdin is supplied,
+/// its length and the SHA-256 of exactly those bytes. An approval for one input
+/// therefore never authorizes another, and a receipt can commit to the binding
+/// without persisting potentially sensitive data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StdinBinding {
+    present: bool,
+    length: usize,
+    digest: String,
+}
+
+impl StdinBinding {
+    /// Bind the exact input a spec would write (or its absence).
+    pub fn of(bytes: Option<&[u8]>) -> Self {
+        match bytes {
+            Some(bytes) => Self {
+                present: true,
+                length: bytes.len(),
+                digest: sha256_hex(bytes),
+            },
+            None => Self {
+                present: false,
+                length: 0,
+                digest: sha256_hex(b""),
+            },
+        }
+    }
+
+    pub fn is_present(&self) -> bool {
+        self.present
+    }
+
+    pub fn length(&self) -> usize {
+        self.length
+    }
+
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    fn binding_text(&self) -> String {
+        format!("{}:{}:{}", self.present, self.length, self.digest)
+    }
+}
+
 /// The immutable facts one execution approval is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionRequest {
@@ -143,6 +190,10 @@ pub struct ExecutionRequest {
     arguments: Vec<String>,
     working_directory: PathBuf,
     environment: EnvironmentPolicy,
+    /// Digest of the effective child environment that was frozen before
+    /// approval. `None` only for requests that never claim one.
+    effective_environment: Option<String>,
+    stdin: StdinBinding,
     limits: ProcessLimits,
     isolation: IsolationPolicy,
     operation: ExecutionOperation,
@@ -168,10 +219,62 @@ impl ExecutionRequest {
             arguments,
             working_directory: working_directory.into(),
             environment,
+            effective_environment: None,
+            stdin: StdinBinding::of(None),
             limits,
             isolation,
             operation,
         }
+    }
+
+    /// Bind standard input by length and digest, never by content.
+    pub fn with_stdin_bytes(mut self, stdin: Option<&[u8]>) -> Self {
+        self.stdin = StdinBinding::of(stdin);
+        self
+    }
+
+    /// Bind the effective environment the child will actually receive.
+    pub fn with_effective_environment(mut self, digest: impl Into<String>) -> Self {
+        self.effective_environment = Some(digest.into());
+        self
+    }
+
+    /// Build a request that exactly describes `spec` running in
+    /// `working_directory`, including the frozen effective environment and the
+    /// stdin binding. This is the constructor a verification path should use:
+    /// every fact the child will see is bound before the owner approves.
+    pub fn for_spec(
+        workspace_id: impl Into<String>,
+        snapshot_digest: impl Into<String>,
+        spec: &ProcessSpec,
+        working_directory: &DisposableDir,
+        operation: ExecutionOperation,
+    ) -> Self {
+        let mut environment = EnvironmentPolicy::allowlist_only();
+        for (name, value) in spec.environment() {
+            environment = environment.with(name.clone(), value.clone());
+        }
+        Self::new(
+            workspace_id,
+            snapshot_digest,
+            spec.program().to_path_buf(),
+            spec.arguments().to_vec(),
+            working_directory.work().to_path_buf(),
+            environment,
+            spec.process_limits().clone(),
+            spec.isolation_policy().clone(),
+            operation,
+        )
+        .with_effective_environment(spec.effective_environment_digest())
+        .with_stdin_bytes(spec.stdin_bytes())
+    }
+
+    pub fn stdin_binding(&self) -> &StdinBinding {
+        &self.stdin
+    }
+
+    pub fn effective_environment_digest(&self) -> Option<&str> {
+        self.effective_environment.as_deref()
     }
 
     pub fn workspace_id(&self) -> &str {
@@ -237,6 +340,10 @@ impl ExecutionRequest {
             self.working_directory.display().to_string(),
         );
         add("environment", self.environment.binding_text());
+        if let Some(effective) = &self.effective_environment {
+            add("effective_environment", effective.clone());
+        }
+        add("stdin", self.stdin.binding_text());
         add("limits", self.limits.binding_text());
         add("filesystem", format!("{:?}", self.isolation.filesystem));
         add(
@@ -714,6 +821,12 @@ mod tests {
         variants.push(changed);
         let mut changed = base.clone();
         changed.operation = ExecutionOperation::Test;
+        variants.push(changed);
+        let changed = base.clone().with_stdin_bytes(Some(b"input"));
+        variants.push(changed);
+        let changed = base
+            .clone()
+            .with_effective_environment("effective-environment-digest");
         variants.push(changed);
         for variant in variants {
             assert_ne!(base.fingerprint(), variant.fingerprint());

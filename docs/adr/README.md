@@ -25,6 +25,6 @@ not rewritten later: a superseding decision gets a new number.
 | [0017](0017-bounded-edit-proposals-and-owner-approval.md) | Bounded edit proposals, exact diff review and owner-approved application | Accepted |
 | [0018](0018-process-runtime-for-trusted-verification.md) | Process runtime for trusted verification programs | Accepted (containment and isolation amended by 0022) |
 | [0019](0019-atlas-source-graph-and-project-memory-foundation.md) | Atlas source graph and project-memory foundation | Accepted |
-| [0020](0020-verified-coding-loop-integration.md) | Verified coding loop: binding verification to a proposal | Proposed |
+| [0020](0020-verified-coding-loop-integration.md) | Verified coding loop: binding verification to a proposal | Accepted (implemented by PR #31) |
 | [0021](0021-distribution-channels-and-native-packaging.md) | Distribution channels and native packaging | Proposed |
 | [0022](0022-execution-containment-and-permissions.md) | Execution containment, permissions and platform guarantees | Accepted |

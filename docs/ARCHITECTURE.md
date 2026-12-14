@@ -41,6 +41,9 @@ crates/recall/
                         duplicate candidates
   src/agent/            provider-neutral agent runtime: capabilities, consent,
                         context assembly, decision contracts and evidence
+  src/verification/     verified coding loop: disposable project snapshots with
+                        deterministic manifests, host-owned Rust profiles,
+                        structured diagnostics, typed evidence and invalidation
   src/auth.rs           credential store interface, OS keyring, session fallback
   src/chat.rs           free-form multi-turn conversation and the line session
   src/session_store.rs  SQLite conversation history with a versioned schema
@@ -218,10 +221,11 @@ is deliberately disconnected from the model, tools, CLI and TUI.
 - **Timeouts and cancellation** - a deadline and a `Cancellation` token stop
   the run; the outcome is a structured status and exit kind.
 - **Process-tree containment** - the child is attached to a containment backend
-  before anything else touches it: a Job Object on Windows (kill-on-close, so
-  no orphans even if Recall dies) or its own process group on Unix. The tree is
-  terminated after a stop *and* after a normal exit, and the cleanup outcome is
-  recorded honestly (survivors possible/observed, incomplete).
+  before it executes anything: on Windows it is created suspended, assigned to
+  a Job Object (kill-on-close, so no orphans even if Recall dies) and only then
+  resumed; on Unix it is spawned directly into its own process group. The tree
+  is terminated after a stop *and* after a normal exit, and the cleanup outcome
+  is recorded honestly (survivors possible/observed, incomplete).
 - **Hard limits** - process count, memory and CPU time are enforced by the job
   object (Windows) or `setrlimit` (Unix) when configured; what a host cannot
   enforce is reported as unavailable, never silently dropped.
@@ -231,22 +235,72 @@ is deliberately disconnected from the model, tools, CLI and TUI.
   refused with a typed `Unsupported` error (Windows today). A confined child
   gets `HOME`/`TEMP` redirected into its workspace.
 - **Execution approval** - `ExecutionRequest` binds workspace, snapshot,
-  executable, arguments, working directory, environment policy, limits,
-  isolation policy and operation; `ExecutionGrant`s come only from an
-  `ExecutionAuthority` (allow once, allow session, revocable by epoch) and
-  `run_authorized` refuses anything missing, stale, revoked or mismatched.
+  executable, arguments, working directory, environment policy (with the
+  effective child environment frozen and bound by digest), stdin (presence,
+  length and digest - never the bytes), limits, isolation policy and operation;
+  `ExecutionGrant`s come only from an `ExecutionAuthority` (allow once, allow
+  session, revocable by epoch) and `run_authorized` refuses anything missing,
+  stale, revoked or mismatched. An authorized execution requires a frozen
+  environment, so the approved facts cannot drift before spawn.
 - **Redacted receipts** - operation id, program name, argument count, exit,
   duration, stream sizes/digests, cleanup, enforcement, isolation digest,
   approval identity and request binding; no argument value, path or output
   text.
-- **Integration boundary** - the verify step of the edit workflow stages the
-  approved bytes, runs a registered program over the disposable tree and
-  attaches the receipt to the proposal as evidence (evidence is not approval).
+- **Integration boundary** - the verification engine (below) stages the
+  selected patches, runs registered programs over the disposable snapshot and
+  attaches receipts to the proposal as evidence (evidence is not approval).
 
 Known limits (ADR 0022): Windows has no filesystem or network isolation yet;
 Unix group-scoped containment does not stop a daemon that leaves the process
 group; macOS confines writes and network but not reads. The capability matrix
 is reported per host and a required guarantee that is unavailable is refused.
+
+## Verification engine
+
+`verification` implements ADR 0020's lifecycle on top of the process runtime.
+It is independent of the TUI, any model provider and any desktop framework:
+
+1. **Disposable project snapshot** (`verification::snapshot`) - the authorized
+   working tree is copied into a fresh `DisposableDir`, respecting the read
+   tools' exclusion policy (VCS internals, build output, credential stores,
+   private notes), never following links. Only the owner-selected patches are
+   then applied, after re-checking each patch's base digest and overwrite rule
+   against the copy. A bounded, deterministic manifest (path, size, digest,
+   executable bit; sorted, SHA-256 over the canonical text) is computed from
+   the bytes actually staged - never from intent - and re-validated before
+   execution and before attaching a result. The checkout is never written.
+2. **Host-owned profiles** (`verification::profile`) - the model names a
+   capability (`check`, `build`, `test`, `format`, `lint`); `VerificationProfile`
+   maps it to an exact `cargo` argument vector. Toolchain discovery resolves
+   `cargo`/`rustc` on the controlled `PATH`, observes their versions once in a
+   disposable tree, and binds the identity into evidence. Nothing is installed
+   and no network access is initiated (`--offline`, `--locked` when a lock file
+   exists).
+3. **Authorization** - each stage builds an `ExecutionRequest` from the frozen
+   spec and asks the owner through a `VerificationGate` (allow once, allow
+   session, skip, deny). Grants are per exact request; a denial, revocation,
+   cancellation or timeout stops the plan, and a skipped verification is
+   `NotRequested`, never a pass.
+4. **Evidence** (`verification::VerificationEvidence`) - the ADR 0020 outcome
+   vocabulary plus per-stage receipts, bounded diagnostics, measured durations,
+   cleanup outcome, request fingerprints and receipt identities, all bound to
+   the workspace, proposal, selected patch digests, snapshot manifest,
+   toolchain, program identities and plan digest. `invalidated_by` names the
+   first fact that changed.
+5. **Agent integration** - after the owner's patch review and before
+   application, `run_agent` prepares the snapshot, requests the programs, and
+   applies the reviewed subset only when the policy permits the outcome. A
+   non-passing verification never authorizes a write.
+6. **Structured diagnostics** (`verification::diagnostics`) - cargo's JSON
+   message stream, libtest summaries and panic locations, and rustfmt
+   differences become typed findings with workspace-relative paths, severities,
+   codes, positions and notes. All text is sanitized (control sequences
+   removed) and bounded; outside paths are withheld.
+
+The engine exposes `invalidate_after_application`, which re-indexes exactly
+the paths an approved application wrote in an Atlas index; the chat session
+does not hold an index yet (PR #35), so it is a tested API rather than a wired
+UI step.
 
 ## Workspace management
 

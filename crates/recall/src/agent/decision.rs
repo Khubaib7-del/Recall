@@ -101,9 +101,14 @@ pub fn tool_catalog() -> Vec<ToolSpec> {
                             "required": ["path", "content", "expected_sha256"],
                             "additionalProperties": false
                         }
+                    },
+                    "verification": {
+                        "type": "array",
+                        "description": "Optional verification capabilities to run on the proposed changes after the user reviews them. The host chooses the programs and arguments; nothing here is a command.",
+                        "items": { "type": "string", "enum": ["check", "build", "test", "format", "lint"] }
                     }
                 },
-                "required": ["patches"],
+                "required": ["patches", "verification"],
                 "additionalProperties": false
             }),
         },
@@ -155,9 +160,18 @@ pub enum AgentToolCall {
     List(ListArgs),
     Search(SearchArgs),
     Read(ReadArgs),
-    ProposeEdits(EditArgs),
-    Clarify { question: String },
-    Insufficient { summary: String },
+    ProposeEdits {
+        args: EditArgs,
+        /// Verification capabilities the model asked the host to run after
+        /// review. Names only: the host owns the programs and arguments.
+        verification: Vec<crate::verification::VerificationCapability>,
+    },
+    Clarify {
+        question: String,
+    },
+    Insufficient {
+        summary: String,
+    },
 }
 
 impl AgentToolCall {
@@ -166,7 +180,7 @@ impl AgentToolCall {
             AgentToolCall::List(_) => LIST_TOOL,
             AgentToolCall::Search(_) => SEARCH_TOOL,
             AgentToolCall::Read(_) => READ_TOOL,
-            AgentToolCall::ProposeEdits(_) => PROPOSE_EDIT_TOOL,
+            AgentToolCall::ProposeEdits { .. } => PROPOSE_EDIT_TOOL,
             AgentToolCall::Clarify { .. } => CLARIFY_TOOL,
             AgentToolCall::Insufficient { .. } => INSUFFICIENT_TOOL,
         }
@@ -190,7 +204,20 @@ impl AgentToolCall {
                 (Some(start), Some(end)) => format!("reading {}:{start}-{end}", args.path),
                 _ => format!("reading {}", args.path),
             },
-            AgentToolCall::ProposeEdits(args) => args.summary(),
+            AgentToolCall::ProposeEdits { args, verification } => {
+                let mut label = args.summary();
+                if !verification.is_empty() {
+                    label.push_str(&format!(
+                        " (verify: {})",
+                        verification
+                            .iter()
+                            .map(|capability| capability.name())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                label
+            }
             AgentToolCall::Clarify { .. } => String::from("asking a clarifying question"),
             AgentToolCall::Insufficient { .. } => String::from("reporting insufficient evidence"),
         }
@@ -220,7 +247,7 @@ impl AgentToolCall {
                 args.start_line.map(|v| v.to_string()).unwrap_or_default(),
                 args.end_line.map(|v| v.to_string()).unwrap_or_default()
             ),
-            AgentToolCall::ProposeEdits(args) => {
+            AgentToolCall::ProposeEdits { args, verification } => {
                 let mut key = String::from("edit");
                 for patch in &args.patches {
                     key.push_str(&format!(
@@ -229,6 +256,9 @@ impl AgentToolCall {
                         patch.expected_sha256.as_deref().unwrap_or(""),
                         crate::sha256::sha256_hex(patch.content.as_bytes())
                     ));
+                }
+                for capability in verification {
+                    key.push_str(&format!("|verify:{}", capability.name()));
                 }
                 key
             }
@@ -243,7 +273,7 @@ impl AgentToolCall {
             AgentToolCall::List(_) => Some(crate::tools::ToolKind::List),
             AgentToolCall::Search(_) => Some(crate::tools::ToolKind::Search),
             AgentToolCall::Read(_) => Some(crate::tools::ToolKind::Read),
-            AgentToolCall::ProposeEdits(_) => Some(crate::tools::ToolKind::Edit),
+            AgentToolCall::ProposeEdits { .. } => Some(crate::tools::ToolKind::Edit),
             AgentToolCall::Clarify { .. } | AgentToolCall::Insufficient { .. } => None,
         }
     }
@@ -267,7 +297,7 @@ impl AgentToolCall {
                 args.clone(),
                 ToolLimits::reading(),
             )),
-            AgentToolCall::ProposeEdits(args) => Some(crate::tools::ToolRequest::edit(
+            AgentToolCall::ProposeEdits { args, .. } => Some(crate::tools::ToolRequest::edit(
                 operation_id,
                 args.clone(),
                 ToolLimits::editing(),
@@ -353,6 +383,10 @@ struct ReadCall {
 #[serde(deny_unknown_fields)]
 struct EditCall {
     patches: Vec<EditPatchCall>,
+    /// Optional host-registered verification capabilities to run after the
+    /// owner reviews the proposal. Names only - never commands.
+    #[serde(default)]
+    verification: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -531,7 +565,33 @@ fn validate_one(call: &RawToolCall) -> Result<AgentToolCall, DecisionError> {
                     expected_sha256: patch.expected_sha256,
                 });
             }
-            Ok(AgentToolCall::ProposeEdits(EditArgs { patches }))
+            let mut verification = Vec::new();
+            for capability_name in &parsed.verification {
+                match crate::verification::VerificationCapability::parse(capability_name) {
+                    Some(capability) => {
+                        if !verification.contains(&capability) {
+                            verification.push(capability);
+                        }
+                    }
+                    None => {
+                        return Err(DecisionError::InvalidArguments {
+                            tool: name.to_string(),
+                            message: format!(
+                            "unknown verification capability {capability_name:?}; registered: {}",
+                            crate::verification::VerificationCapability::ALL
+                                .iter()
+                                .map(|capability| capability.name())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                        })
+                    }
+                }
+            }
+            Ok(AgentToolCall::ProposeEdits {
+                args: EditArgs { patches },
+                verification,
+            })
         }
         CLARIFY_TOOL => {
             let parsed: ClarifyCall =

@@ -104,7 +104,29 @@ fn edit_call(path: &str, content: &str, expected: Option<&str>) -> RawToolCall {
                 "path": path,
                 "content": content,
                 "expected_sha256": expected,
-            }]
+            }],
+            "verification": [],
+        }),
+    )
+}
+
+/// An edit call that also asks the host for the named verification
+/// capabilities. The model never supplies a program - only these names.
+fn verified_edit_call(
+    path: &str,
+    content: &str,
+    expected: Option<&str>,
+    capabilities: &[&str],
+) -> RawToolCall {
+    call(
+        super::decision::PROPOSE_EDIT_TOOL,
+        serde_json::json!({
+            "patches": [{
+                "path": path,
+                "content": content,
+                "expected_sha256": expected,
+            }],
+            "verification": capabilities,
         }),
     )
 }
@@ -322,6 +344,7 @@ impl Harness {
                 consent,
                 ApprovalGate::Scripted(approvals.into()),
                 PatchGate::Scripted(patches.into()),
+                VerificationRun::disabled(),
                 self.cancel_rx.clone(),
                 &mut events_tx,
             ),
@@ -1141,6 +1164,7 @@ async fn acceptance_a_login_page_is_created_only_after_owner_approval() {
             session_consent(),
             ApprovalGate::Channel(approval_rx),
             PatchGate::Channel(patch_rx),
+            VerificationRun::disabled(),
             cancel_rx,
             &mut events_tx,
         )
@@ -1319,6 +1343,7 @@ async fn cancelling_while_review_is_pending_writes_nothing_and_drops_a_late_answ
             session_consent(),
             ApprovalGate::Channel(approval_rx),
             PatchGate::Channel(patch_rx),
+            VerificationRun::disabled(),
             cancel_rx,
             &mut events_tx,
         )
@@ -1345,4 +1370,305 @@ async fn cancelling_while_review_is_pending_writes_nothing_and_drops_a_late_answ
         decisions: vec![PatchDecision::Apply],
     };
     assert!(patch_tx.send(late).is_err());
+}
+
+// ---- Verified coding loop (PR #31) ----
+
+/// End-to-end: the production agent loop, a scripted provider, a real Rust
+/// project, a real edit proposal, an execution approval, the real compiler and
+/// test runner, verification evidence, owner approval and real application.
+#[tokio::test]
+async fn acceptance_a_verified_rust_edit_is_applied_only_after_approval() {
+    use crate::process_runtime::{ExecutionAuthority, ExecutionGate};
+    use crate::verification::{
+        IsolationMode, VerificationDecision, VerificationGate, VerificationProfile,
+        VerificationSession, Verifier,
+    };
+
+    let dir = temp_project("verified-edit");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/main.rs"), b"fn main() {}\n").unwrap();
+    let original = "\
+pub fn add(left: i64, right: i64) -> i64 {
+    left - right
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adds() {
+        assert_eq!(add(2, 3), 5);
+    }
+}
+";
+    std::fs::write(dir.join("src/lib.rs"), original.as_bytes()).unwrap();
+    let scope = scope(&dir);
+
+    let Ok(profile) = VerificationProfile::discover_rust(IsolationMode::TrustedHost) else {
+        eprintln!("cargo is unavailable through the process runtime; skipping");
+        return;
+    };
+    let verifier = Verifier::new(profile, ExecutionAuthority::new(), ExecutionGate::new(1));
+    let session = VerificationSession::enabled(verifier);
+
+    let digest = crate::sha256::sha256_hex(original.as_bytes());
+    let fixed = original.replace("left - right", "left + right");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![verified_edit_call(
+            "src/lib.rs",
+            &fixed,
+            Some(&digest),
+            &["build", "test"],
+        )]),
+        ScriptedReply::Answer(String::from("Fixed and verified [E1].")),
+    ]);
+    let (patch_tx, patch_rx) = tokio::sync::oneshot::channel();
+    let mut patch_tx = Some(patch_tx);
+    let (approval_tx, approval_rx) = tokio::sync::oneshot::channel();
+    let _keep_alive = approval_tx;
+    let (verification_tx, verification_rx) = tokio::sync::mpsc::channel(8);
+    let (mut events_tx, mut events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(256);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let _keep_cancel = cancel_tx;
+    let config = AgentConfig {
+        run_id: String::from("run-verified"),
+        question: String::from("Fix the bug in add and verify it."),
+        workspace: WorkspaceSummary {
+            id: scope.workspace_id().to_string(),
+            name: String::from("demo"),
+            kind: String::from("directory"),
+        },
+        history: Vec::new(),
+        limits: limits(),
+    };
+    let run = tokio::spawn(async move {
+        run_agent(
+            config,
+            &transport,
+            scope,
+            session_consent(),
+            ApprovalGate::Channel(approval_rx),
+            PatchGate::Channel(patch_rx),
+            VerificationRun {
+                session,
+                gate: VerificationGate::Channel(verification_rx),
+            },
+            cancel_rx,
+            &mut events_tx,
+        )
+        .await
+    });
+
+    let mut patch_answered = false;
+    let mut execution_approvals = 0usize;
+    let mut verification_finished = None;
+    while let Some(event) = events_rx.recv().await {
+        match event {
+            AgentEvent::PatchReviewNeeded { request } => {
+                // Nothing is written before the review.
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+                    original
+                );
+                patch_tx
+                    .take()
+                    .expect("one review per run")
+                    .send(PatchReviewAnswer {
+                        proposal_id: request.proposal_id().to_string(),
+                        decisions: vec![PatchDecision::Apply],
+                    })
+                    .unwrap();
+                patch_answered = true;
+            }
+            AgentEvent::Verification(update) => match *update {
+                VerificationUpdate::ApprovalNeeded(approval) => {
+                    // Still nothing written while the program is approved.
+                    assert_eq!(
+                        std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+                        original
+                    );
+                    assert!(
+                        approval.program.is_file(),
+                        "the program is a real host-selected executable"
+                    );
+                    verification_tx
+                        .send(VerificationDecision::AllowOnce)
+                        .await
+                        .unwrap();
+                    execution_approvals += 1;
+                }
+                VerificationUpdate::Finished(report) => {
+                    verification_finished = Some(*report);
+                }
+                _ => {}
+            },
+            AgentEvent::Finished(_) => break,
+            _ => {}
+        }
+    }
+    let outcome = run.await.unwrap();
+
+    assert!(patch_answered, "the owner reviewed the proposal");
+    let report = verification_finished.expect("verification reported");
+    assert_eq!(
+        report.outcome,
+        crate::verification::VerificationOutcome::Passed,
+        "{report:#?}"
+    );
+    assert_eq!(
+        execution_approvals, 2,
+        "build and test were each approved: {report:#?}"
+    );
+    assert!(report.is_verified());
+    let evidence = report.evidence.unwrap();
+    assert!(!evidence.receipt_identities.is_empty());
+    assert!(evidence.cleanup.as_ref().unwrap().is_complete());
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    // The real application wrote exactly the verified bytes...
+    let written = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+    assert_eq!(written, fixed);
+    // ...and the build never touched the checkout.
+    assert!(
+        !dir.join("target").exists(),
+        "verification ran in a disposable copy"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A non-passing verification never authorizes the write: the proposal is
+/// reviewed and approved, the program is approved, the test fails, and the
+/// checkout keeps its original bytes.
+#[tokio::test]
+async fn a_failed_verification_blocks_application() {
+    use crate::process_runtime::{ExecutionAuthority, ExecutionGate};
+    use crate::verification::{
+        IsolationMode, VerificationDecision, VerificationGate, VerificationOutcome,
+        VerificationProfile, VerificationSession, Verifier,
+    };
+
+    let dir = temp_project("failed-verification");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/main.rs"), b"fn main() {}\n").unwrap();
+    let original = "\
+pub fn add(left: i64, right: i64) -> i64 {
+    left - right
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adds() {
+        assert_eq!(add(2, 3), 5);
+    }
+}
+";
+    std::fs::write(dir.join("src/lib.rs"), original.as_bytes()).unwrap();
+    let scope = scope(&dir);
+    let Ok(profile) = VerificationProfile::discover_rust(IsolationMode::TrustedHost) else {
+        eprintln!("cargo is unavailable through the process runtime; skipping");
+        return;
+    };
+    let verifier = Verifier::new(profile, ExecutionAuthority::new(), ExecutionGate::new(1));
+    let session = VerificationSession::enabled(verifier);
+
+    let digest = crate::sha256::sha256_hex(original.as_bytes());
+    // A cosmetic edit: it compiles, but the pre-existing failing test still
+    // fails, so verification cannot pass.
+    let edited = format!("{original}// reviewed\n");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![verified_edit_call(
+            "src/lib.rs",
+            &edited,
+            Some(&digest),
+            &["test"],
+        )]),
+        ScriptedReply::Answer(String::from("I could not verify the change [E1].")),
+    ]);
+    let (patch_tx, patch_rx) = tokio::sync::oneshot::channel();
+    let mut patch_tx = Some(patch_tx);
+    let (approval_tx, approval_rx) = tokio::sync::oneshot::channel();
+    let _keep_alive = approval_tx;
+    let (verification_tx, verification_rx) = tokio::sync::mpsc::channel(8);
+    let (mut events_tx, mut events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(256);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let _keep_cancel = cancel_tx;
+    let config = AgentConfig {
+        run_id: String::from("run-failed-verification"),
+        question: String::from("Add a comment and run the tests."),
+        workspace: WorkspaceSummary {
+            id: scope.workspace_id().to_string(),
+            name: String::from("demo"),
+            kind: String::from("directory"),
+        },
+        history: Vec::new(),
+        limits: limits(),
+    };
+    let run = tokio::spawn(async move {
+        run_agent(
+            config,
+            &transport,
+            scope,
+            session_consent(),
+            ApprovalGate::Channel(approval_rx),
+            PatchGate::Channel(patch_rx),
+            VerificationRun {
+                session,
+                gate: VerificationGate::Channel(verification_rx),
+            },
+            cancel_rx,
+            &mut events_tx,
+        )
+        .await
+    });
+    let mut report = None;
+    while let Some(event) = events_rx.recv().await {
+        match event {
+            AgentEvent::PatchReviewNeeded { request } => {
+                patch_tx
+                    .take()
+                    .expect("one review per run")
+                    .send(PatchReviewAnswer {
+                        proposal_id: request.proposal_id().to_string(),
+                        decisions: vec![PatchDecision::Apply],
+                    })
+                    .unwrap();
+            }
+            AgentEvent::Verification(update) => match *update {
+                VerificationUpdate::ApprovalNeeded(_) => {
+                    verification_tx
+                        .send(VerificationDecision::AllowOnce)
+                        .await
+                        .unwrap();
+                }
+                VerificationUpdate::Finished(finished) => report = Some(*finished),
+                _ => {}
+            },
+            AgentEvent::Finished(_) => break,
+            _ => {}
+        }
+    }
+    let outcome = run.await.unwrap();
+    let report = report.expect("verification reported");
+    assert_eq!(report.outcome, VerificationOutcome::Failed, "{report:#?}");
+    assert!(!report.is_verified());
+    // The failure is observed, the model may answer, and nothing was written.
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+        original,
+        "a failed verification never authorizes a write"
+    );
+    std::fs::remove_dir_all(&dir).ok();
 }

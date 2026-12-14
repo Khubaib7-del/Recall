@@ -8,13 +8,14 @@ testable and useful.
 
 ## Where we are
 
-`v0.2.0-alpha.1` is the latest published preview. The development branch
-through PR #28 also includes project tools, reviewed edits, a host-only
-process runner and offline Rust graph queries. PR #29 (open for review)
-corrects incremental Atlas resolution and prepares local packages for the
-three planned channels; nothing is published from it. The agent cannot yet
-run verification programs or query Atlas in chat. Public live evidence is
-pending.
+`v0.2.0-alpha.1` is the latest published preview. The main branch through
+PR #30 includes project tools, reviewed edits, process containment with typed
+execution approvals, offline Rust graph queries and local packaging
+preparation. PR #31 wires verification into the agent loop: selected patches
+are compiled and tested in a disposable project snapshot before application,
+with structured diagnostics and evidence bound to the exact change set
+(Windows isolation remains unavailable and is refused). Atlas queries in chat
+come with PR #35. Public live evidence is pending.
 
 | # | Milestone | Status | Exit condition |
 |---|---|---|---|
@@ -25,7 +26,7 @@ pending.
 | 4 | Long-context comparison | Done (live pending) | Three matched arms, tie detection, ablation |
 | 5 | Interactive session and sign-in | Done (live pending) | Chat with saved or session-only credentials; no prompt when redirected |
 | 6 | Project tools | In progress | A natural-language request drives scoped list, search and read tools in a trusted project and closes with a cited answer; provider content needs separate consent |
-| 7 | Edit and verify on real code | In progress | Compile and test a disposable snapshot before the owner applies the reviewed diff |
+| 7 | Edit and verify on real code | Done (offline-verified) | Compile and test a disposable snapshot before the owner applies the reviewed diff |
 | 8 | Memory and recovery | Planned | Rename and exception survive restart; stale rules revalidate |
 | 9 | Production execution and sandboxing | Planned | Disconnected client, killed worker, forbidden access, unknown outcome |
 | 10 | Atlas graph memory and decision export | In progress | Source-graph foundation landed; an exported decision must still resolve to original evidence |
@@ -95,23 +96,22 @@ The first packaged preview is targeted after the Atlas chat milestone.
 See [release conditions](RELEASING.md). The long-context comparison still
 needs matched runs and replay evidence.
 
-## Outstanding after the process runtime
+## Outstanding after agent verification
 
-The process runtime (PR #27) is completed infrastructure; a user-accessible
-verified coding loop is not. PR #30 added process-tree containment, hard
-limits, typed execution approvals and an isolation policy (ADR 0022) but did
-not wire them into the agent loop. These remain outstanding and are tracked
-separately:
+PR #31 wired the process runtime into the agent loop: disposable full-project
+snapshots with deterministic manifests, host-owned Rust profiles, structured
+diagnostics and evidence bound to the exact change set (ADR 0020). These
+remain outstanding and are tracked separately:
 
 - Windows filesystem/network isolation (fail-closed today; AppContainer is the
-  candidate mechanism).
-- Trusted cross-platform toolchain discovery under confinement.
-- Agent-driven compilation and test execution (PR #31).
-- Disposable full-project verification.
-- Structured compiler diagnostics.
-- Bounded autonomous repair.
-- End-to-end real coding acceptance.
-- Checkpoint and recovery integration.
+  candidate mechanism, and it needs a custom spawn path plus ACL grants for the
+  toolchain).
+- A confined real Rust build demonstrated end to end (the policy exists on
+  Linux and macOS; a full confined build has not been demonstrated).
+- Bounded autonomous repair from diagnostics (PR #32).
+- End-to-end real coding acceptance with repair (PR #33).
+- Checkpoint and recovery integration (PR #34).
+- Atlas chat integration and persistent graph memory (PR #35 and later).
 
 ## Competition slice
 

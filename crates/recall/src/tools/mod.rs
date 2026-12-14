@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub use scope::AuthorizedScope;
+pub use scope::{AuthorizedScope, EntryKind};
 
 /// Cooperative cancellation shared between a caller and a running tool.
 ///

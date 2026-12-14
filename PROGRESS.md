@@ -3,6 +3,59 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-14 · PR #31: agent-driven verification
+
+- **PR #30 findings (Workstream A), each reproduced first by test:**
+  1. *Standard input was not bound.* `ExecutionRequest` now carries a
+     `StdinBinding` (presence, length, SHA-256 - never the bytes) that
+     `request_matches_spec` compares; an approval for one input never
+     authorizes another.
+  2. *Effective environment was not bound.* `ProcessSpec::freeze_environment`
+     materializes the allowlist-derived child environment before approval;
+     `run_authorized` refuses an unfrozen spec and the request binds a digest
+     of the effective environment. Toolchain identity (resolved paths and
+     observed versions) is bound into verification evidence.
+  3. *Snapshot identity relied on a supplied digest.* Verification measures a
+     deterministic manifest from the staged bytes and re-validates exactly the
+     recorded inputs before execution and before attaching a result.
+  4. *Windows ran the child before the job was attached.* The child is created
+     suspended, assigned to the Job Object, verified with `IsProcessInJob`, and
+     only then resumed; a unit test proves it cannot run before assignment.
+- **Verification engine (`verification/`, ADR 0020):** disposable full-project
+  snapshot (working-tree bytes, exclusion policy, no links, bounded files,
+  bytes and time, unique ids, deterministic manifest, measured cleanup);
+  host-owned Rust profile (`check`, `build`, `test`, `fmt --check`, `clippy`)
+  with explicit offline/locked arguments and discovered `cargo`/`rustc`;
+  per-stage execution approval through the existing `ExecutionAuthority`
+  (`allow once`, `allow session`, `skip`, `deny`); ADR 0020 outcome vocabulary;
+  evidence bound to workspace, proposal, selected patch digests, snapshot,
+  toolchain, program identities, plan and receipts, with `invalidated_by`;
+  structured cargo-JSON/libtest/rustfmt diagnostics, sanitized and bounded.
+- **Agent and TUI:** `propose_file_edits` may name verification capabilities;
+  after patch review the engine stages the snapshot, asks for each program and
+  applies the reviewed subset only when the outcome permits. New lifecycle
+  states (`awaiting execution approval`, `verifying`, `applying changes`), a
+  modal approval overlay with measured stage results, cancellation, and the
+  existing narrow-screen layouts. Only `Passed` is labeled verified; a failed,
+  denied, cancelled or incomplete run never authorizes a write.
+- **Windows isolation:** still unavailable. The approval says so explicitly,
+  a confined policy yields a typed `Unsupported` outcome (acceptance test),
+  and ADR 0022 records the exact AppContainer gap and follow-up.
+- **Evidence (local, Windows 11, rustc 1.100.1):** 804 workspace tests pass
+  (671 unit, 19 transport, 7 CLI, 14 pipeline, 33 process, 11 project tools, 5
+  real toolchain, 27 Atlas, 14 verification, 3 doc); formatting and strict
+  Clippy clean. The verification suite runs real `cargo build`/`cargo test` in
+  snapshots: passing change, compile failure with diagnostics, failing test,
+  denial, skip, truncation, deadline, pre-cancellation, unsupported project
+  and the Windows isolation refusal. The agent acceptance test drives the
+  production loop from a scripted provider through review, approval, real
+  compiler and test runner, evidence, approval and real file application, and
+  proves the checkout is untouched before that and has no `target/` after.
+- **Not verified:** Linux/macOS behavior (hosted CI only), a confined real
+  Rust build (the policy exists but is undemonstrated), live provider runs,
+  and any Windows filesystem/network isolation (none implemented).
+- **Next:** PR #32 - bounded autonomous repair from structured diagnostics.
+
 ## 2026-12-14 · PR #30: distribution corrections and execution containment
 
 - **PR #29 findings, root causes and fixes (Workstream A):**

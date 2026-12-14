@@ -15,6 +15,7 @@ pub mod picker;
 pub mod popup;
 pub mod preferences;
 pub mod sidebar;
+pub mod verify;
 
 use crate::tui::app::{AppState, Screen};
 use crate::tui::theme::{Theme, MIN_HEIGHT, MIN_WIDTH};
@@ -60,6 +61,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut chat
             output::draw(frame, state, theme, area);
             approval::draw(frame, state, theme, area);
             patch::draw(frame, state, theme, area);
+            verify::draw(frame, state, theme, area);
         }
     }
 }
