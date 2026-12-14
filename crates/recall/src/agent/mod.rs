@@ -232,6 +232,11 @@ pub struct AgentStats {
     pub provider_ms: u64,
     /// Time spent executing project tools.
     pub tool_ms: u64,
+    /// Time spent in read tools (a subset of `tool_ms`).
+    pub read_ms: u64,
+    /// Time spent preparing/reviewing edit proposals (a subset of `tool_ms`,
+    /// including the verification that runs inside the edit flow).
+    pub edit_ms: u64,
     /// Time spent waiting for the user's consent decision.
     pub approval_ms: u64,
     /// Time spent waiting for the user's patch review decisions.
@@ -270,6 +275,12 @@ impl AgentStats {
             format!("provider {:.1}s", self.provider_ms as f64 / 1000.0),
             format!("tools {:.1}s", self.tool_ms as f64 / 1000.0),
         ];
+        if self.read_ms > 0 {
+            parts.push(format!("read {:.1}s", self.read_ms as f64 / 1000.0));
+        }
+        if self.edit_ms > 0 {
+            parts.push(format!("edit {:.1}s", self.edit_ms as f64 / 1000.0));
+        }
         if self.approval_ms > 0 {
             parts.push(format!("approval {:.1}s", self.approval_ms as f64 / 1000.0));
         }
@@ -349,10 +360,22 @@ fn derive_task_outcome(
 ) -> TaskOutcome {
     match stop {
         AgentStopReason::Cancelled => TaskOutcome::Cancelled,
-        AgentStopReason::Failed(_) | AgentStopReason::BudgetExhausted(_) => TaskOutcome::Failed,
-        AgentStopReason::NoProgress(_)
-        | AgentStopReason::ProviderAccessDenied
-        | AgentStopReason::ProviderAccessRevoked => TaskOutcome::Blocked,
+        AgentStopReason::Failed(_)
+        | AgentStopReason::BudgetExhausted(_)
+        | AgentStopReason::NoProgress(_) => {
+            if last_verification.is_some_and(|outcome| {
+                !outcome.is_verified() && outcome != VerificationOutcome::NotRequested
+            }) {
+                TaskOutcome::VerificationFailed
+            } else if matches!(stop, AgentStopReason::NoProgress(_)) {
+                TaskOutcome::Blocked
+            } else {
+                TaskOutcome::Failed
+            }
+        }
+        AgentStopReason::ProviderAccessDenied | AgentStopReason::ProviderAccessRevoked => {
+            TaskOutcome::Blocked
+        }
         AgentStopReason::Completed => {
             if answer.is_some_and(|answer| matches!(answer.kind, AnswerKind::Clarification { .. }))
             {
@@ -1226,13 +1249,18 @@ pub async fn run_agent<T: AgentTransport>(
                     ),
                 },
             };
-            progress.stats.tool_ms += tool_started.elapsed().as_millis() as u64;
+            let tool_elapsed_ms = tool_started.elapsed().as_millis() as u64;
+            progress.stats.tool_ms += tool_elapsed_ms;
+            if call.tool_kind() == Some(crate::tools::ToolKind::Read) {
+                progress.stats.read_ms += tool_elapsed_ms;
+            }
             progress.stats.tool_calls += 1;
             emit(events, AgentEvent::State(AgentState::ReceivingObservation)).await;
 
             // A prepared edit proposal is reviewed, verified and finally
             // re-approved by the owner before any write. Every intermediate
             // decision is bound to exact bytes and exact evidence.
+            let edit_started = std::time::Instant::now();
             let step = handle_edit_candidate(
                 call,
                 outcome,
@@ -1253,6 +1281,7 @@ pub async fn run_agent<T: AgentTransport>(
                 events,
             )
             .await;
+            progress.stats.edit_ms += edit_started.elapsed().as_millis() as u64;
             let (outcome, verification_note) = match step {
                 EditStep::Continue { outcome, note } => (*outcome, note),
                 EditStep::Stop(reason) => return progress.finish(events, reason, None).await,

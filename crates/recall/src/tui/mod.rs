@@ -457,26 +457,11 @@ impl Worker {
                         // defaults to enforced confinement: a host without a
                         // backend shows the limitation and asks a separate
                         // opt-in question before anything runs unconfined.
-                        let session = if project_dir.join("Cargo.toml").is_file() {
-                            let mode =
-                                crate::verification::VerificationProfile::default_isolation_mode();
-                            match crate::verification::VerificationProfile::discover_rust(mode) {
-                                Ok(profile) => crate::verification::VerificationSession::enabled(
-                                    crate::verification::Verifier::new(
-                                        profile,
-                                        execution_authority,
-                                        execution_gate,
-                                    ),
-                                ),
-                                Err(error) => {
-                                    crate::verification::VerificationSession::unavailable(
-                                        error.to_string(),
-                                    )
-                                }
-                            }
-                        } else {
-                            crate::verification::VerificationSession::disabled()
-                        };
+                        let session = verification_session_for(
+                            &project_dir,
+                            execution_authority,
+                            execution_gate,
+                        );
                         let verification = crate::agent::VerificationRun {
                             session,
                             gate: crate::verification::VerificationGate::Channel(verification_rx),
@@ -505,6 +490,29 @@ impl Worker {
                 drop(event_tx);
                 let _ = forward.await;
             });
+    }
+}
+
+/// The verification session the production terminal builds for a project.
+///
+/// Agent-generated code is confined by default. A host that cannot enforce
+/// confinement is not silently downgraded: the session keeps the confined
+/// profile (so the run surfaces `Unsupported`) and the owner gets a separate,
+/// informed opt-in question before anything runs unconfined.
+fn verification_session_for(
+    project_dir: &std::path::Path,
+    authority: crate::process_runtime::ExecutionAuthority,
+    gate: crate::process_runtime::ExecutionGate,
+) -> crate::verification::VerificationSession {
+    if !project_dir.join("Cargo.toml").is_file() {
+        return crate::verification::VerificationSession::disabled();
+    }
+    let mode = crate::verification::VerificationProfile::default_isolation_mode();
+    match crate::verification::VerificationProfile::discover_rust(mode) {
+        Ok(profile) => crate::verification::VerificationSession::enabled(
+            crate::verification::Verifier::new(profile, authority, gate),
+        ),
+        Err(error) => crate::verification::VerificationSession::unavailable(error.to_string()),
     }
 }
 
@@ -2212,5 +2220,51 @@ mod tests {
             ),
             (current.to_path_buf(), false)
         );
+    }
+
+    #[test]
+    fn the_production_verification_session_defaults_to_confinement() {
+        use crate::process_runtime::{ExecutionAuthority, ExecutionGate};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "recall-tui-session-{}-{nanos:x}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let session =
+            verification_session_for(&dir, ExecutionAuthority::new(), ExecutionGate::new(1));
+        match session.verifier {
+            Some(verifier) => assert_eq!(
+                verifier.profile().isolation_mode(),
+                crate::verification::IsolationMode::Confined,
+                "the terminal never picks trusted-host on its own"
+            ),
+            None => eprintln!(
+                "cargo is unavailable through the process runtime; skipping: {:?}",
+                session.unavailable
+            ),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        // A project without a Rust manifest requests no verification.
+        let plain = std::env::temp_dir().join(format!(
+            "recall-tui-session-plain-{}-{nanos:x}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(!verification_session_for(
+            &plain,
+            ExecutionAuthority::new(),
+            ExecutionGate::new(1)
+        )
+        .is_enabled());
+        std::fs::remove_dir_all(&plain).ok();
     }
 }

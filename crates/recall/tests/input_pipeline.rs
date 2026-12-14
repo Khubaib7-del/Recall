@@ -562,6 +562,61 @@ fn a_multiline_code_paste_is_preserved_and_edited_as_one_draft() {
 }
 
 #[test]
+fn arrow_keys_move_across_wrapped_rows_not_logical_lines() {
+    let mut harness = Harness::chat(61, 19);
+    harness.feed(Event::Paste(
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega ".to_string(),
+    ));
+    let before = harness.state.composer_layout();
+    assert!(before.rows.len() > 2, "{before:?}");
+    harness.feed(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)));
+    let after = harness.state.composer_layout();
+    assert_eq!(after.cursor_row + 1, before.cursor_row, "one visual row up");
+    assert!(harness.state.composer.cursor() < harness.state.composer.len());
+}
+
+#[test]
+fn a_growing_composer_does_not_steal_the_transcript_scroll_position() {
+    let mut harness = Harness::chat(80, 24);
+    harness.draw();
+    harness.sync_viewport();
+    harness.mouse(MouseEventKind::ScrollUp, 40, 10);
+    let anchored = harness.state.scroll_top;
+    assert!(!harness.state.follow_tail);
+    harness.feed(Event::Paste("word ".repeat(200)));
+    assert_eq!(
+        harness.state.scroll_top, anchored,
+        "expanding the composer keeps the transcript where the reader left it"
+    );
+    assert!(
+        !harness.state.follow_tail,
+        "and does not force tail-following"
+    );
+}
+
+#[test]
+fn the_palette_popup_sits_above_the_actual_composer() {
+    let mut harness = Harness::chat(80, 24);
+    harness.feed(Event::Paste("word ".repeat(150)));
+    harness.key(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    assert!(harness.state.palette_open);
+    let composer = harness.state.composer_rect();
+    let popup =
+        recall::tui::render::chat::popup_from_state(&harness.state).expect("the palette popup");
+    let rect = recall::tui::render::popup::popup_rect_in(
+        harness.state.workspace_rects().conversation,
+        composer.y,
+        &popup,
+    );
+    assert!(
+        rect.y + rect.height <= composer.y,
+        "popup {:?} is above the composer at y {}",
+        rect,
+        composer.y
+    );
+}
+
+#[test]
 fn conversation_switch_invalidates_equal_length_renders() {
     let mut harness = Harness::chat(100, 30);
     harness.state.transcript = vec![app::TranscriptEntry::new(

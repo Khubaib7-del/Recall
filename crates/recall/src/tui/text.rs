@@ -645,17 +645,42 @@ impl TextBuffer {
         let Some(entry) = layout.rows.get(visual) else {
             return self.chars.len();
         };
-        let base = self.line_base(entry.line) + entry.start;
-        let chars: Vec<char> = self.lines()[entry.line].chars().collect();
+        self.index_in_row(entry, column)
+    }
+
+    /// The char index at a display column inside one visual row.
+    pub fn index_in_row(&self, row: &ComposerRow, column: usize) -> usize {
+        let base = self.line_base(row.line) + row.start;
+        let chars: Vec<char> = self.lines()[row.line].chars().collect();
         let mut cells = 0usize;
-        for offset in 0..entry.chars {
-            let cells_here = char_cells(chars[entry.start + offset], cells);
+        for offset in 0..row.chars {
+            let cells_here = char_cells(chars[row.start + offset], cells);
             if cells + cells_here > column {
                 return base + offset;
             }
             cells += cells_here;
         }
-        base + entry.chars
+        base + row.chars
+    }
+
+    /// Move the cursor one visual row up (`delta < 0`) or down, keeping the
+    /// display column. Used by the arrow keys so a soft-wrapped line behaves
+    /// like the rows the user sees.
+    pub fn move_vertical(&mut self, layout: &ComposerLayout, delta: isize, extend: bool) {
+        if layout.rows.is_empty() {
+            return;
+        }
+        let target = if delta < 0 {
+            layout.cursor_row.checked_sub(delta.unsigned_abs())
+        } else {
+            let wanted = layout.cursor_row.saturating_add(delta as usize);
+            (wanted < layout.rows.len()).then_some(wanted)
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let index = self.index_in_row(&layout.rows[target], layout.cursor_column as usize);
+        self.set_cursor(index, extend);
     }
 }
 

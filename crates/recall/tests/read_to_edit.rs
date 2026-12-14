@@ -1047,6 +1047,11 @@ async fn repair_budget_exhaustion_stops_the_run_without_writing() {
         "{outcome:?}"
     );
     assert_eq!(
+        outcome.task,
+        recall::agent::TaskOutcome::VerificationFailed,
+        "a failed proposal is not reported as a completed task"
+    );
+    assert_eq!(
         std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
         original
     );

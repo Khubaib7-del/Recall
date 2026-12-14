@@ -5896,11 +5896,13 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             Vec::new()
         }
         Key::ShiftUp => {
-            state.composer.extend_up();
+            let layout = state.composer_layout();
+            state.composer.move_vertical(&layout, -1, true);
             Vec::new()
         }
         Key::ShiftDown => {
-            state.composer.extend_down();
+            let layout = state.composer_layout();
+            state.composer.move_vertical(&layout, 1, true);
             Vec::new()
         }
         Key::ShiftHome => {
@@ -5920,18 +5922,21 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             Vec::new()
         }
         // The composer is the primary focus, so plain arrows edit it; the
-        // transcript scrolls at its edges (or via PageUp/PageDown).
+        // transcript scrolls at its edges (or via PageUp/PageDown). Movement is
+        // across the visual rows the user sees, not logical lines.
         Key::Up => {
-            if !state.composer.at_first_line() {
-                state.composer.move_up();
+            let layout = state.composer_layout();
+            if layout.cursor_row > 0 {
+                state.composer.move_vertical(&layout, -1, false);
             } else {
                 scroll_by(state, -3);
             }
             Vec::new()
         }
         Key::Down => {
-            if !state.composer.at_last_line() {
-                state.composer.move_down();
+            let layout = state.composer_layout();
+            if layout.cursor_row + 1 < layout.rows.len() {
+                state.composer.move_vertical(&layout, 1, false);
             } else {
                 scroll_by(state, 3);
             }
