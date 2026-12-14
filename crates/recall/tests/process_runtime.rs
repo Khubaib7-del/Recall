@@ -125,7 +125,7 @@ fn fixture_child() {
                 block[index] = 1;
             }
             writeln!(stdout.lock(), "allocated").unwrap();
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_secs(2));
         }
         "hog-cpu" => {
             let started = Instant::now();
@@ -521,10 +521,16 @@ fn the_memory_limit_stops_a_runaway_child() {
         &Cancellation::new(),
     )
     .expect("a limited child still returns an outcome");
-    assert!(
-        !outcome.status.is_success(),
-        "a 512 MiB allocation under a 256 MiB limit must not succeed"
-    );
+    if cfg!(target_os = "macos") {
+        // RLIMIT_AS cannot be lowered on Darwin; the matrix says so instead
+        // of claiming enforcement.
+        assert!(!outcome.receipt.enforcement.memory.is_enforced());
+    } else {
+        assert!(
+            !outcome.status.is_success(),
+            "a 512 MiB allocation under a 256 MiB limit must not succeed"
+        );
+    }
 }
 
 #[test]

@@ -1200,7 +1200,10 @@ fn apply_unix_limits(command: &mut std::process::Command, limits: &ProcessLimits
                 set(libc::RLIMIT_CPU as libc::c_int, seconds, seconds + 1)?;
             }
             if let Some(memory) = limits.max_memory_bytes {
-                set(libc::RLIMIT_AS as libc::c_int, memory, memory)?;
+                // macOS cannot lower RLIMIT_AS (reported unavailable there).
+                if !cfg!(target_os = "macos") {
+                    set(libc::RLIMIT_AS as libc::c_int, memory, memory)?;
+                }
             }
             if let Some(processes) = limits.max_processes {
                 set(

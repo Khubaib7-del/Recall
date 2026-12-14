@@ -370,7 +370,14 @@ mod platform {
             // The group is killed, but a daemon that calls setsid() escapes.
             process_tree: Enforcement::Enforced("unix process group"),
             process_count: Enforcement::Cooperative("rlimit NPROC (per user, approximate)"),
-            memory: Enforcement::Enforced("rlimit AS"),
+            // Darwin's address space is enormous (shared cache, per-thread
+            // reservations), so RLIMIT_AS cannot be lowered below current
+            // usage there; it is not claimed.
+            memory: if cfg!(target_os = "macos") {
+                Enforcement::Unavailable
+            } else {
+                Enforcement::Enforced("rlimit AS")
+            },
             cpu_time: Enforcement::Enforced("rlimit CPU"),
             workspace_bytes: Enforcement::Cooperative("rlimit FSIZE (per file) + measurement"),
             concurrency: Enforcement::Cooperative("runtime gate"),

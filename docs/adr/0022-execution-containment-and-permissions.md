@@ -22,7 +22,7 @@
 | Process-tree termination | Enforced: Job Object, kill-on-close | Enforced: process group (daemons can escape) | Enforced: process group (daemons can escape) |
 | Orphans after parent death | Prevented by the job | Not prevented | Not prevented |
 | Process count | Enforced: active-process limit | Cooperative: `RLIMIT_NPROC` is per user | Cooperative: `RLIMIT_NPROC` is per user |
-| Memory | Enforced: job memory limit | Enforced: `RLIMIT_AS` | Enforced: `RLIMIT_AS` |
+| Memory | Enforced: job memory limit | Enforced: `RLIMIT_AS` | Unavailable: `RLIMIT_AS` cannot be lowered on Darwin |
 | CPU time | Enforced: per-process user time | Enforced: `RLIMIT_CPU` | Enforced: `RLIMIT_CPU` |
 | Per-file size | Unavailable | Enforced: `RLIMIT_FSIZE` | Enforced: `RLIMIT_FSIZE` |
 | Workspace storage | Cooperative: measured after the run | Cooperative: measured after + per-file limit | Cooperative: measured after + per-file limit |

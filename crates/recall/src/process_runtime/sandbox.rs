@@ -348,6 +348,29 @@ mod platform {
         (version >= 1).then_some(version as u32)
     }
 
+    /// Whether this process could create a network namespace right now.
+    ///
+    /// `unshare(CLONE_NEWNET)` needs CAP_SYS_ADMIN (root or a capability the
+    /// runner usually does not grant). The effective capability set is read
+    /// rather than guessed, so the capability matrix never promises an
+    /// isolation the host will refuse.
+    fn can_create_netns() -> bool {
+        if unsafe { libc::geteuid() } == 0 {
+            return true;
+        }
+        const CAP_SYS_ADMIN: u32 = 21;
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return false;
+        };
+        for line in status.lines() {
+            if let Some(value) = line.strip_prefix("CapEff:") {
+                let mask = u64::from_str_radix(value.trim(), 16).unwrap_or(0);
+                return mask & (1u64 << CAP_SYS_ADMIN) != 0;
+            }
+        }
+        false
+    }
+
     pub fn capabilities() -> IsolationCapabilities {
         IsolationCapabilities {
             filesystem: if abi().is_some() {
@@ -355,9 +378,11 @@ mod platform {
             } else {
                 Enforcement::Unavailable
             },
-            // Creating a network namespace needs privileges the host may not
-            // give us; a failure at spawn is reported, never ignored.
-            network: Enforcement::Enforced("network namespace"),
+            network: if can_create_netns() {
+                Enforcement::Enforced("network namespace")
+            } else {
+                Enforcement::Unavailable
+            },
         }
     }
 
