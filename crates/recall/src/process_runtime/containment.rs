@@ -123,6 +123,18 @@ pub struct Containment {
     limits: ProcessLimits,
 }
 
+/// Arrange the spawn so the child cannot execute before containment exists.
+///
+/// On Windows the child is created suspended; [`Containment::attach`] puts it
+/// in the job object and only then resumes it. On Unix the containment (a
+/// process group) is established by the spawn itself, between fork and exec.
+pub fn prepare_spawn(command: &mut std::process::Command) {
+    #[cfg(windows)]
+    platform::prepare_spawn(command);
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
 impl Containment {
     /// Attach to a just-spawned child. Fails closed: when the backend cannot
     /// be established the child is terminated and an error is returned.
@@ -171,6 +183,9 @@ mod platform {
     use std::process::Child;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
         JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
@@ -180,6 +195,68 @@ mod platform {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
         JOB_OBJECT_LIMIT_PROCESS_TIME,
     };
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, ResumeThread, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    };
+
+    /// The child is created suspended (`CREATE_SUSPENDED`), so it cannot run -
+    /// and cannot create a descendant outside the job - before assignment.
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+    pub fn prepare_spawn(command: &mut std::process::Command) {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_SUSPENDED);
+    }
+
+    /// Resume the child's primary thread after it has been placed in the job.
+    ///
+    /// A suspended process has exactly the threads it was created with (it
+    /// cannot have created more), so resuming every thread owned by it is
+    /// complete. Thread handles come from the documented Tool Help API; the
+    /// resume count is checked rather than assumed.
+    fn resume_after_containment(child: &Child) -> Result<(), String> {
+        let pid = child.id();
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot.is_null() || snapshot as isize == -1 {
+            return Err(format!(
+                "could not enumerate threads to resume the child: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut resumed = 0u32;
+        let mut present = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+        while present {
+            if entry.th32OwnerProcessID == pid {
+                let thread = unsafe {
+                    OpenThread(
+                        THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION,
+                        0,
+                        entry.th32ThreadID,
+                    )
+                };
+                if !thread.is_null() {
+                    let previous = unsafe { ResumeThread(thread) };
+                    unsafe { CloseHandle(thread) };
+                    if previous == u32::MAX {
+                        let error = std::io::Error::last_os_error();
+                        unsafe { CloseHandle(snapshot) };
+                        return Err(format!("could not resume the suspended child: {error}"));
+                    }
+                    resumed += 1;
+                }
+            }
+            present = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+        }
+        unsafe { CloseHandle(snapshot) };
+        if resumed == 0 {
+            return Err(String::from(
+                "the suspended child had no thread to resume; it never ran",
+            ));
+        }
+        Ok(())
+    }
 
     pub fn capabilities() -> ContainmentCapabilities {
         ContainmentCapabilities {
@@ -245,6 +322,14 @@ mod platform {
                 return Err(ProcessError::Containment {
                     message: String::from("the child was not in the job object after assignment"),
                 });
+            }
+            // Only now may the child execute: containment is verified and
+            // the process was created suspended.
+            if let Err(message) = resume_after_containment(child) {
+                containment.terminate();
+                child.kill().ok();
+                child.wait().ok();
+                return Err(ProcessError::Containment { message });
             }
             Ok(containment)
         }
@@ -440,6 +525,55 @@ mod platform {
         fn drop(&mut self) {
             self.terminate();
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::{prepare_spawn, Containment};
+    use crate::process_runtime::ProcessLimits;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    /// The child is created suspended: it must not execute a single command
+    /// before the job object is attached, and must run normally afterwards.
+    #[test]
+    fn the_child_cannot_run_before_the_job_is_attached() {
+        let dir = std::env::temp_dir().join(format!(
+            "recall-containment-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut command = Command::new("cmd");
+        command
+            .args(["/C", "echo ran>marker.txt"])
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        prepare_spawn(&mut command);
+        let mut child = command.spawn().unwrap();
+        // Suspended: the shell has had ample time to write the marker if it
+        // had been allowed to run at all.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !dir.join("marker.txt").exists(),
+            "the child executed before containment was attached"
+        );
+        let containment = Containment::attach(&mut child, &ProcessLimits::defaults()).unwrap();
+        let status = child.wait().unwrap();
+        let cleanup = containment.finish(false);
+        assert!(status.success());
+        assert!(cleanup.tree_contained);
+        assert!(
+            dir.join("marker.txt").exists(),
+            "the child runs once the job is attached"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

@@ -43,7 +43,7 @@ pub use gate::{ExecutionGate, ExecutionPermit};
 pub use permissions::{
     ApprovalEvidence, ApprovalScope, AuthorizationOutcome, AuthorizedExecution, DenialReason,
     EnvironmentPolicy, ExecutionAuthority, ExecutionDecision, ExecutionGrant, ExecutionOperation,
-    ExecutionRequest,
+    ExecutionRequest, StdinBinding,
 };
 pub use sandbox::{
     capabilities as isolation_capabilities, FilesystemPolicy, IsolationCapabilities,
@@ -304,6 +304,9 @@ pub struct ProcessSpec {
     program: PathBuf,
     args: Vec<String>,
     env: BTreeMap<String, String>,
+    /// The environment was materialized before approval: spawning no longer
+    /// reads the host environment.
+    frozen_environment: bool,
     limits: ProcessLimits,
     stdin: Option<Vec<u8>>,
     isolation: IsolationPolicy,
@@ -315,10 +318,49 @@ impl ProcessSpec {
             program: program.into(),
             args: Vec::new(),
             env: BTreeMap::new(),
+            frozen_environment: false,
             limits: ProcessLimits::defaults(),
             stdin: None,
             isolation: IsolationPolicy::trusted_host(),
         }
+    }
+
+    /// Materialize the effective child environment now and stop consulting
+    /// the host environment at spawn time.
+    ///
+    /// The owner approves the environment as it exists at approval time; a
+    /// later change to the host's `PATH` (or any other allowlisted variable)
+    /// must not silently change what the approved execution runs with. After
+    /// freezing, [`ProcessSpec::effective_environment_digest`] is an identity
+    /// of exactly what the child receives.
+    pub fn freeze_environment(mut self) -> Self {
+        let effective = self.effective_environment();
+        self.env = effective;
+        self.frozen_environment = true;
+        self
+    }
+
+    pub fn environment_is_frozen(&self) -> bool {
+        self.frozen_environment
+    }
+
+    /// The exact bytes written to standard input, if any.
+    pub fn stdin_bytes(&self) -> Option<&[u8]> {
+        self.stdin.as_deref()
+    }
+
+    /// Digest-only identity of the effective child environment: names and a
+    /// SHA-256 per value, never a value itself.
+    pub fn effective_environment_digest(&self) -> String {
+        let environment = self.effective_environment();
+        let mut text = String::new();
+        for (name, value) in &environment {
+            text.push_str(name);
+            text.push('=');
+            text.push_str(&sha256_hex(value.as_bytes()));
+            text.push('\n');
+        }
+        sha256_hex(text.as_bytes())
     }
 
     /// Append one argument. It is passed verbatim; nothing is split or
@@ -444,8 +486,12 @@ impl ProcessSpec {
     }
 
     /// The environment handed to the child: the allowlisted host variables
-    /// that exist, overridden by the explicitly set ones.
+    /// that exist, overridden by the explicitly set ones. Once frozen, this is
+    /// exactly the stored map and the host environment is not consulted.
     fn effective_environment(&self) -> BTreeMap<String, String> {
+        if self.frozen_environment {
+            return self.env.clone();
+        }
         let mut environment = BTreeMap::new();
         for name in ENV_ALLOWLIST {
             if let Ok(value) = std::env::var(name) {
@@ -467,6 +513,7 @@ impl std::fmt::Debug for ProcessSpec {
             .field("program", &self.program)
             .field("arg_count", &self.args.len())
             .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("frozen_environment", &self.frozen_environment)
             .field("limits", &self.limits)
             .field("isolated", &self.isolation.is_isolated())
             .finish_non_exhaustive()
@@ -507,6 +554,7 @@ fn valid_env_name(name: &str) -> bool {
 pub struct DisposableDir {
     root: PathBuf,
     work: PathBuf,
+    removed: bool,
 }
 
 impl DisposableDir {
@@ -533,12 +581,32 @@ impl DisposableDir {
         std::fs::create_dir(&work).map_err(|error| ProcessError::WorkingDirectory {
             message: format!("could not create {}: {error}", work.display()),
         })?;
-        Ok(Self { root, work })
+        Ok(Self {
+            root,
+            work,
+            removed: false,
+        })
     }
 
     /// A disposable tree under the system temporary directory.
     pub fn new() -> Result<Self, ProcessError> {
         Self::create_in(&std::env::temp_dir())
+    }
+
+    /// Remove the whole tree now, reporting the outcome instead of hiding it
+    /// in `Drop`. A later drop is a no-op once this succeeded.
+    pub fn remove_tree(&mut self) -> std::io::Result<()> {
+        match std::fs::remove_dir_all(&self.root) {
+            Ok(()) => {
+                self.removed = true;
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.removed = true;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The directory a child process runs in.
@@ -570,7 +638,9 @@ impl DisposableDir {
 
 impl Drop for DisposableDir {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.root).ok();
+        if !self.removed {
+            std::fs::remove_dir_all(&self.root).ok();
+        }
     }
 }
 
@@ -818,7 +888,7 @@ pub fn run_process_with_id(
 ) -> Result<ProcessOutcome, ProcessError> {
     run_contained(
         spec,
-        working_directory,
+        working_directory.work(),
         cancel,
         operation_id.into(),
         ApprovalEvidence::HostTrusted,
@@ -837,9 +907,18 @@ pub fn run_authorized(
     request: &ExecutionRequest,
     grant: Option<&mut ExecutionGrant>,
     spec: &ProcessSpec,
-    working_directory: &DisposableDir,
+    working_directory: &Path,
     cancel: &Cancellation,
 ) -> Result<ProcessOutcome, ProcessError> {
+    // An approval must cover everything the child will see. An unfrozen
+    // environment could still change between approval and spawn.
+    if !spec.environment_is_frozen() {
+        return Err(ProcessError::InvalidSpec {
+            message: String::from(
+                "an authorized execution requires an environment frozen before approval",
+            ),
+        });
+    }
     if !request_matches_spec(request, spec, working_directory) {
         return Err(ProcessError::InvalidSpec {
             message: String::from("the execution request does not describe this process"),
@@ -873,19 +952,23 @@ pub fn run_authorized(
 fn request_matches_spec(
     request: &ExecutionRequest,
     spec: &ProcessSpec,
-    working_directory: &DisposableDir,
+    working_directory: &Path,
 ) -> bool {
+    let effective_environment = spec.effective_environment_digest();
+    let stdin = StdinBinding::of(spec.stdin_bytes());
     request.executable() == spec.program()
         && request.arguments() == spec.arguments()
         && request.limits() == spec.process_limits()
         && request.isolation() == spec.isolation_policy()
-        && request.working_directory() == working_directory.work()
+        && request.working_directory() == working_directory
         && request.environment().values() == spec.environment()
+        && request.effective_environment_digest() == Some(effective_environment.as_str())
+        && request.stdin_binding() == &stdin
 }
 
 fn run_contained(
     spec: &ProcessSpec,
-    working_directory: &DisposableDir,
+    working_directory: &Path,
     cancel: &Cancellation,
     operation_id: String,
     approval: ApprovalEvidence,
@@ -907,7 +990,7 @@ fn run_contained(
         &spec.isolation,
         &spec.program,
         &spec.args,
-        working_directory.work(),
+        working_directory,
     )?;
 
     let mut environment = spec.effective_environment();
@@ -915,8 +998,8 @@ fn run_contained(
         // A confined child must not inherit the user's home or temp:
         // credential files live there. Both are redirected into the
         // workspace, and toolchains are passed as explicit read-only inputs.
-        let home = working_directory.work().join(".home");
-        let temp = working_directory.work().join(".tmp");
+        let home = working_directory.join(".home");
+        let temp = working_directory.join(".tmp");
         for directory in [&home, &temp] {
             std::fs::create_dir_all(directory).map_err(|error| ProcessError::WorkingDirectory {
                 message: format!("could not create {}: {error}", directory.display()),
@@ -933,7 +1016,7 @@ fn run_contained(
     let mut command = std::process::Command::new(&plan.program);
     command
         .args(&plan.arguments)
-        .current_dir(working_directory.work())
+        .current_dir(working_directory)
         .env_clear()
         .envs(environment)
         .stdin(if spec.stdin.is_some() {
@@ -954,6 +1037,9 @@ fn run_contained(
         }
     }
 
+    // Where the backend needs it (Windows), the child is created suspended so
+    // containment is attached before it executes one instruction.
+    containment::prepare_spawn(&mut command);
     let started = Instant::now();
     let isolation_required = spec.isolation.is_isolated();
     let mut child: Child = command.spawn().map_err(|error| {
@@ -1057,7 +1143,7 @@ fn run_contained(
     let workspace_bytes = spec
         .limits
         .max_workspace_bytes
-        .map(|_| directory_bytes(working_directory.work()));
+        .map(|_| directory_bytes(working_directory));
     let workspace_exceeded = matches!(
         (workspace_bytes, spec.limits.max_workspace_bytes),
         (Some(actual), Some(limit)) if actual > limit
@@ -1367,6 +1453,93 @@ mod tests {
         assert!(root.is_dir());
         drop(dir);
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn stdin_is_bound_by_presence_length_and_digest() {
+        let dir = DisposableDir::new().unwrap();
+        let spec = ProcessSpec::new("program")
+            .stdin(b"secret input")
+            .freeze_environment();
+        let request = ExecutionRequest::for_spec(
+            "project",
+            "snapshot",
+            &spec,
+            &dir,
+            ExecutionOperation::Other,
+        );
+        let binding = request.stdin_binding();
+        assert!(binding.is_present());
+        assert_eq!(binding.length(), 12);
+        assert_eq!(binding.digest(), sha256_hex(b"secret input"));
+        // The binding commits to the bytes without storing them.
+        assert!(!format!("{binding:?}").contains("secret input"));
+
+        // The same command with different input is not the approved process -
+        // even when the length is identical.
+        let other = ProcessSpec::new("program")
+            .stdin(b"other input!")
+            .freeze_environment();
+        assert!(!request_matches_spec(&request, &other, dir.work()));
+        // Nor is it the same command without input.
+        let closed = ProcessSpec::new("program").freeze_environment();
+        assert!(!request_matches_spec(&request, &closed, dir.work()));
+        // The exact spec still matches.
+        assert!(request_matches_spec(&request, &spec, dir.work()));
+    }
+
+    #[test]
+    fn the_effective_environment_is_frozen_before_approval() {
+        let first = ProcessSpec::new("program").freeze_environment();
+        let second = ProcessSpec::new("program").freeze_environment();
+        assert!(first.environment_is_frozen());
+        assert_eq!(
+            first.effective_environment_digest(),
+            second.effective_environment_digest()
+        );
+        let changed = ProcessSpec::new("program")
+            .env("RECALL_TEST_EXTRA", "a-value")
+            .freeze_environment();
+        assert_ne!(
+            first.effective_environment_digest(),
+            changed.effective_environment_digest()
+        );
+        // The identity is digests, never values.
+        assert!(!changed.effective_environment_digest().contains("a-value"));
+        // Freezing is idempotent.
+        assert_eq!(
+            changed.effective_environment_digest(),
+            changed
+                .clone()
+                .freeze_environment()
+                .effective_environment_digest()
+        );
+    }
+
+    #[test]
+    fn an_authorized_execution_requires_a_frozen_environment() {
+        let dir = DisposableDir::new().unwrap();
+        let spec = ProcessSpec::new("recall-definitely-not-a-real-program");
+        let request = ExecutionRequest::for_spec(
+            "project",
+            "snapshot",
+            &spec,
+            &dir,
+            ExecutionOperation::Other,
+        );
+        let authority = ExecutionAuthority::new();
+        let mut grant = authority.approve_once(&request);
+        assert!(matches!(
+            run_authorized(
+                &authority,
+                &request,
+                Some(&mut grant),
+                &spec,
+                dir.work(),
+                &Cancellation::new()
+            ),
+            Err(ProcessError::InvalidSpec { .. })
+        ));
     }
 
     #[test]
