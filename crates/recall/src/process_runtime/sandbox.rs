@@ -246,11 +246,23 @@ pub(crate) type PreExec = Box<dyn FnMut() -> std::io::Result<()> + Send + Sync>;
 
 impl SandboxPlan {
     fn plain(policy: &IsolationPolicy) -> Self {
+        let capabilities = capabilities();
         Self {
             program: PathBuf::new(),
             arguments: Vec::new(),
             pre_exec: None,
-            applied: capabilities(),
+            applied: IsolationCapabilities {
+                filesystem: if policy.requires_filesystem_isolation() {
+                    capabilities.filesystem
+                } else {
+                    Enforcement::Cooperative("host filesystem (no confinement requested)")
+                },
+                network: if policy.requires_network_isolation() {
+                    capabilities.network
+                } else {
+                    Enforcement::Cooperative("host network (no denial requested)")
+                },
+            },
             policy_digest: digest(policy),
         }
     }
@@ -375,20 +387,64 @@ mod platform {
         access
     }
 
-    /// Install Landlock rules in the calling (child) process.
-    fn install_landlock(
-        read_only: &[PathBuf],
-        read_write: &[PathBuf],
+    /// Collect the Landlock rules in the parent process.
+    ///
+    /// Every path is checked and encoded here: the code that runs between
+    /// fork and exec may only make async-signal-safe syscalls, so it must not
+    /// allocate.
+    fn build_rules(
         work: &Path,
         program: &Path,
-    ) -> std::io::Result<()> {
-        let abi = abi().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "landlock is not available on this kernel",
-            )
-        })?;
-        let handled = full_access(abi);
+        read_only: &[PathBuf],
+        read_write: &[PathBuf],
+        handled: u64,
+    ) -> Vec<(std::ffi::CString, u64)> {
+        let mut rules = Vec::new();
+        let mut add = |path: &Path, access: u64| {
+            // A missing optional path is not fatal: the rule simply does not
+            // apply.
+            if !path.exists() {
+                return;
+            }
+            if let Ok(text) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
+                rules.push((text, access));
+            }
+        };
+        // The workspace: everything.
+        add(work, handled);
+        if let Some(root) = work.parent() {
+            add(root, handled);
+        }
+        // System locations every program needs to start.
+        for system in [
+            "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc", "/sys", "/dev",
+        ] {
+            add(Path::new(system), read_access());
+        }
+        for device in [
+            "/dev/null",
+            "/dev/zero",
+            "/dev/full",
+            "/dev/random",
+            "/dev/urandom",
+        ] {
+            add(device.as_ref(), ACCESS_READ_FILE | ACCESS_WRITE_FILE);
+        }
+        // The executable itself must be readable.
+        if let Some(parent) = program.parent() {
+            add(parent, read_access());
+        }
+        for path in read_only {
+            add(path, read_access());
+        }
+        for path in read_write {
+            add(path, handled);
+        }
+        rules
+    }
+
+    /// Install Landlock rules in the calling (child) process. Syscalls only.
+    fn install_landlock(rules: &[(std::ffi::CString, u64)], handled: u64) -> std::io::Result<()> {
         let attr = RulesetAttr {
             handled_access_fs: handled,
         };
@@ -405,22 +461,15 @@ mod platform {
         }
         let ruleset = ruleset as i32;
 
-        let add = |path: &Path, access: u64| -> std::io::Result<()> {
-            let mut bytes = path.as_os_str().as_encoded_bytes().to_vec();
-            bytes.push(0);
-            let fd = unsafe {
-                libc::open(
-                    bytes.as_ptr() as *const libc::c_char,
-                    libc::O_PATH | libc::O_CLOEXEC,
-                )
-            };
+        for (path, access) in rules {
+            let fd = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
             if fd < 0 {
-                // A missing optional path is not fatal: the rule simply does
-                // not apply.
-                return Ok(());
+                let error = std::io::Error::last_os_error();
+                unsafe { libc::close(ruleset) };
+                return Err(error);
             }
             let rule = PathBeneathAttr {
-                allowed_access: access,
+                allowed_access: *access,
                 parent_fd: fd,
             };
             let result = unsafe {
@@ -434,47 +483,21 @@ mod platform {
             };
             unsafe { libc::close(fd) };
             if result < 0 {
-                return Err(std::io::Error::last_os_error());
+                let error = std::io::Error::last_os_error();
+                unsafe { libc::close(ruleset) };
+                return Err(error);
             }
-            Ok(())
-        };
-
-        // The workspace: everything.
-        add(work, handled)?;
-        if let Some(root) = work.parent() {
-            add(root, handled)?;
-        }
-        // System locations every program needs to start.
-        for system in [
-            "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc", "/sys", "/dev",
-        ] {
-            add(Path::new(system), read_access())?;
-        }
-        for device in [
-            "/dev/null",
-            "/dev/zero",
-            "/dev/full",
-            "/dev/random",
-            "/dev/urandom",
-        ] {
-            add(Path::new(device), ACCESS_READ_FILE | ACCESS_WRITE_FILE)?;
-        }
-        // The executable itself must be readable.
-        if let Some(parent) = program.parent() {
-            add(parent, read_access())?;
-        }
-        for path in read_only {
-            add(path, read_access())?;
-        }
-        for path in read_write {
-            add(path, handled)?;
         }
 
         if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-            return Err(std::io::Error::last_os_error());
+            let error = std::io::Error::last_os_error();
+            unsafe { libc::close(ruleset) };
+            return Err(error);
         }
         if unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset, 0u32) } < 0 {
-            return Err(std::io::Error::last_os_error());
+            let error = std::io::Error::last_os_error();
+            unsafe { libc::close(ruleset) };
+            return Err(error);
         }
         unsafe { libc::close(ruleset) };
         Ok(())
@@ -495,18 +518,27 @@ mod platform {
         };
         let deny_network = policy.network == NetworkPolicy::Deny;
         let program = plan.program.clone();
-        let work = work.to_path_buf();
+        let handled = abi().map(full_access);
+        let rules = match handled {
+            Some(handled) if confined => {
+                build_rules(work, &program, &read_only, &read_write, handled)
+            }
+            _ => Vec::new(),
+        };
+        if confined && rules.is_empty() {
+            return Err(ProcessError::Unsupported {
+                what: String::from("filesystem isolation"),
+                reason: String::from("no landlock rule could be built for this workspace"),
+            });
+        }
+        let handled = handled.unwrap_or(0);
         // The closure runs between fork and exec: only syscalls there.
         let apply: PreExec = Box::new(move || {
             if deny_network && unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
-                let error = std::io::Error::last_os_error();
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    format!("network isolation unavailable: {error}"),
-                ));
+                return Err(std::io::Error::last_os_error());
             }
             if confined {
-                install_landlock(&read_only, &read_write, &work, &program)?;
+                install_landlock(&rules, handled)?;
             }
             Ok(())
         });

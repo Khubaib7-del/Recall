@@ -949,16 +949,25 @@ fn run_contained(
         use std::os::unix::process::CommandExt;
         // The closure only makes syscalls (unshare, landlock, prctl).
         unsafe {
-            command.pre_exec(move || pre_exec());
+            command.pre_exec(pre_exec);
         }
     }
 
     let started = Instant::now();
+    let isolation_required = spec.isolation.is_isolated();
     let mut child: Child = command.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::Unsupported {
+        // A failure between fork and exec while applying isolation is a
+        // refusal of that isolation, not a generic spawn error - and nothing
+        // ran. Any other failure is reported as it is.
+        let isolation_failed = isolation_required
+            && matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            );
+        if isolation_failed {
             ProcessError::Unsupported {
                 what: String::from("the requested isolation"),
-                reason: error.to_string(),
+                reason: format!("could not be applied on this host: {error}"),
             }
         } else {
             ProcessError::Spawn {
@@ -1176,8 +1185,8 @@ fn apply_unix_limits(command: &mut std::process::Command, limits: &ProcessLimits
         command.pre_exec(move || {
             let set = |resource: libc::c_int, soft: u64, hard: u64| -> std::io::Result<()> {
                 let limit = libc::rlimit {
-                    rlim_cur: soft.min(libc::RLIM_INFINITY) as libc::rlim_t,
-                    rlim_max: hard.min(libc::RLIM_INFINITY) as libc::rlim_t,
+                    rlim_cur: soft as libc::rlim_t,
+                    rlim_max: hard as libc::rlim_t,
                 };
                 // The resource type is u32 on Linux and i32 on macOS/BSD.
                 if libc::setrlimit(resource as _, &limit) != 0 {
