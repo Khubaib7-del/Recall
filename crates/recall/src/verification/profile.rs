@@ -275,8 +275,15 @@ fn find_program(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Make a discovered program absolute without resolving links.
+///
+/// Canonicalizing would be wrong: on many Unix installs `cargo` is a symlink
+/// to the multi-call `rustup` binary, which chooses its behavior from the name
+/// it was invoked as. Resolving the link would run `rustup check --offline`
+/// instead of `cargo check --offline`. The invoked path (and therefore the
+/// program name) is kept exactly.
 fn resolve(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn home_directory() -> Option<PathBuf> {
