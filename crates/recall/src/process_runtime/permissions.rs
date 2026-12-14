@@ -351,6 +351,25 @@ impl DenialReason {
     }
 }
 
+/// The owner's answer to an execution approval prompt, before it becomes a
+/// grant. `Deny` is explicit even though it stores nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionDecision {
+    AllowOnce,
+    AllowSession,
+    Deny,
+}
+
+impl ExecutionDecision {
+    pub fn label(self) -> &'static str {
+        match self {
+            ExecutionDecision::AllowOnce => "allow once",
+            ExecutionDecision::AllowSession => "allow for session",
+            ExecutionDecision::Deny => "deny",
+        }
+    }
+}
+
 /// The result of asking the authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthorizationOutcome {
@@ -481,6 +500,20 @@ impl ExecutionAuthority {
         grant
     }
 
+    /// Apply the owner's answer. `Deny` returns no grant, so nothing is
+    /// authorized afterwards.
+    pub fn decide(
+        &self,
+        request: &ExecutionRequest,
+        decision: ExecutionDecision,
+    ) -> Option<ExecutionGrant> {
+        match decision {
+            ExecutionDecision::AllowOnce => Some(self.approve_once(request)),
+            ExecutionDecision::AllowSession => Some(self.approve_session(request)),
+            ExecutionDecision::Deny => None,
+        }
+    }
+
     /// Withdraw every approval, session or pending, for every holder.
     pub fn revoke(&self) {
         self.inner.epoch.fetch_add(1, Ordering::SeqCst);
@@ -608,6 +641,18 @@ mod tests {
         assert_eq!(
             authority.authorize(&request, Some(&mut grant)),
             AuthorizationOutcome::Denied(DenialReason::AlreadyUsed)
+        );
+    }
+
+    #[test]
+    fn an_explicit_denial_authorizes_nothing() {
+        let authority = ExecutionAuthority::new();
+        let request = request("project-1", "src/lib.rs");
+        let grant = authority.decide(&request, ExecutionDecision::Deny);
+        assert!(grant.is_none());
+        assert_eq!(
+            authority.authorize(&request, None),
+            AuthorizationOutcome::Denied(DenialReason::NoGrant)
         );
     }
 

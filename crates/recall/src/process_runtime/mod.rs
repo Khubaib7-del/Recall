@@ -42,7 +42,8 @@ use drain::{DrainHandle, DrainLimits, Drained};
 pub use gate::{ExecutionGate, ExecutionPermit};
 pub use permissions::{
     ApprovalEvidence, ApprovalScope, AuthorizationOutcome, AuthorizedExecution, DenialReason,
-    EnvironmentPolicy, ExecutionAuthority, ExecutionGrant, ExecutionOperation, ExecutionRequest,
+    EnvironmentPolicy, ExecutionAuthority, ExecutionDecision, ExecutionGrant, ExecutionOperation,
+    ExecutionRequest,
 };
 pub use sandbox::{
     capabilities as isolation_capabilities, FilesystemPolicy, IsolationCapabilities,

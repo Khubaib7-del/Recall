@@ -32,6 +32,22 @@
 
 The matrix is generated from the host at run time ([`capabilities`]), not assumed: a Linux kernel without Landlock, or a host that forbids creating a network namespace, surfaces as a refusal at the spawn boundary.
 
+## Mapping to ADR 0020's outcome vocabulary
+
+ADR 0020's enum stays unchanged; the runtime supplies each value:
+
+| ADR 0020 outcome | Evidence in this runtime |
+|---|---|
+| `Passed` | `ProcessStatus::Succeeded` and `is_success()`: complete, untruncated output, no workspace exhaustion |
+| `Failed` | `ProcessStatus::Failed` (non-zero exit or signal) |
+| `Cancelled` | `ProcessStatus::Cancelled` |
+| `TimedOut` | `ProcessStatus::TimedOut` |
+| `ToolchainUnavailable` | `ProcessError::Spawn` (program or toolchain not found/executable) |
+| `Unsupported` | `ProcessError::Unsupported` (a required isolation has no backend) |
+| `PermissionDenied` | `ProcessError::Denied(reason)` (missing, stale, revoked or mismatched approval) |
+| `Incomplete` | `receipt.truncated` or `receipt.output_incomplete` |
+| `NotRequested` | no execution at all; the owner declined verification |
+
 ## What this is not
 
 - It is not a complete sandbox. Windows has no filesystem or network isolation yet; Unix group-scoped containment does not stop a daemon that escapes the group; macOS confines writes and network but not reads.
