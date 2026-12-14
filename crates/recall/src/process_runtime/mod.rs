@@ -1179,7 +1179,8 @@ fn apply_unix_limits(command: &mut std::process::Command, limits: &ProcessLimits
                     rlim_cur: soft.min(libc::RLIM_INFINITY) as libc::rlim_t,
                     rlim_max: hard.min(libc::RLIM_INFINITY) as libc::rlim_t,
                 };
-                if libc::setrlimit(resource, &limit) != 0 {
+                // The resource type is u32 on Linux and i32 on macOS/BSD.
+                if libc::setrlimit(resource as _, &limit) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())

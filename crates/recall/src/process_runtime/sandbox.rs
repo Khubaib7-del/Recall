@@ -242,7 +242,7 @@ pub(crate) struct SandboxPlan {
     pub(crate) policy_digest: String,
 }
 
-pub(crate) type PreExec = Box<dyn FnMut() -> std::io::Result<()> + Send>;
+pub(crate) type PreExec = Box<dyn FnMut() -> std::io::Result<()> + Send + Sync>;
 
 impl SandboxPlan {
     fn plain(policy: &IsolationPolicy) -> Self {
