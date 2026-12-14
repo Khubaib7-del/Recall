@@ -28,6 +28,9 @@ pub struct Drained {
     pub total: u64,
     /// Whether the cap or a read error cut the stream short.
     pub truncated: bool,
+    /// Whether the stream was still open when the drain grace expired: the
+    /// bytes are a snapshot, not the complete output.
+    pub incomplete: bool,
 }
 
 impl Drained {
@@ -96,17 +99,66 @@ impl DrainHandle {
     /// A reader still blocked after the grace period (a surviving descendant
     /// holding the pipe) is detached: it keeps draining into a buffer nobody
     /// reads and ends when the last writer closes the pipe. The snapshot holds
-    /// everything read so far.
+    /// everything read so far and is marked incomplete.
     pub fn finish(self, grace: Duration) -> Drained {
-        let _ = self.done.recv_timeout(grace);
-        let snapshot = self
+        let reached_eof = self.done.recv_timeout(grace).is_ok();
+        let mut snapshot = self
             .shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        if !reached_eof {
+            snapshot.incomplete = true;
+        }
         if self.join.is_finished() {
             self.join.join().ok();
         }
         snapshot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    struct NeverEof;
+
+    impl Read for NeverEof {
+        fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+
+    #[test]
+    fn a_finished_stream_is_complete() {
+        let handle = DrainHandle::spawn(
+            Some(std::io::Cursor::new(b"hello".to_vec())),
+            DrainLimits { cap: 1024 },
+        );
+        let drained = handle.finish(Duration::from_secs(5));
+        assert!(!drained.incomplete);
+        assert!(!drained.truncated);
+        assert_eq!(drained.total, 5);
+        assert_eq!(drained.bytes, b"hello");
+    }
+
+    #[test]
+    fn a_stream_that_never_reaches_eof_is_reported_incomplete() {
+        let handle = DrainHandle::spawn(Some(NeverEof), DrainLimits { cap: 1024 });
+        let started = Instant::now();
+        let drained = handle.finish(Duration::from_millis(100));
+        assert!(
+            drained.incomplete,
+            "a detached reader cannot claim completeness"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the grace period is bounded"
+        );
     }
 }

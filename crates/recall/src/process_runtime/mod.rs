@@ -29,10 +29,12 @@
 //! ProcessOutcome (exit status, structured stop, redacted ProcessReceipt)
 //! ```
 
+mod containment;
 mod drain;
 
 use crate::sha256::sha256_hex;
 use crate::tools::Cancellation;
+use containment::{CleanupOutcome, Containment, ExecutionAccounting};
 use drain::{DrainHandle, DrainLimits, Drained};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -92,6 +94,9 @@ const DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// Poll interval while waiting for the child (bounds cancellation latency).
 const POLL: Duration = Duration::from_millis(10);
 
+/// How long the tree may take to disappear after termination.
+const DEFAULT_CLEANUP_DEADLINE: Duration = Duration::from_secs(5);
+
 /// What invoking a program produces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessError {
@@ -104,6 +109,8 @@ pub enum ProcessError {
     Spawn { program: String, message: String },
     /// The request was cancelled before anything was started.
     Cancelled,
+    /// The process tree could not be brought under a containment backend.
+    Containment { message: String },
     /// The child could not be waited for or reaped.
     Io { message: String },
 }
@@ -115,6 +122,7 @@ impl ProcessError {
             ProcessError::WorkingDirectory { .. } => "working directory",
             ProcessError::Spawn { .. } => "spawn failed",
             ProcessError::Cancelled => "cancelled",
+            ProcessError::Containment { .. } => "containment failed",
             ProcessError::Io { .. } => "io error",
         }
     }
@@ -131,6 +139,9 @@ impl std::fmt::Display for ProcessError {
                 write!(f, "could not start {program:?}: {message}")
             }
             ProcessError::Cancelled => write!(f, "the process request was cancelled"),
+            ProcessError::Containment { message } => {
+                write!(f, "process containment failed: {message}")
+            }
             ProcessError::Io { message } => write!(f, "{message}"),
         }
     }
@@ -139,6 +150,12 @@ impl std::fmt::Display for ProcessError {
 impl std::error::Error for ProcessError {}
 
 /// Resource envelope for one execution.
+///
+/// The first three controls are cooperative or application-level; the
+/// optional ones below are handed to the operating system where the host
+/// supports them (see [`containment::capabilities`]). A limit that a host
+/// cannot enforce is reported as unavailable in the receipt, never silently
+/// dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessLimits {
     /// Wall-clock budget; when it elapses the child is killed.
@@ -147,6 +164,16 @@ pub struct ProcessLimits {
     pub max_stream_bytes: u64,
     /// Maximum bytes written to the child's stdin.
     pub max_stdin_bytes: usize,
+    /// Maximum live processes in the tree (hard on Windows).
+    pub max_processes: Option<u32>,
+    /// Maximum memory in bytes (hard on Windows and Unix).
+    pub max_memory_bytes: Option<u64>,
+    /// Maximum CPU time (hard on Windows and Unix).
+    pub max_cpu_time: Option<Duration>,
+    /// Maximum size of one file written by the child, where the OS supports it.
+    pub max_file_bytes: Option<u64>,
+    /// How long cleanup may take after the child is stopped.
+    pub cleanup_deadline: Duration,
 }
 
 impl ProcessLimits {
@@ -157,6 +184,11 @@ impl ProcessLimits {
             timeout: Some(Duration::from_secs(60)),
             max_stream_bytes: DEFAULT_STREAM_BYTES,
             max_stdin_bytes: 64 * 1024,
+            max_processes: None,
+            max_memory_bytes: None,
+            max_cpu_time: None,
+            max_file_bytes: None,
+            cleanup_deadline: DEFAULT_CLEANUP_DEADLINE,
         }
     }
 
@@ -164,8 +196,7 @@ impl ProcessLimits {
     pub fn unlimited() -> Self {
         Self {
             timeout: None,
-            max_stream_bytes: DEFAULT_STREAM_BYTES,
-            max_stdin_bytes: 64 * 1024,
+            ..Self::defaults()
         }
     }
 
@@ -177,6 +208,46 @@ impl ProcessLimits {
     pub fn with_stream_bytes(mut self, bytes: u64) -> Self {
         self.max_stream_bytes = bytes;
         self
+    }
+
+    pub fn with_max_processes(mut self, processes: u32) -> Self {
+        self.max_processes = Some(processes);
+        self
+    }
+
+    pub fn with_memory_bytes(mut self, bytes: u64) -> Self {
+        self.max_memory_bytes = Some(bytes);
+        self
+    }
+
+    pub fn with_cpu_time(mut self, cpu: Duration) -> Self {
+        self.max_cpu_time = Some(cpu);
+        self
+    }
+
+    pub fn with_file_bytes(mut self, bytes: u64) -> Self {
+        self.max_file_bytes = Some(bytes);
+        self
+    }
+
+    pub fn with_cleanup_deadline(mut self, deadline: Duration) -> Self {
+        self.cleanup_deadline = deadline;
+        self
+    }
+
+    /// Canonical text used to bind limits into an authorization fingerprint.
+    pub fn binding_text(&self) -> String {
+        format!(
+            "timeout={:?};stream={};stdin={};processes={:?};memory={:?};cpu={:?};file={:?};cleanup={:?}",
+            self.timeout,
+            self.max_stream_bytes,
+            self.max_stdin_bytes,
+            self.max_processes,
+            self.max_memory_bytes,
+            self.max_cpu_time,
+            self.max_file_bytes,
+            self.cleanup_deadline
+        )
     }
 }
 
@@ -465,6 +536,7 @@ pub struct StreamOutput {
     total: u64,
     digest: String,
     truncated: bool,
+    incomplete: bool,
 }
 
 impl StreamOutput {
@@ -494,6 +566,11 @@ impl StreamOutput {
 
     pub fn truncated(&self) -> bool {
         self.truncated
+    }
+
+    /// The stream was still open when the drain grace expired.
+    pub fn incomplete(&self) -> bool {
+        self.incomplete
     }
 
     pub fn is_empty(&self) -> bool {
@@ -574,15 +651,21 @@ pub struct ProcessReceipt {
     pub stderr_kept: u64,
     pub stderr_digest: String,
     pub truncated: bool,
-    /// Descendants are not guaranteed to be contained by this runtime.
-    pub descendants_may_survive: bool,
+    /// A stream did not reach EOF within the drain grace period.
+    pub output_incomplete: bool,
+    /// What happened to the process tree.
+    pub cleanup: CleanupOutcome,
+    /// Host-measured resource accounting, where available.
+    pub accounting: ExecutionAccounting,
+    /// What the host could actually enforce for this execution.
+    pub enforcement: containment::ContainmentCapabilities,
 }
 
 impl ProcessReceipt {
     /// One compact line with no content, path or environment value.
     pub fn summary(&self) -> String {
         format!(
-            "op={} program={} args={} status={} exit={} duration_ms={} stdout={}B/{}B stderr={}B/{}B truncated={}",
+            "op={} program={} args={} status={} exit={} duration_ms={} stdout={}B/{}B stderr={}B/{}B truncated={} incomplete={} cleanup={}",
             self.operation_id,
             self.program,
             self.argument_count,
@@ -593,7 +676,9 @@ impl ProcessReceipt {
             self.stdout_bytes,
             self.stderr_kept,
             self.stderr_bytes,
-            self.truncated
+            self.truncated,
+            self.output_incomplete,
+            self.cleanup.label()
         )
     }
 }
@@ -612,7 +697,10 @@ pub struct ProcessOutcome {
 impl ProcessOutcome {
     /// Whether a verification program passed: exit 0 with complete output.
     pub fn is_success(&self) -> bool {
-        self.status.is_success() && !self.stdout.truncated() && !self.stderr.truncated()
+        self.status.is_success()
+            && !self.stdout.truncated()
+            && !self.stderr.truncated()
+            && !self.receipt.output_incomplete
     }
 
     /// One-line status for a terminal or a log.
@@ -672,12 +760,17 @@ pub fn run_process_with_id(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    apply_unix_limits(&mut command, &spec.limits);
 
     let started = Instant::now();
     let mut child: Child = command.spawn().map_err(|error| ProcessError::Spawn {
         program: program_label.clone(),
         message: error.to_string(),
     })?;
+    // Attach before anything else touches the child: no descendant can be
+    // created outside the containment backend.
+    let containment = Containment::attach(&mut child, &spec.limits)?;
 
     // Feed stdin from a small thread so a child that never reads it cannot
     // deadlock the runner. The writer ends on EOF, on a broken pipe or when
@@ -705,11 +798,11 @@ pub fn run_process_with_id(
     let raw_status: ExitStatus = loop {
         if cancel.is_cancelled() {
             stopped = Some(ExitKind::Cancelled);
-            break kill_and_wait(&mut child)?;
+            break terminate_and_wait(&containment, &mut child)?;
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             stopped = Some(ExitKind::TimedOut);
-            break kill_and_wait(&mut child)?;
+            break terminate_and_wait(&containment, &mut child)?;
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -730,6 +823,11 @@ pub fn run_process_with_id(
     };
     let duration_ms = started.elapsed().as_millis() as u64;
 
+    // Terminate anything the child left behind (a tree kill in every case,
+    // not only after a timeout) and record honestly what the backend saw.
+    let cleanup = containment.finish(stopped.is_some());
+    let accounting = containment.accounting();
+
     if let Some(writer) = stdin_writer {
         writer.join().ok();
     }
@@ -746,6 +844,7 @@ pub fn run_process_with_id(
         ExitKind::Exited(_) | ExitKind::Signaled(_) => ProcessStatus::Failed,
     };
     let truncated = stdout.truncated() || stderr.truncated();
+    let output_incomplete = stdout.incomplete() || stderr.incomplete();
     let receipt = ProcessReceipt {
         operation_id: operation_id.clone(),
         program: program_label,
@@ -764,7 +863,10 @@ pub fn run_process_with_id(
         stderr_kept: stderr.kept(),
         stderr_digest: stderr.digest().to_string(),
         truncated,
-        descendants_may_survive: true,
+        output_incomplete,
+        cleanup,
+        accounting,
+        enforcement: containment.capabilities(),
     };
     Ok(ProcessOutcome {
         operation_id,
@@ -835,13 +937,57 @@ pub fn run_verification(
     run_process(&program.spec, working_directory, cancel)
 }
 
-fn kill_and_wait(child: &mut Child) -> Result<ExitStatus, ProcessError> {
-    // A child that already exited makes kill fail harmlessly; the wait below
-    // reaps it either way.
-    child.kill().ok();
+fn terminate_and_wait(
+    containment: &Containment,
+    child: &mut Child,
+) -> Result<ExitStatus, ProcessError> {
+    // Kill the whole tree; the child is part of it. Waiting then reaps it.
+    containment.terminate();
     child.wait().map_err(|error| ProcessError::Io {
         message: format!("could not reap the child: {error}"),
     })
+}
+
+/// Process-group creation and hard rlimits for a Unix child.
+///
+/// The process group makes the child the leader of a group no other process
+/// belongs to, so a group kill can never reach an unrelated system process.
+/// The rlimits are applied between fork and exec, where only
+/// async-signal-safe calls are allowed.
+#[cfg(unix)]
+fn apply_unix_limits(command: &mut std::process::Command, limits: &ProcessLimits) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+    let limits = limits.clone();
+    unsafe {
+        command.pre_exec(move || {
+            let set = |resource: libc::c_int, soft: u64, hard: u64| -> std::io::Result<()> {
+                let limit = libc::rlimit {
+                    rlim_cur: soft.min(libc::RLIM_INFINITY) as libc::rlim_t,
+                    rlim_max: hard.min(libc::RLIM_INFINITY) as libc::rlim_t,
+                };
+                if libc::setrlimit(resource, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            };
+            if let Some(cpu) = limits.max_cpu_time {
+                let seconds = cpu.as_secs().max(1);
+                // SIGXCPU at the soft limit, SIGKILL one second later.
+                set(libc::RLIMIT_CPU, seconds, seconds + 1)?;
+            }
+            if let Some(memory) = limits.max_memory_bytes {
+                set(libc::RLIMIT_AS, memory, memory)?;
+            }
+            if let Some(processes) = limits.max_processes {
+                set(libc::RLIMIT_NPROC, processes as u64, processes as u64)?;
+            }
+            if let Some(bytes) = limits.max_file_bytes {
+                set(libc::RLIMIT_FSIZE, bytes, bytes)?;
+            }
+            Ok(())
+        });
+    }
 }
 
 fn exit_kind(status: &ExitStatus) -> ExitKind {
@@ -864,6 +1010,7 @@ fn stream_output(drained: Drained) -> StreamOutput {
         bytes: drained.bytes,
         total: drained.total,
         truncated: drained.truncated,
+        incomplete: drained.incomplete,
     }
 }
 

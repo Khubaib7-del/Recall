@@ -84,6 +84,57 @@ fn fixture_child() {
         "sleep" => {
             std::thread::sleep(Duration::from_secs(30));
         }
+        // Spawn another copy of this fixture with an explicit mode, so a
+        // grandchild never re-enters the parent's mode.
+        "tree" => {
+            spawn_grandchild("heartbeat");
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        "background" => {
+            spawn_grandchild("heartbeat");
+            // The child exits at once; the grandchild would outlive it.
+        }
+        "heartbeat" => {
+            std::thread::sleep(Duration::from_secs(2));
+            std::fs::write("grandchild-heartbeat.txt", b"the grandchild survived").unwrap();
+        }
+        "forker" => {
+            let mut started = 0;
+            for _ in 0..3 {
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                command
+                    .args(["fixture_child", "--exact", "--nocapture"])
+                    .env(FIXTURE_ENV, "short");
+                if command.spawn().is_ok() {
+                    started += 1;
+                }
+            }
+            writeln!(stdout.lock(), "started={started}").unwrap();
+        }
+        "short" => {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        "hog-memory" => {
+            // Touch every page so the limit applies to real use, not just
+            // reserved address space.
+            let mut block = vec![0u8; 512 * 1024 * 1024];
+            for index in (0..block.len()).step_by(4096) {
+                block[index] = 1;
+            }
+            writeln!(stdout.lock(), "allocated").unwrap();
+            std::thread::sleep(Duration::from_secs(10));
+        }
+        "hog-cpu" => {
+            let started = Instant::now();
+            let mut spinner: u64 = 0;
+            while started.elapsed() < Duration::from_secs(20) {
+                spinner = spinner.wrapping_mul(6364136223846793005).wrapping_add(1);
+            }
+            writeln!(stdout.lock(), "spinner={spinner}").unwrap();
+        }
+        "write-file" => {
+            std::fs::write("big.bin", vec![b'x'; 1024 * 1024]).unwrap();
+        }
         "touch" => {
             std::fs::write("created-by-child.txt", b"child was here").unwrap();
         }
@@ -108,6 +159,20 @@ fn fixture(mode: &str) -> ProcessSpec {
     ProcessSpec::new(exe)
         .args(["fixture_child", "--exact", "--nocapture"])
         .env(FIXTURE_ENV, mode)
+}
+
+/// Start another copy of the fixture from inside the child process.
+///
+/// The handle is deliberately not waited on: the point of these fixtures is
+/// that the containment backend, not the parent program, must terminate the
+/// grandchild.
+#[allow(clippy::zombie_processes)]
+fn spawn_grandchild(mode: &str) {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["fixture_child", "--exact", "--nocapture"])
+        .env(FIXTURE_ENV, mode)
+        .spawn()
+        .unwrap();
 }
 
 #[test]
@@ -138,7 +203,9 @@ fn a_successful_program_reports_spawn_argv_cwd_and_measured_receipt() {
     assert_eq!(outcome.receipt.argument_count, 5);
     assert!(outcome.receipt.duration_ms < 30_000);
     assert!(!outcome.receipt.truncated);
-    assert!(outcome.receipt.descendants_may_survive);
+    assert!(!outcome.receipt.output_incomplete);
+    assert!(outcome.receipt.cleanup.tree_contained);
+    assert!(!outcome.receipt.cleanup.incomplete);
 }
 
 #[test]
@@ -355,4 +422,160 @@ fn the_spec_describes_the_command_but_the_receipt_does_not() {
     // Paths are not part of the receipt either.
     let work: PathBuf = dir.work().to_path_buf();
     assert!(!outcome.summary().contains(&work.display().to_string()));
+}
+
+#[test]
+fn a_cancelled_run_terminates_descendants_too() {
+    let dir = DisposableDir::new().unwrap();
+    let cancel = Cancellation::new();
+    let token = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        token.cancel();
+    });
+    let outcome = run_process(&fixture("tree"), &dir, &cancel).unwrap();
+    canceller.join().unwrap();
+    assert_eq!(outcome.status, ProcessStatus::Cancelled);
+    assert!(outcome.receipt.cleanup.terminated);
+    // The grandchild writes its heartbeat after two seconds. Wait past that
+    // and prove it never ran: killing only the direct child used to leave it.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        !dir.work().join("grandchild-heartbeat.txt").exists(),
+        "the grandchild survived cancellation"
+    );
+}
+
+#[test]
+fn a_normally_exiting_child_leaves_no_background_descendants() {
+    let dir = DisposableDir::new().unwrap();
+    let started = Instant::now();
+    let outcome = run_process(&fixture("background"), &dir, &Cancellation::new()).unwrap();
+    assert!(outcome.status.is_success());
+    // The grandchild inherits stdout; the run must not wait on it forever.
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        !dir.work().join("grandchild-heartbeat.txt").exists(),
+        "a background descendant survived a normal exit"
+    );
+}
+
+#[test]
+fn the_process_count_limit_is_enforced_where_the_host_supports_it() {
+    let dir = DisposableDir::new().unwrap();
+    let limits = ProcessLimits::defaults()
+        .with_max_processes(2)
+        .with_timeout(Duration::from_secs(30));
+    let outcome = run_process(
+        &fixture("forker").limits(limits),
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap();
+    let text = outcome.stdout.text();
+    let started: u32 = text
+        .lines()
+        .find_map(|line| line.strip_prefix("started="))
+        .expect("the forker reports its children")
+        .parse()
+        .unwrap();
+    if cfg!(windows) {
+        // One slot belongs to the child itself, so at most one grandchild.
+        assert!(started <= 1, "started={started}: {text}");
+    }
+    // Elsewhere RLIMIT_NPROC counts every process of the user, so the limit is
+    // documented as approximate instead of asserted here.
+}
+
+#[test]
+fn the_memory_limit_stops_a_runaway_child() {
+    let dir = DisposableDir::new().unwrap();
+    let limits = ProcessLimits::defaults()
+        .with_memory_bytes(256 * 1024 * 1024)
+        .with_timeout(Duration::from_secs(60));
+    let outcome = run_process(
+        &fixture("hog-memory").limits(limits),
+        &dir,
+        &Cancellation::new(),
+    )
+    .expect("a limited child still returns an outcome");
+    assert!(
+        !outcome.status.is_success(),
+        "a 512 MiB allocation under a 256 MiB limit must not succeed"
+    );
+}
+
+#[test]
+fn the_cpu_time_limit_stops_a_spinning_child() {
+    let dir = DisposableDir::new().unwrap();
+    let limits = ProcessLimits::defaults()
+        .with_cpu_time(Duration::from_secs(1))
+        .with_timeout(Duration::from_secs(60));
+    let started = Instant::now();
+    let outcome = run_process(
+        &fixture("hog-cpu").limits(limits),
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap();
+    assert!(!outcome.status.is_success());
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+#[test]
+fn the_file_size_limit_is_enforced_where_the_host_supports_it() {
+    let dir = DisposableDir::new().unwrap();
+    let limits = ProcessLimits::defaults().with_file_bytes(64 * 1024);
+    let outcome = run_process(
+        &fixture("write-file").limits(limits),
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap();
+    if cfg!(windows) {
+        // Documented as unavailable: the write goes through.
+        assert!(outcome.status.is_success());
+    } else {
+        assert!(
+            !outcome.status.is_success(),
+            "RLIMIT_FSIZE must stop a 1 MiB write"
+        );
+    }
+}
+
+#[test]
+fn cancellation_shortly_after_spawn_returns_promptly() {
+    let dir = DisposableDir::new().unwrap();
+    let cancel = Cancellation::new();
+    let token = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        token.cancel();
+    });
+    let started = Instant::now();
+    let outcome = run_process(&fixture("sleep"), &dir, &cancel).unwrap();
+    canceller.join().unwrap();
+    assert_eq!(outcome.status, ProcessStatus::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn the_receipt_reports_containment_and_accounting() {
+    let dir = DisposableDir::new().unwrap();
+    let outcome = run_process(&fixture("background"), &dir, &Cancellation::new()).unwrap();
+    assert!(outcome.receipt.cleanup.tree_contained);
+    assert!(!outcome.receipt.cleanup.incomplete);
+    assert!(outcome.receipt.enforcement.process_tree.is_enforced());
+    if cfg!(windows) {
+        assert!(
+            outcome.receipt.accounting.total_processes.unwrap_or(0) >= 2,
+            "the job counted the child and its grandchild: {:?}",
+            outcome.receipt.accounting
+        );
+    }
 }
