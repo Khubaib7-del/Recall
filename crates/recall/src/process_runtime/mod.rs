@@ -1188,16 +1188,16 @@ fn apply_unix_limits(command: &mut std::process::Command, limits: &ProcessLimits
             if let Some(cpu) = limits.max_cpu_time {
                 let seconds = cpu.as_secs().max(1);
                 // SIGXCPU at the soft limit, SIGKILL one second later.
-                set(libc::RLIMIT_CPU, seconds, seconds + 1)?;
+                set(libc::RLIMIT_CPU as libc::c_int, seconds, seconds + 1)?;
             }
             if let Some(memory) = limits.max_memory_bytes {
-                set(libc::RLIMIT_AS, memory, memory)?;
+                set(libc::RLIMIT_AS as libc::c_int, memory, memory)?;
             }
             if let Some(processes) = limits.max_processes {
-                set(libc::RLIMIT_NPROC, processes as u64, processes as u64)?;
+                set(libc::RLIMIT_NPROC as libc::c_int, processes as u64, processes as u64)?;
             }
             if let Some(bytes) = limits.max_file_bytes {
-                set(libc::RLIMIT_FSIZE, bytes, bytes)?;
+                set(libc::RLIMIT_FSIZE as libc::c_int, bytes, bytes)?;
             }
             Ok(())
         });
