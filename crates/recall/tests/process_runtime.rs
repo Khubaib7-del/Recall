@@ -7,8 +7,10 @@
 //! streams, read stdin, sleep, inspect their environment and exit with a code.
 
 use recall::process_runtime::{
-    run_process, run_process_with_id, run_verification, DisposableDir, ExitKind, ProcessError,
-    ProcessLimits, ProcessSpec, ProcessStatus, VerificationProgram,
+    isolation_capabilities, run_authorized, run_process, run_process_with_id, run_verification,
+    ApprovalEvidence, ApprovalScope, DenialReason, DisposableDir, EnvironmentPolicy,
+    ExecutionAuthority, ExecutionGate, ExecutionOperation, ExecutionRequest, ExitKind,
+    IsolationPolicy, ProcessError, ProcessLimits, ProcessSpec, ProcessStatus, VerificationProgram,
 };
 use recall::tools::Cancellation;
 use std::path::PathBuf;
@@ -147,6 +149,20 @@ fn fixture_child() {
             } else {
                 writeln!(stderr.lock(), "staged.txt does not match").unwrap();
                 std::process::exit(3);
+            }
+        }
+        "write-outside" => {
+            let target = std::env::var("RECALL_FIXTURE_TARGET").unwrap();
+            match std::fs::write(&target, b"escaped") {
+                Ok(()) => writeln!(stdout.lock(), "escaped").unwrap(),
+                Err(error) => writeln!(stdout.lock(), "blocked: {error}").unwrap(),
+            }
+        }
+        "connect" => {
+            let target = std::env::var("RECALL_FIXTURE_TARGET").unwrap();
+            match std::net::TcpStream::connect(&target) {
+                Ok(_) => writeln!(stdout.lock(), "connected").unwrap(),
+                Err(error) => writeln!(stdout.lock(), "blocked: {error}").unwrap(),
             }
         }
         other => panic!("unknown fixture mode {other}"),
@@ -578,4 +594,293 @@ fn the_receipt_reports_containment_and_accounting() {
             outcome.receipt.accounting
         );
     }
+}
+
+#[test]
+fn confined_filesystem_access_is_enforced_or_refused() {
+    let dir = DisposableDir::new().unwrap();
+    let outside = dir
+        .root()
+        .parent()
+        .unwrap()
+        .join(format!("recall-escape-{}.txt", std::process::id()));
+    let spec = fixture("write-outside")
+        .env("RECALL_FIXTURE_TARGET", outside.display().to_string())
+        .confined();
+    let capabilities = isolation_capabilities();
+    match run_process(&spec, &dir, &Cancellation::new()) {
+        Ok(outcome) => {
+            assert!(
+                capabilities.filesystem.is_available(),
+                "a run only happens when the policy is enforceable"
+            );
+            let text = outcome.stdout.text();
+            assert!(
+                text.contains("blocked"),
+                "the child wrote outside its workspace: {text}"
+            );
+            assert!(!outside.exists(), "a confined child must not escape");
+        }
+        Err(ProcessError::Unsupported { what, .. }) => {
+            assert!(what.contains("isolation"));
+            assert!(
+                !capabilities.filesystem.is_available() || !capabilities.network.is_available()
+            );
+        }
+        Err(other) => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn confined_network_access_is_enforced_or_refused() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let dir = DisposableDir::new().unwrap();
+    let spec = fixture("connect")
+        .env("RECALL_FIXTURE_TARGET", address)
+        .confined();
+    let capabilities = isolation_capabilities();
+    match run_process(&spec, &dir, &Cancellation::new()) {
+        Ok(outcome) => {
+            assert!(capabilities.network.is_available());
+            let text = outcome.stdout.text();
+            assert!(
+                text.contains("blocked"),
+                "the child reached a local endpoint despite the deny policy: {text}"
+            );
+        }
+        Err(ProcessError::Unsupported { what, .. }) => {
+            assert!(what.contains("isolation"));
+            assert!(
+                !capabilities.network.is_available() || !capabilities.filesystem.is_available()
+            );
+        }
+        Err(other) => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn a_relative_isolation_path_is_refused() {
+    let dir = DisposableDir::new().unwrap();
+    let spec =
+        fixture("echo").isolation(IsolationPolicy::confined().with_read_only("relative/path"));
+    assert!(matches!(
+        run_process(&spec, &dir, &Cancellation::new()),
+        Err(ProcessError::InvalidSpec { .. })
+    ));
+}
+
+fn request_for(
+    spec: &ProcessSpec,
+    dir: &DisposableDir,
+    workspace: &str,
+    snapshot: &str,
+) -> ExecutionRequest {
+    let mut environment = EnvironmentPolicy::allowlist_only();
+    for (name, value) in spec.environment() {
+        environment = environment.with(name.clone(), value.clone());
+    }
+    ExecutionRequest::new(
+        workspace,
+        snapshot,
+        spec.program().to_path_buf(),
+        spec.arguments().to_vec(),
+        dir.work().to_path_buf(),
+        environment,
+        spec.process_limits().clone(),
+        spec.isolation_policy().clone(),
+        ExecutionOperation::Other,
+    )
+}
+
+#[test]
+fn an_authorized_execution_is_bound_and_recorded() {
+    let dir = DisposableDir::new().unwrap();
+    let spec = fixture("echo").arg("reviewed");
+    let request = request_for(&spec, &dir, "project-1", "snapshot-1");
+    let authority = ExecutionAuthority::new();
+    let mut grant = authority.approve_once(&request);
+    let grant_id = grant.id().to_string();
+    let outcome = run_authorized(
+        &authority,
+        &request,
+        Some(&mut grant),
+        &spec,
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap();
+    assert!(outcome.status.is_success());
+    assert_eq!(
+        outcome.receipt.approval,
+        ApprovalEvidence::Authorized {
+            grant_id,
+            scope: ApprovalScope::Once
+        }
+    );
+    let binding = outcome.receipt.binding.expect("an authorized run is bound");
+    assert_eq!(binding.request_fingerprint, request.fingerprint());
+    assert_eq!(binding.snapshot_digest, "snapshot-1");
+    // The workspace identity is recorded only as a digest.
+    assert_ne!(binding.workspace_digest, "project-1");
+    assert_eq!(
+        binding.workspace_digest,
+        recall::sha256::sha256_hex(b"project-1")
+    );
+}
+
+#[test]
+fn execution_without_approval_is_refused_and_runs_nothing() {
+    let dir = DisposableDir::new().unwrap();
+    let spec = fixture("touch");
+    let request = request_for(&spec, &dir, "project-1", "snapshot-1");
+    let authority = ExecutionAuthority::new();
+    let error = run_authorized(
+        &authority,
+        &request,
+        None,
+        &spec,
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap_err();
+    assert_eq!(error, ProcessError::Denied(DenialReason::NoGrant));
+    assert!(
+        !dir.work().join("created-by-child.txt").exists(),
+        "nothing may run without approval"
+    );
+}
+
+#[test]
+fn a_revoked_approval_is_refused() {
+    let dir = DisposableDir::new().unwrap();
+    let spec = fixture("touch");
+    let request = request_for(&spec, &dir, "project-1", "snapshot-1");
+    let authority = ExecutionAuthority::new();
+    let mut grant = authority.approve_session(&request);
+    authority.revoke();
+    let error = run_authorized(
+        &authority,
+        &request,
+        Some(&mut grant),
+        &spec,
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap_err();
+    assert_eq!(error, ProcessError::Denied(DenialReason::Revoked));
+    assert!(!dir.work().join("created-by-child.txt").exists());
+}
+
+#[test]
+fn approvals_never_cross_workspaces_or_snapshots() {
+    let dir = DisposableDir::new().unwrap();
+    let spec = fixture("touch");
+    let authority = ExecutionAuthority::new();
+    let approved = request_for(&spec, &dir, "project-1", "snapshot-1");
+
+    let mut grant = authority.approve_once(&approved);
+    let other_workspace = request_for(&spec, &dir, "project-2", "snapshot-1");
+    assert_eq!(
+        run_authorized(
+            &authority,
+            &other_workspace,
+            Some(&mut grant),
+            &spec,
+            &dir,
+            &Cancellation::new()
+        )
+        .unwrap_err(),
+        ProcessError::Denied(DenialReason::Mismatch { field: "workspace" })
+    );
+
+    let mut grant = authority.approve_once(&approved);
+    let stale_snapshot = request_for(&spec, &dir, "project-1", "snapshot-2");
+    assert_eq!(
+        run_authorized(
+            &authority,
+            &stale_snapshot,
+            Some(&mut grant),
+            &spec,
+            &dir,
+            &Cancellation::new()
+        )
+        .unwrap_err(),
+        ProcessError::Denied(DenialReason::Mismatch { field: "snapshot" })
+    );
+    assert!(!dir.work().join("created-by-child.txt").exists());
+}
+
+#[test]
+fn a_request_must_describe_the_process_it_authorizes() {
+    let dir = DisposableDir::new().unwrap();
+    let spec = fixture("echo").arg("approved");
+    let request = request_for(&spec, &dir, "project-1", "snapshot-1");
+    let authority = ExecutionAuthority::new();
+    let mut grant = authority.approve_once(&request);
+    // Same approval, different command: the binding check refuses it.
+    let other = fixture("echo").arg("not-approved");
+    let error = run_authorized(
+        &authority,
+        &request,
+        Some(&mut grant),
+        &other,
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, ProcessError::InvalidSpec { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn workspace_storage_is_measured_and_exceeding_the_limit_is_exhaustion() {
+    let dir = DisposableDir::new().unwrap();
+    let limits = ProcessLimits::defaults().with_workspace_bytes(64 * 1024);
+    let outcome = run_process(
+        &fixture("write-file").limits(limits),
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap();
+    let measured = outcome
+        .receipt
+        .workspace_bytes
+        .expect("a configured limit is measured");
+    assert!(
+        measured >= 1024 * 1024,
+        "the 1 MiB file was counted: {measured}"
+    );
+    assert!(outcome.receipt.workspace_exceeded);
+    assert!(
+        !outcome.is_success(),
+        "resource exhaustion is never success"
+    );
+
+    // Under the limit the same run is not flagged.
+    let dir = DisposableDir::new().unwrap();
+    let limits = ProcessLimits::defaults().with_workspace_bytes(8 * 1024 * 1024);
+    let outcome = run_process(
+        &fixture("write-file").limits(limits),
+        &dir,
+        &Cancellation::new(),
+    )
+    .unwrap();
+    assert!(!outcome.receipt.workspace_exceeded);
+    assert!(outcome.is_success());
+}
+
+#[test]
+fn the_execution_gate_bounds_parallel_runs() {
+    let gate = ExecutionGate::new(1);
+    let first = gate.acquire();
+    assert!(
+        gate.try_acquire().is_none(),
+        "no second slot while one is held"
+    );
+    drop(first);
+    let second = gate.acquire_timeout(Duration::from_secs(1)).unwrap();
+    drop(second);
 }

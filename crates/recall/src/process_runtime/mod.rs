@@ -31,11 +31,23 @@
 
 mod containment;
 mod drain;
+mod gate;
+mod permissions;
+mod sandbox;
 
 use crate::sha256::sha256_hex;
 use crate::tools::Cancellation;
 use containment::{CleanupOutcome, Containment, ExecutionAccounting};
 use drain::{DrainHandle, DrainLimits, Drained};
+pub use gate::{ExecutionGate, ExecutionPermit};
+pub use permissions::{
+    ApprovalEvidence, ApprovalScope, AuthorizationOutcome, AuthorizedExecution, DenialReason,
+    EnvironmentPolicy, ExecutionAuthority, ExecutionGrant, ExecutionOperation, ExecutionRequest,
+};
+pub use sandbox::{
+    capabilities as isolation_capabilities, FilesystemPolicy, IsolationCapabilities,
+    IsolationPolicy, NetworkPolicy,
+};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -111,6 +123,10 @@ pub enum ProcessError {
     Cancelled,
     /// The process tree could not be brought under a containment backend.
     Containment { message: String },
+    /// The requested isolation cannot be enforced on this host. Nothing ran.
+    Unsupported { what: String, reason: String },
+    /// The execution approval was missing, stale, revoked or mismatched.
+    Denied(DenialReason),
     /// The child could not be waited for or reaped.
     Io { message: String },
 }
@@ -123,6 +139,8 @@ impl ProcessError {
             ProcessError::Spawn { .. } => "spawn failed",
             ProcessError::Cancelled => "cancelled",
             ProcessError::Containment { .. } => "containment failed",
+            ProcessError::Unsupported { .. } => "unsupported isolation",
+            ProcessError::Denied(_) => "permission denied",
             ProcessError::Io { .. } => "io error",
         }
     }
@@ -141,6 +159,12 @@ impl std::fmt::Display for ProcessError {
             ProcessError::Cancelled => write!(f, "the process request was cancelled"),
             ProcessError::Containment { message } => {
                 write!(f, "process containment failed: {message}")
+            }
+            ProcessError::Unsupported { what, reason } => {
+                write!(f, "cannot enforce {what}: {reason}")
+            }
+            ProcessError::Denied(reason) => {
+                write!(f, "execution not authorized: {}", reason.label())
             }
             ProcessError::Io { message } => write!(f, "{message}"),
         }
@@ -172,6 +196,9 @@ pub struct ProcessLimits {
     pub max_cpu_time: Option<Duration>,
     /// Maximum size of one file written by the child, where the OS supports it.
     pub max_file_bytes: Option<u64>,
+    /// Maximum total bytes the child may leave in its workspace. Measured
+    /// after the run; exceeding it marks the outcome as resource exhaustion.
+    pub max_workspace_bytes: Option<u64>,
     /// How long cleanup may take after the child is stopped.
     pub cleanup_deadline: Duration,
 }
@@ -188,6 +215,7 @@ impl ProcessLimits {
             max_memory_bytes: None,
             max_cpu_time: None,
             max_file_bytes: None,
+            max_workspace_bytes: None,
             cleanup_deadline: DEFAULT_CLEANUP_DEADLINE,
         }
     }
@@ -230,6 +258,11 @@ impl ProcessLimits {
         self
     }
 
+    pub fn with_workspace_bytes(mut self, bytes: u64) -> Self {
+        self.max_workspace_bytes = Some(bytes);
+        self
+    }
+
     pub fn with_cleanup_deadline(mut self, deadline: Duration) -> Self {
         self.cleanup_deadline = deadline;
         self
@@ -238,7 +271,7 @@ impl ProcessLimits {
     /// Canonical text used to bind limits into an authorization fingerprint.
     pub fn binding_text(&self) -> String {
         format!(
-            "timeout={:?};stream={};stdin={};processes={:?};memory={:?};cpu={:?};file={:?};cleanup={:?}",
+            "timeout={:?};stream={};stdin={};processes={:?};memory={:?};cpu={:?};file={:?};workspace={:?};cleanup={:?}",
             self.timeout,
             self.max_stream_bytes,
             self.max_stdin_bytes,
@@ -246,6 +279,7 @@ impl ProcessLimits {
             self.max_memory_bytes,
             self.max_cpu_time,
             self.max_file_bytes,
+            self.max_workspace_bytes,
             self.cleanup_deadline
         )
     }
@@ -271,6 +305,7 @@ pub struct ProcessSpec {
     env: BTreeMap<String, String>,
     limits: ProcessLimits,
     stdin: Option<Vec<u8>>,
+    isolation: IsolationPolicy,
 }
 
 impl ProcessSpec {
@@ -281,6 +316,7 @@ impl ProcessSpec {
             env: BTreeMap::new(),
             limits: ProcessLimits::defaults(),
             stdin: None,
+            isolation: IsolationPolicy::trusted_host(),
         }
     }
 
@@ -310,6 +346,18 @@ impl ProcessSpec {
         self
     }
 
+    /// Require the given filesystem and network isolation. A host that cannot
+    /// enforce it refuses the run instead of running unisolated.
+    pub fn isolation(mut self, policy: IsolationPolicy) -> Self {
+        self.isolation = policy;
+        self
+    }
+
+    /// Least privilege: workspace-confined filesystem, no network.
+    pub fn confined(self) -> Self {
+        self.isolation(IsolationPolicy::confined())
+    }
+
     /// Bytes written to the child's stdin; stdin is closed afterwards.
     pub fn stdin(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.stdin = Some(bytes.into());
@@ -330,6 +378,10 @@ impl ProcessSpec {
 
     pub fn process_limits(&self) -> &ProcessLimits {
         &self.limits
+    }
+
+    pub fn isolation_policy(&self) -> &IsolationPolicy {
+        &self.isolation
     }
 
     /// Program, argv and working scope, for an explicit approval prompt. This
@@ -415,6 +467,7 @@ impl std::fmt::Debug for ProcessSpec {
             .field("arg_count", &self.args.len())
             .field("env_keys", &self.env.keys().collect::<Vec<_>>())
             .field("limits", &self.limits)
+            .field("isolated", &self.isolation.is_isolated())
             .finish_non_exhaustive()
     }
 }
@@ -659,6 +712,29 @@ pub struct ProcessReceipt {
     pub accounting: ExecutionAccounting,
     /// What the host could actually enforce for this execution.
     pub enforcement: containment::ContainmentCapabilities,
+    /// What filesystem and network isolation was applied.
+    pub isolation: IsolationCapabilities,
+    /// Digest of the applied isolation policy (never its paths).
+    pub isolation_policy_digest: String,
+    /// Who approved this execution.
+    pub approval: ApprovalEvidence,
+    /// The request this execution was authorized for, when one applied.
+    pub binding: Option<ExecutionBinding>,
+    /// Total bytes left in the workspace, measured when a limit is set.
+    pub workspace_bytes: Option<u64>,
+    /// The workspace storage limit was exceeded (resource exhaustion).
+    pub workspace_exceeded: bool,
+}
+
+/// Digest-only binding of an execution to the request that authorized it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionBinding {
+    /// SHA-256 of the workspace identity (the identity itself is not stored).
+    pub workspace_digest: String,
+    /// The source snapshot identity. By contract it is already a digest.
+    pub snapshot_digest: String,
+    /// The fingerprint of the authorized request.
+    pub request_fingerprint: String,
 }
 
 impl ProcessReceipt {
@@ -695,12 +771,14 @@ pub struct ProcessOutcome {
 }
 
 impl ProcessOutcome {
-    /// Whether a verification program passed: exit 0 with complete output.
+    /// Whether a verification program passed: exit 0 with complete output and
+    /// no resource exhaustion.
     pub fn is_success(&self) -> bool {
         self.status.is_success()
             && !self.stdout.truncated()
             && !self.stderr.truncated()
             && !self.receipt.output_incomplete
+            && !self.receipt.workspace_exceeded
     }
 
     /// One-line status for a terminal or a log.
@@ -717,10 +795,11 @@ impl ProcessOutcome {
 /// stdout and stderr are drained concurrently by two reader threads, so a
 /// child that writes heavily to one stream can never block on the other.
 ///
-/// The wait races the deadline and the cancellation token. Stopping the child
-/// is a best-effort `kill` of that process followed by a blocking reap; it is
-/// not a process-tree kill, which is why descendants are documented as a
-/// known limitation rather than claimed to be contained.
+/// The wait races the deadline and the cancellation token. Stopping the run
+/// terminates the whole contained process tree (a job object on Windows, a
+/// process group on Unix), and the tree is terminated after a normal exit
+/// too, so background descendants never survive. Isolation requested through
+/// [`ProcessSpec::isolation`] is enforced or refused before anything starts.
 pub fn run_process(
     spec: &ProcessSpec,
     working_directory: &DisposableDir,
@@ -736,23 +815,126 @@ pub fn run_process_with_id(
     cancel: &Cancellation,
     operation_id: impl Into<String>,
 ) -> Result<ProcessOutcome, ProcessError> {
+    run_contained(
+        spec,
+        working_directory,
+        cancel,
+        operation_id.into(),
+        ApprovalEvidence::HostTrusted,
+        None,
+    )
+}
+
+/// Run a process only after checking an execution approval.
+///
+/// The spec must be exactly the process the request describes: an approval for
+/// one command never runs another. A denied, stale, revoked or mismatched
+/// approval returns [`ProcessError::Denied`] and nothing starts. The receipt
+/// records the approval identity and a digest-only binding to the request.
+pub fn run_authorized(
+    authority: &ExecutionAuthority,
+    request: &ExecutionRequest,
+    grant: Option<&mut ExecutionGrant>,
+    spec: &ProcessSpec,
+    working_directory: &DisposableDir,
+    cancel: &Cancellation,
+) -> Result<ProcessOutcome, ProcessError> {
+    if !request_matches_spec(request, spec, working_directory) {
+        return Err(ProcessError::InvalidSpec {
+            message: String::from("the execution request does not describe this process"),
+        });
+    }
+    let outcome = authority.authorize(request, grant);
+    let authorized = match outcome {
+        AuthorizationOutcome::Authorized(authorized) => authorized,
+        AuthorizationOutcome::Denied(reason) => return Err(ProcessError::Denied(reason)),
+    };
+    let approval = ApprovalEvidence::Authorized {
+        grant_id: authorized.grant_id().to_string(),
+        scope: authorized.scope(),
+    };
+    let binding = ExecutionBinding {
+        workspace_digest: sha256_hex(request.workspace_id().as_bytes()),
+        snapshot_digest: request.snapshot_digest().to_string(),
+        request_fingerprint: authorized.fingerprint().to_string(),
+    };
+    run_contained(
+        spec,
+        working_directory,
+        cancel,
+        new_operation_id(),
+        approval,
+        Some(binding),
+    )
+}
+
+/// Whether the spec is exactly the process the request names.
+fn request_matches_spec(
+    request: &ExecutionRequest,
+    spec: &ProcessSpec,
+    working_directory: &DisposableDir,
+) -> bool {
+    request.executable() == spec.program()
+        && request.arguments() == spec.arguments()
+        && request.limits() == spec.process_limits()
+        && request.isolation() == spec.isolation_policy()
+        && request.working_directory() == working_directory.work()
+        && request.environment().values() == spec.environment()
+}
+
+fn run_contained(
+    spec: &ProcessSpec,
+    working_directory: &DisposableDir,
+    cancel: &Cancellation,
+    operation_id: String,
+    approval: ApprovalEvidence,
+    binding: Option<ExecutionBinding>,
+) -> Result<ProcessOutcome, ProcessError> {
     spec.validate()?;
     if cancel.is_cancelled() {
         return Err(ProcessError::Cancelled);
     }
-    let operation_id = operation_id.into();
     let program_label = spec
         .program
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| spec.program.to_string_lossy().into_owned());
 
-    let mut command = std::process::Command::new(&spec.program);
+    // Isolation is decided before the command exists: an unenforceable
+    // policy is a typed refusal, never a silently unrestricted run.
+    let plan = sandbox::prepare(
+        &spec.isolation,
+        &spec.program,
+        &spec.args,
+        working_directory.work(),
+    )?;
+
+    let mut environment = spec.effective_environment();
+    if spec.isolation.requires_filesystem_isolation() {
+        // A confined child must not inherit the user's home or temp:
+        // credential files live there. Both are redirected into the
+        // workspace, and toolchains are passed as explicit read-only inputs.
+        let home = working_directory.work().join(".home");
+        let temp = working_directory.work().join(".tmp");
+        for directory in [&home, &temp] {
+            std::fs::create_dir_all(directory).map_err(|error| ProcessError::WorkingDirectory {
+                message: format!("could not create {}: {error}", directory.display()),
+            })?;
+        }
+        for name in ["HOME", "USERPROFILE"] {
+            environment.insert(String::from(name), home.display().to_string());
+        }
+        for name in ["TMP", "TEMP", "TMPDIR"] {
+            environment.insert(String::from(name), temp.display().to_string());
+        }
+    }
+
+    let mut command = std::process::Command::new(&plan.program);
     command
-        .args(&spec.args)
+        .args(&plan.arguments)
         .current_dir(working_directory.work())
         .env_clear()
-        .envs(spec.effective_environment())
+        .envs(environment)
         .stdin(if spec.stdin.is_some() {
             Stdio::piped()
         } else {
@@ -762,11 +944,28 @@ pub fn run_process_with_id(
         .stderr(Stdio::piped());
     #[cfg(unix)]
     apply_unix_limits(&mut command, &spec.limits);
+    #[cfg(unix)]
+    if let Some(mut pre_exec) = plan.pre_exec {
+        use std::os::unix::process::CommandExt;
+        // The closure only makes syscalls (unshare, landlock, prctl).
+        unsafe {
+            command.pre_exec(move || pre_exec());
+        }
+    }
 
     let started = Instant::now();
-    let mut child: Child = command.spawn().map_err(|error| ProcessError::Spawn {
-        program: program_label.clone(),
-        message: error.to_string(),
+    let mut child: Child = command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::Unsupported {
+            ProcessError::Unsupported {
+                what: String::from("the requested isolation"),
+                reason: error.to_string(),
+            }
+        } else {
+            ProcessError::Spawn {
+                program: program_label.clone(),
+                message: error.to_string(),
+            }
+        }
     })?;
     // Attach before anything else touches the child: no descendant can be
     // created outside the containment backend.
@@ -845,6 +1044,14 @@ pub fn run_process_with_id(
     };
     let truncated = stdout.truncated() || stderr.truncated();
     let output_incomplete = stdout.incomplete() || stderr.incomplete();
+    let workspace_bytes = spec
+        .limits
+        .max_workspace_bytes
+        .map(|_| directory_bytes(working_directory.work()));
+    let workspace_exceeded = matches!(
+        (workspace_bytes, spec.limits.max_workspace_bytes),
+        (Some(actual), Some(limit)) if actual > limit
+    );
     let receipt = ProcessReceipt {
         operation_id: operation_id.clone(),
         program: program_label,
@@ -867,6 +1074,12 @@ pub fn run_process_with_id(
         cleanup,
         accounting,
         enforcement: containment.capabilities(),
+        isolation: plan.applied,
+        isolation_policy_digest: plan.policy_digest,
+        approval,
+        binding,
+        workspace_bytes,
+        workspace_exceeded,
     };
     Ok(ProcessOutcome {
         operation_id,
@@ -1001,6 +1214,32 @@ fn exit_kind(status: &ExitStatus) -> ExitKind {
         #[cfg(not(unix))]
         None => ExitKind::Exited(-1),
     }
+}
+
+/// Total bytes of regular files under `root`, without following links.
+///
+/// Used for workspace storage accounting: a symlink is measured as the link
+/// itself, never as its target, and an unreadable entry is skipped rather than
+/// failing the whole run.
+pub fn directory_bytes(root: &Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_dir() {
+                stack.push(entry.path());
+            } else if metadata.is_file() {
+                total += metadata.len();
+            }
+        }
+    }
+    total
 }
 
 fn stream_output(drained: Drained) -> StreamOutput {
