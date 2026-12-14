@@ -1515,12 +1515,15 @@ mod tests {
     let outcome = run.await.unwrap();
 
     assert!(patch_answered, "the owner reviewed the proposal");
-    assert_eq!(execution_approvals, 2, "build and test were each approved");
     let report = verification_finished.expect("verification reported");
     assert_eq!(
         report.outcome,
         crate::verification::VerificationOutcome::Passed,
         "{report:#?}"
+    );
+    assert_eq!(
+        execution_approvals, 2,
+        "build and test were each approved: {report:#?}"
     );
     assert!(report.is_verified());
     let evidence = report.evidence.unwrap();

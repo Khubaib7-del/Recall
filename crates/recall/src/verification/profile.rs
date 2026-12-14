@@ -449,11 +449,15 @@ impl VerificationProfile {
         let limits = ProcessLimits::defaults()
             .with_timeout(Duration::from_secs(120))
             .with_stream_bytes(2 * 1024 * 1024)
-            .with_max_processes(64)
-            .with_memory_bytes(2 * 1024 * 1024 * 1024)
+            .with_memory_bytes(4 * 1024 * 1024 * 1024)
             .with_cpu_time(Duration::from_secs(300))
             .with_workspace_bytes(2 * 1024 * 1024 * 1024)
             .with_cleanup_deadline(Duration::from_secs(10));
+        // A process-count cap is a hard per-job limit only on Windows. On Unix
+        // RLIMIT_NPROC counts every process of the user, so a small cap would
+        // break an ordinary cargo build on a busy machine - it is not set.
+        #[cfg(windows)]
+        let limits = limits.with_max_processes(64);
         Self {
             name: String::from("rust-cargo"),
             language: "rust",
