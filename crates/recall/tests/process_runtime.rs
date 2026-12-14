@@ -10,7 +10,8 @@ use recall::process_runtime::{
     isolation_capabilities, run_authorized, run_process, run_process_with_id, run_verification,
     ApprovalEvidence, ApprovalScope, DenialReason, DisposableDir, EnvironmentPolicy,
     ExecutionAuthority, ExecutionGate, ExecutionOperation, ExecutionRequest, ExitKind,
-    IsolationPolicy, ProcessError, ProcessLimits, ProcessSpec, ProcessStatus, VerificationProgram,
+    FilesystemPolicy, IsolationPolicy, NetworkPolicy, ProcessError, ProcessLimits, ProcessSpec,
+    ProcessStatus, VerificationProgram,
 };
 use recall::tools::Cancellation;
 use std::path::PathBuf;
@@ -604,9 +605,16 @@ fn confined_filesystem_access_is_enforced_or_refused() {
         .parent()
         .unwrap()
         .join(format!("recall-escape-{}.txt", std::process::id()));
+    // Filesystem confinement only: on a host that can enforce it, the
+    // Landlock/sandbox-exec path is really exercised (a policy that also
+    // required network isolation would be refused earlier on Linux).
+    let policy = IsolationPolicy {
+        filesystem: FilesystemPolicy::confined(),
+        network: NetworkPolicy::Inherit,
+    };
     let spec = fixture("write-outside")
         .env("RECALL_FIXTURE_TARGET", outside.display().to_string())
-        .confined();
+        .isolation(policy);
     let capabilities = isolation_capabilities();
     match run_process(&spec, &dir, &Cancellation::new()) {
         Ok(outcome) => {
@@ -636,9 +644,15 @@ fn confined_network_access_is_enforced_or_refused() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let dir = DisposableDir::new().unwrap();
+    // Network denial only: filesystem isolation would otherwise be refused
+    // first on hosts that lack one of the two.
+    let policy = IsolationPolicy {
+        filesystem: FilesystemPolicy::Unrestricted,
+        network: NetworkPolicy::Deny,
+    };
     let spec = fixture("connect")
         .env("RECALL_FIXTURE_TARGET", address)
-        .confined();
+        .isolation(policy);
     let capabilities = isolation_capabilities();
     match run_process(&spec, &dir, &Cancellation::new()) {
         Ok(outcome) => {
