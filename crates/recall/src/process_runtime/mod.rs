@@ -945,7 +945,7 @@ fn run_contained(
     #[cfg(unix)]
     apply_unix_limits(&mut command, &spec.limits);
     #[cfg(unix)]
-    if let Some(mut pre_exec) = plan.pre_exec {
+    if let Some(pre_exec) = plan.pre_exec {
         use std::os::unix::process::CommandExt;
         // The closure only makes syscalls (unshare, landlock, prctl).
         unsafe {
