@@ -30,6 +30,16 @@
 //! // No boolean is an authority either.
 //! let _: ExecutionGrant = true;
 //! ```
+//!
+//! A one-time approval cannot be copied into a second use - the grant is not
+//! `Clone`:
+//!
+//! ```compile_fail
+//! use recall::process_runtime::ExecutionGrant;
+//! fn duplicate(grant: ExecutionGrant) -> (ExecutionGrant, ExecutionGrant) {
+//!     (grant.clone(), grant)
+//! }
+//! ```
 
 use crate::sha256::sha256_hex;
 use std::collections::BTreeMap;
@@ -277,7 +287,10 @@ impl ApprovalScope {
 }
 
 /// The owner's answer to one execution approval prompt.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Deliberately not `Clone`: a one-time approval is consumed by its first
+/// use, and a copy would be a second use.
+#[derive(Debug, PartialEq, Eq)]
 pub struct ExecutionGrant {
     id: String,
     scope: ApprovalScope,
@@ -419,7 +432,8 @@ pub struct ExecutionAuthority {
 
 struct AuthorityState {
     epoch: AtomicU64,
-    session: Mutex<Option<ExecutionGrant>>,
+    /// The current session approval: its identity and the request it covers.
+    session: Mutex<Option<(String, String)>>,
 }
 
 impl ExecutionAuthority {
@@ -462,7 +476,8 @@ impl ExecutionAuthority {
             .inner
             .session
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(grant.clone());
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((grant.id.clone(), grant.fingerprint.clone()));
         grant
     }
 
@@ -484,11 +499,7 @@ impl ExecutionAuthority {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match session.as_ref() {
-            Some(grant) => {
-                grant.epoch == self.epoch()
-                    && grant.fingerprint == request.fingerprint()
-                    && grant.matches_fields(request).is_none()
-            }
+            Some((_, fingerprint)) => *fingerprint == request.fingerprint(),
             None => false,
         }
     }
@@ -532,8 +543,8 @@ impl ExecutionAuthority {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
                 match current {
-                    Some(session)
-                        if session.id == grant.id && session.fingerprint == grant.fingerprint => {}
+                    Some((id, fingerprint))
+                        if id == grant.id && fingerprint == grant.fingerprint => {}
                     Some(_) => return AuthorizationOutcome::Denied(DenialReason::Stale),
                     None => return AuthorizationOutcome::Denied(DenialReason::Revoked),
                 }
