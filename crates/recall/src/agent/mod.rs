@@ -22,6 +22,11 @@ use crate::provider::{ProviderError, Usage};
 use crate::tools::{
     edit, new_operation_id, AuthorizedScope, Cancellation, ToolFailure, ToolOutcome, ToolStatus,
 };
+use crate::verification::{
+    SnapshotLimits, StageResult, VerificationApproval, VerificationCapability, VerificationError,
+    VerificationFailureKind, VerificationGate, VerificationOutcome, VerificationReport,
+    VerificationSession, VerificationStageEvent,
+};
 use capabilities::ProviderProfile;
 use consent::{ApprovalDecision, ApprovalGate, ApprovalRequest, ProviderConsent, RunConsent};
 use context::{AgentMessage, Conversation};
@@ -95,6 +100,12 @@ pub enum AgentState {
     AwaitingAuthorization,
     /// A prepared edit proposal waits for the owner's per-patch decision.
     AwaitingPatchReview,
+    /// The owner is deciding whether one verification program may run.
+    AwaitingExecutionApproval,
+    /// A verification snapshot is being built, compiled or tested.
+    Verifying,
+    /// The approved changes are being written to the workspace.
+    ApplyingChanges,
     ExecutingTool,
     ReceivingObservation,
     GeneratingAnswer,
@@ -113,6 +124,9 @@ impl AgentState {
             AgentState::ReceivingDecision => "receiving decision",
             AgentState::AwaitingAuthorization => "awaiting authorization",
             AgentState::AwaitingPatchReview => "awaiting patch review",
+            AgentState::AwaitingExecutionApproval => "awaiting execution approval",
+            AgentState::Verifying => "verifying",
+            AgentState::ApplyingChanges => "applying changes",
             AgentState::ExecutingTool => "executing tool",
             AgentState::ReceivingObservation => "receiving observation",
             AgentState::GeneratingAnswer => "generating answer",
@@ -338,9 +352,50 @@ pub enum AgentEvent {
     PatchReviewNeeded {
         request: Box<PatchReviewRequest>,
     },
+    /// Verification progress: approval prompt, stage results, final report.
+    Verification(Box<VerificationUpdate>),
     Usage(Usage),
     /// Terminal event. Always last.
     Finished(Box<AgentOutcome>),
+}
+
+/// What a client renders while verification runs. Every variant is a measured
+/// fact from the verification engine, never an optimistic placeholder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerificationUpdate {
+    Preparing,
+    /// The owner is asked to approve one exact program.
+    ApprovalNeeded(Box<VerificationApproval>),
+    StageStarted(VerificationCapability),
+    StageFinished(Box<StageResult>),
+    CleaningUp,
+    /// Terminal for the verification: outcome, diagnostics and evidence.
+    Finished(Box<VerificationReport>),
+}
+
+/// Verification configuration and approval channel for one agent run.
+pub struct VerificationRun {
+    pub session: VerificationSession,
+    pub gate: VerificationGate,
+}
+
+impl VerificationRun {
+    /// No verification (the behavior before PR #31).
+    pub fn disabled() -> Self {
+        Self {
+            session: VerificationSession::disabled(),
+            gate: VerificationGate::Scripted(std::collections::VecDeque::new()),
+        }
+    }
+}
+
+impl std::fmt::Debug for VerificationRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerificationRun")
+            .field("session", &self.session)
+            .field("gate", &self.gate)
+            .finish()
+    }
 }
 
 /// One request to a provider adapter.
@@ -496,6 +551,7 @@ pub async fn run_agent<T: AgentTransport>(
     consent: ProviderConsent,
     mut approvals: ApprovalGate,
     mut patches: PatchGate,
+    mut verification: VerificationRun,
     cancel: watch::Receiver<bool>,
     events: &mut Sender<AgentEvent>,
 ) -> AgentOutcome {
@@ -905,6 +961,7 @@ pub async fn run_agent<T: AgentTransport>(
             // write. The engine keeps the exact proposed bytes and applies
             // only the approved patches, re-checking each binding first.
             let mut outcome = outcome;
+            let mut verification_note: Option<String> = None;
             if outcome.status.is_success() {
                 if let Some(proposal) = outcome.edit.as_ref().map(|edit| edit.proposal.clone()) {
                     let request = PatchReviewRequest::new(config.workspace.name.clone(), proposal);
@@ -940,37 +997,123 @@ pub async fn run_agent<T: AgentTransport>(
                             .await;
                     }
                     let proposal = request.proposal;
-                    let apply_token = Cancellation::new();
-                    let token_for_apply = apply_token.clone();
-                    let scope_for_apply = Arc::clone(&scope);
-                    let applying = tokio::task::spawn_blocking(move || {
-                        edit::apply(&scope_for_apply, &proposal, &answer, &token_for_apply)
-                    });
-                    let mut cancel_apply = cancel.clone();
-                    let report = tokio::select! {
-                        biased;
-                        _ = cancel_apply.changed() => {
-                            apply_token.cancel();
-                            return progress.finish(events, AgentStopReason::Cancelled, None).await;
+                    // Verification runs on the exact reviewed subset, before
+                    // any write. Only a passing result (or an explicitly
+                    // permitted unverified one) may proceed to application.
+                    let selected: Vec<usize> = answer
+                        .decisions
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, decision)| {
+                            **decision == crate::tools::edit::PatchDecision::Apply
+                        })
+                        .map(|(index, _)| index)
+                        .collect();
+                    if !selected.is_empty() {
+                        let requested = match call {
+                            AgentToolCall::ProposeEdits {
+                                verification: requested,
+                                ..
+                            } if !requested.is_empty() => requested.clone(),
+                            _ => verification.session.default_capabilities.clone(),
+                        };
+                        let report = verify_proposal(
+                            &mut verification,
+                            &scope,
+                            &proposal,
+                            &selected,
+                            &requested,
+                            cancel.clone(),
+                            events,
+                        )
+                        .await;
+                        if *cancel.borrow() || report.outcome == VerificationOutcome::Cancelled {
+                            return progress
+                                .finish(events, AgentStopReason::Cancelled, None)
+                                .await;
                         }
-                        _ = until_deadline(progress.deadline) => {
-                            apply_token.cancel();
-                            return progress.finish(events, AgentStopReason::BudgetExhausted(String::from("run deadline reached")), None).await;
-                        }
-                        result = applying => match result {
-                            Ok(report) => report,
-                            Err(error) => edit::ApplyReport::failed(
-                                outcome.edit.as_ref().map(|edit| edit.proposal.proposal_id.clone()).unwrap_or_default(),
-                                ToolFailure::Io { path: None, message: format!("apply task failed: {error}") },
-                            ),
-                        },
-                    };
-                    if let Some(edit) = &mut outcome.edit {
-                        if !report.is_success() {
+                        let permitted = verification.session.policy.permits_apply(report.outcome);
+                        verification_note = Some(if report.is_verified() {
+                            format!("verification passed ({})", report.outcome.label())
+                        } else if permitted {
+                            format!(
+                                "applied WITHOUT successful verification ({})",
+                                report.outcome.label()
+                            )
+                        } else {
+                            format!(
+                                "application blocked: verification {}",
+                                report.outcome.label()
+                            )
+                        });
+                        if !permitted {
                             outcome.status = ToolStatus::Failed;
-                            outcome.failure = report.failure.clone();
+                            outcome.failure = Some(ToolFailure::Unauthorized {
+                                reason: format!(
+                                    "the changes were not applied: verification did not pass ({})",
+                                    report.outcome.label()
+                                ),
+                            });
+                            if let Some(edit) = &mut outcome.edit {
+                                edit.apply = Some(edit::ApplyReport::failed(
+                                    proposal.proposal_id.clone(),
+                                    outcome
+                                        .failure
+                                        .clone()
+                                        .unwrap_or(ToolFailure::Unauthorized {
+                                            reason: String::from("verification did not pass"),
+                                        }),
+                                ));
+                            }
+                        } else {
+                            emit(events, AgentEvent::State(AgentState::ApplyingChanges)).await;
+                            match apply_approved(
+                                &scope,
+                                &proposal,
+                                &answer,
+                                &cancel,
+                                progress.deadline,
+                            )
+                            .await
+                            {
+                                ApplyStep::Report(report) => {
+                                    let report = *report;
+                                    if let Some(edit) = &mut outcome.edit {
+                                        if !report.is_success() {
+                                            outcome.status = ToolStatus::Failed;
+                                            outcome.failure = report.failure.clone();
+                                        }
+                                        edit.apply = Some(report);
+                                    }
+                                }
+                                ApplyStep::Cancelled => {
+                                    return progress
+                                        .finish(events, AgentStopReason::Cancelled, None)
+                                        .await;
+                                }
+                                ApplyStep::Deadline => {
+                                    return progress
+                                        .finish(
+                                            events,
+                                            AgentStopReason::BudgetExhausted(String::from(
+                                                "run deadline reached",
+                                            )),
+                                            None,
+                                        )
+                                        .await;
+                                }
+                            }
                         }
-                        edit.apply = Some(report);
+                    } else {
+                        emit(events, AgentEvent::State(AgentState::ApplyingChanges)).await;
+                        let report = edit::apply(&scope, &proposal, &answer, &Cancellation::new());
+                        if let Some(edit) = &mut outcome.edit {
+                            if !report.is_success() {
+                                outcome.status = ToolStatus::Failed;
+                                outcome.failure = report.failure.clone();
+                            }
+                            edit.apply = Some(report);
+                        }
                     }
                 }
             }
@@ -999,7 +1142,11 @@ pub async fn run_agent<T: AgentTransport>(
                 .saturating_sub(progress.stats.observation_bytes);
             let observation =
                 Observation::new(&evidence_id, Some(raw.id.clone()), tool_request, outcome);
-            let content = context::observation_content(&observation, &config.limits, remaining);
+            let mut content = context::observation_content(&observation, &config.limits, remaining);
+            if let Some(note) = &verification_note {
+                let bounded: String = note.chars().take(512).collect();
+                content.push_str(&format!("\n[verification: {bounded}]"));
+            }
             progress.stats.observation_bytes += content.len() as u64;
             let activity = observation.activity_label();
             let reference = observation.reference();
@@ -1035,6 +1182,212 @@ pub async fn run_agent<T: AgentTransport>(
         }
         conversation.push_group(group);
     }
+}
+
+/// How one application attempt ended.
+enum ApplyStep {
+    Report(Box<edit::ApplyReport>),
+    Cancelled,
+    Deadline,
+}
+
+/// Apply the reviewed subset, cancellable and deadline-bounded.
+async fn apply_approved(
+    scope: &Arc<AuthorizedScope>,
+    proposal: &edit::EditProposal,
+    answer: &edit::PatchReviewAnswer,
+    cancel: &watch::Receiver<bool>,
+    deadline: Option<tokio::time::Instant>,
+) -> ApplyStep {
+    let apply_token = Cancellation::new();
+    let token_for_apply = apply_token.clone();
+    let scope_for_apply = Arc::clone(scope);
+    let proposal_for_apply = proposal.clone();
+    let answer_for_apply = answer.clone();
+    let applying = tokio::task::spawn_blocking(move || {
+        edit::apply(
+            &scope_for_apply,
+            &proposal_for_apply,
+            &answer_for_apply,
+            &token_for_apply,
+        )
+    });
+    let mut cancel_apply = cancel.clone();
+    tokio::select! {
+        biased;
+        _ = cancel_apply.changed() => {
+            apply_token.cancel();
+            ApplyStep::Cancelled
+        }
+        _ = until_deadline(deadline) => {
+            apply_token.cancel();
+            ApplyStep::Deadline
+        }
+        result = applying => match result {
+            Ok(report) => ApplyStep::Report(Box::new(report)),
+            Err(error) => ApplyStep::Report(Box::new(edit::ApplyReport::failed(
+                proposal.proposal_id.clone(),
+                ToolFailure::Io { path: None, message: format!("apply task failed: {error}") },
+            ))),
+        },
+    }
+}
+
+fn verification_update(event: VerificationStageEvent) -> VerificationUpdate {
+    match event {
+        VerificationStageEvent::Preparing => VerificationUpdate::Preparing,
+        VerificationStageEvent::ApprovalNeeded(approval) => {
+            VerificationUpdate::ApprovalNeeded(approval)
+        }
+        VerificationStageEvent::StageStarted { capability } => {
+            VerificationUpdate::StageStarted(capability)
+        }
+        VerificationStageEvent::StageFinished(result) => VerificationUpdate::StageFinished(result),
+        VerificationStageEvent::CleaningUp => VerificationUpdate::CleaningUp,
+    }
+}
+
+fn verification_failure(error: &VerificationError) -> Option<VerificationFailureKind> {
+    match error {
+        VerificationError::Toolchain(_) => Some(VerificationFailureKind::MissingToolchain),
+        VerificationError::UnsupportedProject(_) => {
+            Some(VerificationFailureKind::UnsupportedProject)
+        }
+        VerificationError::Cancelled => Some(VerificationFailureKind::Cancelled),
+        VerificationError::Snapshot(_)
+        | VerificationError::Limit(_)
+        | VerificationError::UnsupportedCapability(_) => Some(VerificationFailureKind::Incomplete),
+        VerificationError::NoCapabilities => None,
+    }
+}
+
+/// Stage the snapshot, ask the owner about each exact program through the
+/// gate, run them, and return a typed report. Progress reaches the client
+/// through the agent event channel as it happens.
+#[allow(clippy::too_many_arguments)]
+async fn verify_proposal(
+    verification: &mut VerificationRun,
+    scope: &Arc<AuthorizedScope>,
+    proposal: &edit::EditProposal,
+    selected: &[usize],
+    requested: &[VerificationCapability],
+    cancel: watch::Receiver<bool>,
+    events: &mut Sender<AgentEvent>,
+) -> VerificationReport {
+    let finish = |report: VerificationReport| VerificationUpdate::Finished(Box::new(report));
+    let Some(verifier) = verification.session.verifier.clone() else {
+        let outcome = if verification.session.unavailable.is_some() {
+            VerificationOutcome::ToolchainUnavailable
+        } else {
+            VerificationOutcome::NotRequested
+        };
+        let failure = (outcome == VerificationOutcome::ToolchainUnavailable)
+            .then_some(VerificationFailureKind::MissingToolchain);
+        let report = VerificationReport::unavailable(
+            outcome,
+            failure,
+            verification
+                .session
+                .unavailable
+                .clone()
+                .unwrap_or_else(|| String::from("verification is not configured for this run")),
+        );
+        emit(
+            events,
+            AgentEvent::Verification(Box::new(finish(report.clone()))),
+        )
+        .await;
+        return report;
+    };
+
+    // Preparation is cancellable: the watcher cancels the token the snapshot
+    // builder checks per file.
+    let token = Cancellation::new();
+    let token_for_watch = token.clone();
+    let mut cancel_watch = cancel.clone();
+    let watcher = tokio::spawn(async move {
+        let _ = cancel_watch.changed().await;
+        token_for_watch.cancel();
+    });
+    let verifier_for_task = verifier.clone();
+    let scope_for_task = Arc::clone(scope);
+    let proposal_for_task = proposal.clone();
+    let selected_for_task = selected.to_vec();
+    let requested_for_task = requested.to_vec();
+    let prepared = tokio::task::spawn_blocking(move || {
+        verifier_for_task.prepare(
+            &scope_for_task,
+            &proposal_for_task,
+            &selected_for_task,
+            &requested_for_task,
+            &SnapshotLimits::defaults(),
+            &token,
+        )
+    })
+    .await;
+    watcher.abort();
+    let prepared = match prepared {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(error)) => {
+            let report = VerificationReport::unavailable(
+                error.outcome(),
+                verification_failure(&error),
+                error.to_string(),
+            );
+            emit(
+                events,
+                AgentEvent::Verification(Box::new(finish(report.clone()))),
+            )
+            .await;
+            return report;
+        }
+        Err(error) => {
+            let report = VerificationReport::unavailable(
+                VerificationOutcome::Incomplete,
+                Some(VerificationFailureKind::Infrastructure),
+                format!("snapshot preparation task failed: {error}"),
+            );
+            emit(
+                events,
+                AgentEvent::Verification(Box::new(finish(report.clone()))),
+            )
+            .await;
+            return report;
+        }
+    };
+
+    // Relay engine progress into the agent's event stream without blocking
+    // the verification thread.
+    let (progress_tx, mut progress_rx) =
+        tokio::sync::mpsc::unbounded_channel::<VerificationStageEvent>();
+    let forward_events = events.clone();
+    let forwarder = tokio::spawn(async move {
+        while let Some(stage_event) = progress_rx.recv().await {
+            let update = verification_update(stage_event);
+            if forward_events
+                .send(AgentEvent::Verification(Box::new(update)))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let mut on_event = move |stage_event: VerificationStageEvent| {
+        let _ = progress_tx.send(stage_event);
+    };
+    let evidence = verifier
+        .run(prepared, &mut verification.gate, cancel, &mut on_event)
+        .await;
+    drop(on_event);
+    forwarder.await.ok();
+    let report = VerificationReport::from_evidence(evidence);
+    emit(
+        events,
+        AgentEvent::Verification(Box::new(finish(report.clone()))),
+    )
+    .await;
+    report
 }
 
 /// Redacted run record suitable for a local receipt or journal.

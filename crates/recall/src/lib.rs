@@ -30,4 +30,5 @@ pub mod source_graph;
 pub mod tools;
 pub mod transport;
 pub mod tui;
+pub mod verification;
 pub mod workspace;

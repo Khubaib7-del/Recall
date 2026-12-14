@@ -19,6 +19,15 @@ pub enum Expect {
     Any,
 }
 
+/// The kind of one directory entry, without following a final link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
 /// An open, authorized view of one project workspace.
 pub struct AuthorizedScope {
     root: PathBuf,
@@ -133,6 +142,32 @@ impl AuthorizedScope {
             });
         }
         Ok((file, metadata))
+    }
+
+    /// List one directory inside the scope, sorted by name, without following
+    /// entries. Excluded directories are refused like any other operation.
+    pub fn read_directory(
+        &self,
+        relative: &Path,
+    ) -> Result<Vec<(std::ffi::OsString, EntryKind)>, ToolFailure> {
+        self.refuse_excluded(relative)?;
+        let reader = self
+            .dir
+            .read_dir(relative)
+            .map_err(|error| self.classify(relative, error))?;
+        let mut entries = Vec::new();
+        for entry in reader {
+            let entry = entry.map_err(|error| self.classify(relative, error))?;
+            let kind = match entry.file_type() {
+                Ok(kind) if kind.is_dir() => EntryKind::Directory,
+                Ok(kind) if kind.is_file() => EntryKind::File,
+                Ok(kind) if kind.is_symlink() => EntryKind::Symlink,
+                _ => EntryKind::Other,
+            };
+            entries.push((entry.file_name(), kind));
+        }
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(entries)
     }
 
     /// Metadata for a resolved relative path, never following a final

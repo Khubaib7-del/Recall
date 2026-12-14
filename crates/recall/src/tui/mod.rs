@@ -114,6 +114,11 @@ struct Worker {
         u64,
         tokio::sync::oneshot::Sender<crate::tools::edit::PatchReviewAnswer>,
     )>,
+    /// Pending verification execution decisions for the active agent run.
+    verification: Option<(u64, tokio::sync::mpsc::Sender<app::VerificationChoice>)>,
+    /// Shared across runs so a session execution approval outlives one run.
+    execution_authority: crate::process_runtime::ExecutionAuthority,
+    execution_gate: crate::process_runtime::ExecutionGate,
 }
 
 impl Worker {
@@ -131,6 +136,9 @@ impl Worker {
             tool_cancel: None,
             approval: None,
             patch_review: None,
+            verification: None,
+            execution_authority: crate::process_runtime::ExecutionAuthority::new(),
+            execution_gate: crate::process_runtime::ExecutionGate::new(1),
         }
     }
 
@@ -198,6 +206,7 @@ impl Worker {
         // Dropping a pending prompt sender resolves it as a rejection.
         self.approval = None;
         self.patch_review = None;
+        self.verification = None;
     }
 
     /// Run one read-only project tool on the blocking pool with cooperative
@@ -246,6 +255,19 @@ impl Worker {
         if matches {
             if let Some((_, sender)) = self.approval.take() {
                 let _ = sender.send(decision);
+            }
+        }
+    }
+
+    /// Answer the pending verification prompt of one run. A stale id is
+    /// ignored; the answer is bound to the exact execution request inside the
+    /// engine.
+    fn resolve_verification(&mut self, request_id: u64, decision: app::VerificationChoice) {
+        let matches = matches!(&self.verification, Some((active, _)) if *active == request_id);
+        if matches {
+            if let Some((_, sender)) = &self.verification {
+                // A closed channel is a denial, never an approval.
+                let _ = sender.try_send(decision);
             }
         }
     }
@@ -338,6 +360,10 @@ impl Worker {
         self.approval = Some((request_id, approval_tx));
         let (patch_tx, patch_rx) = tokio::sync::oneshot::channel();
         self.patch_review = Some((request_id, patch_tx));
+        let (verification_tx, verification_rx) = tokio::sync::mpsc::channel(8);
+        self.verification = Some((request_id, verification_tx));
+        let execution_authority = self.execution_authority.clone();
+        let execution_gate = self.execution_gate.clone();
         let ui = self.ui.clone();
         let transport = SubqAgentTransport::new(self.transport.clone(), key);
         self.runtime
@@ -385,6 +411,29 @@ impl Worker {
                 });
                 match prepared {
                     Ok((config, scope)) => {
+                        // The host owns the profile and the programs; the
+                        // model only names capabilities. Isolation is offered
+                        // only where the host can enforce it.
+                        let mode = crate::verification::VerificationProfile::host_isolation_mode();
+                        let session =
+                            match crate::verification::VerificationProfile::discover_rust(mode) {
+                                Ok(profile) => crate::verification::VerificationSession::enabled(
+                                    crate::verification::Verifier::new(
+                                        profile,
+                                        execution_authority,
+                                        execution_gate,
+                                    ),
+                                ),
+                                Err(error) => {
+                                    crate::verification::VerificationSession::unavailable(
+                                        error.to_string(),
+                                    )
+                                }
+                            };
+                        let verification = crate::agent::VerificationRun {
+                            session,
+                            gate: crate::verification::VerificationGate::Channel(verification_rx),
+                        };
                         run_agent(
                             config,
                             &transport,
@@ -392,6 +441,7 @@ impl Worker {
                             consent,
                             ApprovalGate::Channel(approval_rx),
                             PatchGate::Channel(patch_rx),
+                            verification,
                             cancel_rx,
                             &mut event_tx,
                         )
@@ -623,6 +673,10 @@ fn execute(
         Effect::ResolvePatchReview { request_id, answer } => {
             worker.resolve_patch_review(request_id, answer)
         }
+        Effect::ResolveVerification {
+            request_id,
+            decision,
+        } => worker.resolve_verification(request_id, decision),
         Effect::ListDirectory { request_id, path } => {
             worker.dispatch_directory_listing(request_id, path)
         }

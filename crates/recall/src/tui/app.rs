@@ -7,7 +7,7 @@
 
 use crate::agent::consent::{ApprovalDecision, ApprovalRequest, ProviderConsent};
 use crate::agent::patch_review::PatchReviewRequest;
-use crate::agent::{AgentEvent, AgentOutcome, AgentStopReason};
+use crate::agent::{AgentEvent, AgentOutcome, AgentStopReason, VerificationUpdate};
 use crate::auth::Secret;
 use crate::project::{ProjectAccess, ProjectKind};
 use crate::provider::Usage;
@@ -19,6 +19,7 @@ use crate::tui::commands::{self, Command};
 use crate::tui::layout;
 use crate::tui::masked::MaskedInput;
 use crate::tui::text::TextBuffer;
+use crate::verification::{VerificationApproval, VerificationReport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -657,6 +658,73 @@ impl TranscriptEntry {
     }
 }
 
+/// The owner's answer to one verification execution prompt.
+pub use crate::verification::VerificationDecision as VerificationChoice;
+
+/// One pending execution approval for a verification stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationPrompt {
+    pub request_id: u64,
+    pub approval: VerificationApproval,
+    pub selected: usize,
+    pub scroll: usize,
+}
+
+impl VerificationPrompt {
+    pub const OPTIONS: [(&'static str, VerificationChoice); 4] = [
+        ("Allow once", VerificationChoice::AllowOnce),
+        ("Allow for session", VerificationChoice::AllowSession),
+        ("Skip verification", VerificationChoice::Skip),
+        ("Deny", VerificationChoice::Deny),
+    ];
+
+    pub fn new(request_id: u64, approval: VerificationApproval) -> Self {
+        Self {
+            request_id,
+            approval,
+            selected: 0,
+            scroll: 0,
+        }
+    }
+
+    pub fn selected_choice(&self) -> VerificationChoice {
+        Self::OPTIONS
+            .get(self.selected)
+            .map(|(_, choice)| *choice)
+            .unwrap_or(VerificationChoice::Deny)
+    }
+
+    /// Everything the overlay shows. Already owner-facing and secret-free:
+    /// the approval binds only names, digests and counts.
+    pub fn display_lines(&self) -> Vec<String> {
+        let mut lines = self.approval.describe();
+        lines.push(String::new());
+        lines.push(format!(
+            "{} patch(es) selected; the program runs in a disposable copy and nothing",
+            self.approval.selected.len()
+        ));
+        lines.push(String::from(
+            "is written to your project until you separately approve the final diff.",
+        ));
+        if !self.approval.isolation.requires_filesystem_isolation() {
+            lines.push(String::from(
+                "WARNING: no filesystem confinement was requested for this execution;",
+            ));
+            lines.push(String::from(
+                "only verify a project you trust, and only with a trusted toolchain.",
+            ));
+        }
+        if !self.approval.isolation_capabilities.network.is_available()
+            && self.approval.isolation.requires_network_isolation()
+        {
+            lines.push(String::from(
+                "Network isolation is not enforceable on this host; the run will be refused.",
+            ));
+        }
+        lines
+    }
+}
+
 /// What a background tool operation is for. Results are routed by this
 /// purpose, never by guessing from the payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -763,6 +831,11 @@ pub enum Effect {
     ResolvePatchReview {
         request_id: u64,
         answer: PatchReviewAnswer,
+    },
+    /// Answer the pending verification execution prompt.
+    ResolveVerification {
+        request_id: u64,
+        decision: VerificationChoice,
     },
     /// Enumerate one directory for the folder picker (user-directed, not
     /// model-authorized inspection).
@@ -1009,6 +1082,10 @@ pub struct AppState {
     pub approval: Option<ApprovalPrompt>,
     /// Pending per-patch review of an edit proposal.
     pub patch_review: Option<PatchReviewPrompt>,
+    /// Pending execution approval for a verification stage.
+    pub verification: Option<VerificationPrompt>,
+    /// The last verification result, for display and `/evidence`.
+    pub last_verification: Option<VerificationReport>,
     /// Evidence references from the last completed agent run, in order.
     pub last_agent_evidence: Vec<String>,
     /// Last reported engine state of the active run, for the status line.
@@ -1347,6 +1424,8 @@ impl AppState {
             agent_answer_open: false,
             approval: None,
             patch_review: None,
+            verification: None,
+            last_verification: None,
             last_agent_evidence: Vec::new(),
             agent_state: None,
             agent_started_ms: None,
@@ -1584,6 +1663,8 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     state.auth_error = None;
                 }
                 Screen::Chat if state.approval.is_some() => {}
+                Screen::Chat if state.verification.is_some() => {}
+                Screen::Chat if state.patch_review.is_some() => {}
                 Screen::Chat if state.preferences_open => {}
                 Screen::Chat if state.palette_open => state.palette_query.insert(&text),
                 Screen::Chat => state.composer.insert(&text),
@@ -1741,9 +1822,9 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     Vec::new()
                 }
                 Screen::Chat => {
-                    if state.patch_review.is_some() {
-                        // The review is modal for the keyboard; clicks never
-                        // reach the conversation underneath it.
+                    if state.patch_review.is_some() || state.verification.is_some() {
+                        // The review and execution prompts are modal for the
+                        // keyboard; clicks never reach the conversation below.
                         return Vec::new();
                     }
                     if state.approval.is_some() {
@@ -2203,6 +2284,8 @@ pub fn switch_workspace(
     state.agent_answer_open = false;
     state.approval = None;
     state.patch_review = None;
+    state.verification = None;
+    state.last_verification = None;
     state.agent_state = None;
     state.agent_started_ms = None;
     state.agent_usage = crate::provider::UsageAccumulator::default();
@@ -2960,6 +3043,17 @@ fn output_panel_scroll_key(state: &mut AppState, key: Key) -> Option<Vec<Effect>
 /// everything else scrolls the transcript.
 fn route_wheel(state: &mut AppState, column: u16, row: u16, up: bool) {
     let (width, height) = (state.width, state.height);
+    let _ = width;
+    if let Some(prompt) = &mut state.verification {
+        // The approval panel scrolls; nothing under it moves.
+        let max = prompt.display_lines().len().saturating_sub(8);
+        prompt.scroll = if up {
+            prompt.scroll.saturating_sub(3)
+        } else {
+            (prompt.scroll + 3).min(max)
+        };
+        return;
+    }
     if let Some(prompt) = &mut state.patch_review {
         // The review panel scrolls; nothing under it moves.
         let max = prompt.max_scroll(width, height);
@@ -4574,6 +4668,74 @@ fn patch_review_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     }
 }
 
+fn verification_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    let Some(mut prompt) = state.verification.clone() else {
+        return Vec::new();
+    };
+    let options = VerificationPrompt::OPTIONS.len();
+    match key {
+        Key::Esc | Key::Char('n') | Key::Char('N') => {
+            resolve_verification(state, VerificationChoice::Deny)
+        }
+        Key::Char('y') | Key::Char('1') => {
+            resolve_verification(state, VerificationChoice::AllowOnce)
+        }
+        Key::Char('a') | Key::Char('2') => {
+            resolve_verification(state, VerificationChoice::AllowSession)
+        }
+        Key::Char('s') | Key::Char('3') => resolve_verification(state, VerificationChoice::Skip),
+        Key::Enter => {
+            let choice = prompt.selected_choice();
+            resolve_verification(state, choice)
+        }
+        Key::Up | Key::Left | Key::BackTab => {
+            prompt.selected = prompt.selected.saturating_sub(1);
+            state.verification = Some(prompt);
+            Vec::new()
+        }
+        Key::Down | Key::Right | Key::Tab => {
+            prompt.selected = (prompt.selected + 1).min(options.saturating_sub(1));
+            state.verification = Some(prompt);
+            Vec::new()
+        }
+        Key::PageUp => {
+            prompt.scroll = prompt.scroll.saturating_sub(8);
+            state.verification = Some(prompt);
+            Vec::new()
+        }
+        Key::PageDown => {
+            prompt.scroll += 8;
+            state.verification = Some(prompt);
+            Vec::new()
+        }
+        Key::Home => {
+            prompt.scroll = 0;
+            state.verification = Some(prompt);
+            Vec::new()
+        }
+        Key::End => {
+            prompt.scroll = usize::MAX / 2;
+            state.verification = Some(prompt);
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn resolve_verification(state: &mut AppState, decision: VerificationChoice) -> Vec<Effect> {
+    let Some(prompt) = state.verification.take() else {
+        return Vec::new();
+    };
+    state.notify(
+        NoticeKind::Info,
+        format!("Verification execution: {}.", decision.label()),
+    );
+    vec![Effect::ResolveVerification {
+        request_id: prompt.request_id,
+        decision,
+    }]
+}
+
 fn resolve_patch_review(state: &mut AppState) -> Vec<Effect> {
     let Some(prompt) = state.patch_review.take() else {
         return Vec::new();
@@ -4718,6 +4880,7 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
             state.patch_review = Some(PatchReviewPrompt::new(request_id, *request));
             Vec::new()
         }
+        AgentEvent::Verification(update) => verification_update(state, request_id, *update),
         AgentEvent::Usage(usage) => {
             // One add per provider response; the engine never re-sends the
             // same response's usage, so this cannot double count.
@@ -4729,10 +4892,79 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
     }
 }
 
+fn verification_update(
+    state: &mut AppState,
+    request_id: u64,
+    update: VerificationUpdate,
+) -> Vec<Effect> {
+    use crate::agent::AgentState;
+    match update {
+        VerificationUpdate::Preparing => {
+            state.agent_state = Some(AgentState::Verifying);
+            let entry = activity_entry(state, request_id);
+            entry.text = String::from("Preparing verification workspace…");
+            Vec::new()
+        }
+        VerificationUpdate::ApprovalNeeded(approval) => {
+            state.agent_answer_open = false;
+            state.agent_state = Some(AgentState::AwaitingExecutionApproval);
+            state.verification = Some(VerificationPrompt::new(request_id, *approval));
+            Vec::new()
+        }
+        VerificationUpdate::StageStarted(capability) => {
+            state.agent_state = Some(AgentState::Verifying);
+            let entry = activity_entry(state, request_id);
+            entry
+                .text
+                .push_str(&format!("\n  … running {}", capability.label()));
+            Vec::new()
+        }
+        VerificationUpdate::StageFinished(result) => {
+            state.agent_state = Some(AgentState::Verifying);
+            let entry = activity_entry(state, request_id);
+            let mut lines: Vec<String> = entry.text.lines().map(str::to_string).collect();
+            if lines.last().is_some_and(|line| line.starts_with("  …")) {
+                lines.pop();
+            }
+            let marker = if result.outcome.is_verified() {
+                "✓"
+            } else {
+                "✗"
+            };
+            lines.push(format!(
+                "  {marker} {} · {} · {:.1}s",
+                result.capability.label(),
+                result.summary,
+                result.duration_ms as f64 / 1000.0
+            ));
+            entry.text = lines.join("\n");
+            Vec::new()
+        }
+        VerificationUpdate::CleaningUp => {
+            state.agent_state = Some(AgentState::Verifying);
+            Vec::new()
+        }
+        VerificationUpdate::Finished(report) => {
+            state.verification = None;
+            let entry = activity_entry(state, request_id);
+            entry.text = report.summary_lines().join("\n");
+            let notice = if report.is_verified() {
+                NoticeKind::Success
+            } else {
+                NoticeKind::Warning
+            };
+            state.notify(notice, format!("Verification: {}.", report.outcome.label()));
+            state.last_verification = Some(*report);
+            Vec::new()
+        }
+    }
+}
+
 fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -> Vec<Effect> {
     state.agent_active = None;
     state.approval = None;
     state.patch_review = None;
+    state.verification = None;
     state.agent_answer_open = false;
     state.agent_state = Some(outcome.state);
     state.agent_started_ms = None;
@@ -4919,6 +5151,7 @@ fn cancel_active(state: &mut AppState, reason: CancelReason) -> Vec<Effect> {
     // An open review belongs to the run being cancelled; close it and let the
     // engine's gate resolve as a rejection.
     state.patch_review = None;
+    state.verification = None;
     state.chat_phase = ChatPhase::Cancelled { request_id, reason };
     // Only the entry this request owns: an earlier completed answer keeps its
     // state no matter where it sits in the transcript.
@@ -5110,6 +5343,9 @@ fn palette_key(state: &mut AppState, key: Key) -> Vec<Effect> {
 }
 
 fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    if state.verification.is_some() {
+        return verification_key(state, key);
+    }
     if state.patch_review.is_some() {
         return patch_review_key(state, key);
     }
@@ -8144,5 +8380,123 @@ mod tests {
         assert_eq!(app.approval.as_ref().unwrap().scroll, 0);
         reduce(&mut app, AppEvent::Key(Key::End));
         assert_eq!(app.approval.as_ref().unwrap().scroll, max);
+    }
+
+    fn verification_approval() -> crate::verification::VerificationApproval {
+        use crate::process_runtime::{
+            EnvironmentPolicy, ExecutionOperation, ExecutionRequest, IsolationPolicy, ProcessLimits,
+        };
+        let limits = ProcessLimits::defaults();
+        let isolation = IsolationPolicy::trusted_host();
+        let request = ExecutionRequest::new(
+            "demo-workspace",
+            "snapshot-digest",
+            std::path::PathBuf::from("C:/tools/cargo.exe"),
+            vec![String::from("build"), String::from("--offline")],
+            std::path::PathBuf::from("C:/tmp/snapshot/work"),
+            EnvironmentPolicy::allowlist_only(),
+            limits.clone(),
+            isolation.clone(),
+            ExecutionOperation::Build,
+        )
+        .with_stdin_bytes(None)
+        .with_effective_environment("effective");
+        crate::verification::VerificationApproval {
+            workspace: String::from("demo"),
+            profile: String::from("rust-cargo"),
+            stage: crate::verification::VerificationCapability::Build,
+            program: std::path::PathBuf::from("C:/tools/cargo.exe"),
+            arguments: vec![String::from("build"), String::from("--offline")],
+            environment_names: Vec::new(),
+            limits,
+            isolation,
+            isolation_capabilities: crate::process_runtime::isolation_capabilities(),
+            snapshot_digest: String::from("snapshot-digest"),
+            snapshot_files: 2,
+            snapshot_bytes: 64,
+            selected: Vec::new(),
+            request_fingerprint: request.fingerprint(),
+        }
+    }
+
+    #[test]
+    fn verification_approval_is_modal_and_resolves_a_typed_decision() {
+        let mut app = agent_state(21);
+        feed_agent(
+            &mut app,
+            21,
+            AgentEvent::Verification(Box::new(crate::agent::VerificationUpdate::ApprovalNeeded(
+                Box::new(verification_approval()),
+            ))),
+        );
+        assert!(app.verification.is_some());
+        assert_eq!(
+            app.agent_state,
+            Some(crate::agent::AgentState::AwaitingExecutionApproval)
+        );
+        // Ordinary typing cannot reach the composer while the prompt is open.
+        let before = app.composer.text();
+        reduce(&mut app, AppEvent::Key(Key::Char('x')));
+        assert_eq!(app.composer.text(), before);
+        // y approves once, a approves the exact request for the session.
+        let effects = reduce(&mut app, AppEvent::Key(Key::Char('y')));
+        assert_eq!(
+            effects,
+            vec![Effect::ResolveVerification {
+                request_id: 21,
+                decision: VerificationChoice::AllowOnce,
+            }]
+        );
+        assert!(app.verification.is_none());
+        feed_agent(
+            &mut app,
+            21,
+            AgentEvent::Verification(Box::new(crate::agent::VerificationUpdate::ApprovalNeeded(
+                Box::new(verification_approval()),
+            ))),
+        );
+        // Arrow navigation reaches Skip, and Enter sends it.
+        reduce(&mut app, AppEvent::Key(Key::Down));
+        reduce(&mut app, AppEvent::Key(Key::Down));
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert_eq!(
+            effects,
+            vec![Effect::ResolveVerification {
+                request_id: 21,
+                decision: VerificationChoice::Skip,
+            }]
+        );
+        // A late event from a replaced run changes nothing.
+        feed_agent(
+            &mut app,
+            99,
+            AgentEvent::Verification(Box::new(crate::agent::VerificationUpdate::ApprovalNeeded(
+                Box::new(verification_approval()),
+            ))),
+        );
+        assert!(app.verification.is_none());
+    }
+
+    #[test]
+    fn a_finished_verification_is_recorded_and_cleared() {
+        let mut app = agent_state(22);
+        let report = crate::verification::VerificationReport::unavailable(
+            crate::verification::VerificationOutcome::Failed,
+            Some(crate::verification::VerificationFailureKind::Compilation),
+            "the build failed",
+        );
+        feed_agent(
+            &mut app,
+            22,
+            AgentEvent::Verification(Box::new(crate::agent::VerificationUpdate::Finished(
+                Box::new(report.clone()),
+            ))),
+        );
+        assert_eq!(app.last_verification, Some(report));
+        assert!(app.verification.is_none());
+        assert!(app
+            .transcript
+            .iter()
+            .any(|entry| entry.role == ChatRole::Activity && entry.text.contains("Verification")));
     }
 }
