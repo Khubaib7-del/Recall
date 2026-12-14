@@ -14,17 +14,20 @@ pub mod decision;
 pub mod evidence;
 pub mod patch_review;
 pub mod protocol;
+pub mod repair;
 
 #[cfg(test)]
 mod loop_tests;
 
 use crate::provider::{ProviderError, Usage};
+use crate::tools::edit::PatchReviewAnswer;
 use crate::tools::{
     edit, new_operation_id, AuthorizedScope, Cancellation, ToolFailure, ToolOutcome, ToolStatus,
 };
 use crate::verification::{
-    SnapshotLimits, StageResult, VerificationApproval, VerificationCapability, VerificationError,
-    VerificationFailureKind, VerificationGate, VerificationOutcome, VerificationReport,
+    IsolationGate, IsolationMode, SnapshotLimits, StageResult, UnconfinedOptIn,
+    VerificationApproval, VerificationCapability, VerificationError, VerificationFailureKind,
+    VerificationGate, VerificationOutcome, VerificationProfile, VerificationReport,
     VerificationSession, VerificationStageEvent,
 };
 use capabilities::ProviderProfile;
@@ -34,7 +37,13 @@ use decision::{
     resolve_answer, validate_calls, AgentAnswer, AgentToolCall, AnswerKind, RawToolCall,
 };
 use evidence::{is_authorization_failure, Observation};
-use patch_review::{PatchGate, PatchReviewRequest};
+use patch_review::{
+    FinalGate, FinalReviewAnswer, FinalReviewContext, FinalReviewRequest, PatchGate,
+    PatchReviewRequest,
+};
+use repair::{
+    check_revision, RepairCoordinator, RepairCost, RepairDecision, RepairLimits, RepairStop,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
@@ -59,6 +68,8 @@ pub struct AgentLimits {
     pub reserved_answer_bytes: u64,
     /// Overall run deadline.
     pub deadline: Option<Duration>,
+    /// Bounded autonomous code repair (separate from protocol repairs).
+    pub repair: RepairLimits,
 }
 
 impl AgentLimits {
@@ -72,6 +83,7 @@ impl AgentLimits {
             max_context_bytes: 192 * 1024,
             reserved_answer_bytes: 16 * 1024,
             deadline: Some(Duration::from_secs(180)),
+            repair: RepairLimits::defaults(),
         }
     }
 
@@ -86,6 +98,10 @@ impl AgentLimits {
             max_context_bytes: 64 * 1024,
             reserved_answer_bytes: 4 * 1024,
             deadline: Some(Duration::from_secs(30)),
+            repair: RepairLimits {
+                max_revisions: 1,
+                ..RepairLimits::defaults()
+            },
         }
     }
 }
@@ -100,8 +116,13 @@ pub enum AgentState {
     AwaitingAuthorization,
     /// A prepared edit proposal waits for the owner's per-patch decision.
     AwaitingPatchReview,
+    /// Verification finished; the owner is deciding whether to write the
+    /// exact verified bytes.
+    AwaitingFinalReview,
     /// The owner is deciding whether one verification program may run.
     AwaitingExecutionApproval,
+    /// The owner is deciding whether unconfined execution is acceptable.
+    AwaitingIsolationOptIn,
     /// A verification snapshot is being built, compiled or tested.
     Verifying,
     /// The approved changes are being written to the workspace.
@@ -124,7 +145,9 @@ impl AgentState {
             AgentState::ReceivingDecision => "receiving decision",
             AgentState::AwaitingAuthorization => "awaiting authorization",
             AgentState::AwaitingPatchReview => "awaiting patch review",
+            AgentState::AwaitingFinalReview => "awaiting final review",
             AgentState::AwaitingExecutionApproval => "awaiting execution approval",
+            AgentState::AwaitingIsolationOptIn => "awaiting isolation decision",
             AgentState::Verifying => "verifying",
             AgentState::ApplyingChanges => "applying changes",
             AgentState::ExecutingTool => "executing tool",
@@ -352,6 +375,11 @@ pub enum AgentEvent {
     PatchReviewNeeded {
         request: Box<PatchReviewRequest>,
     },
+    /// Verification finished; the final write approval is bound to the exact
+    /// reviewed bytes and the actual evidence. Nothing is written yet.
+    FinalReviewNeeded {
+        request: Box<FinalReviewRequest>,
+    },
     /// Verification progress: approval prompt, stage results, final report.
     Verification(Box<VerificationUpdate>),
     Usage(Usage),
@@ -366,9 +394,21 @@ pub enum VerificationUpdate {
     Preparing,
     /// The owner is asked to approve one exact program.
     ApprovalNeeded(Box<VerificationApproval>),
+    /// Confinement is unavailable; the owner must separately decide whether
+    /// unconfined execution is acceptable. Never implied by another approval.
+    UnconfinedOptInNeeded(Box<UnconfinedOptIn>),
     StageStarted(VerificationCapability),
     StageFinished(Box<StageResult>),
     CleaningUp,
+    /// A failed candidate is being sent back for a bounded revision.
+    Repairing {
+        revision: usize,
+        max_revisions: usize,
+    },
+    /// The repair cycle ended without a revision.
+    RepairStopped {
+        reason: String,
+    },
     /// Terminal for the verification: outcome, diagnostics and evidence.
     Finished(Box<VerificationReport>),
 }
@@ -377,6 +417,10 @@ pub enum VerificationUpdate {
 pub struct VerificationRun {
     pub session: VerificationSession,
     pub gate: VerificationGate,
+    /// The separate informed opt-in for unconfined execution.
+    pub isolation: crate::verification::IsolationGate,
+    /// The final write approval, after verification.
+    pub finals: FinalGate,
 }
 
 impl VerificationRun {
@@ -385,6 +429,8 @@ impl VerificationRun {
         Self {
             session: VerificationSession::disabled(),
             gate: VerificationGate::Scripted(std::collections::VecDeque::new()),
+            isolation: crate::verification::IsolationGate::Denied,
+            finals: FinalGate::Scripted(std::collections::VecDeque::new()),
         }
     }
 }
@@ -551,7 +597,7 @@ pub async fn run_agent<T: AgentTransport>(
     consent: ProviderConsent,
     mut approvals: ApprovalGate,
     mut patches: PatchGate,
-    mut verification: VerificationRun,
+    verification: VerificationRun,
     cancel: watch::Receiver<bool>,
     events: &mut Sender<AgentEvent>,
 ) -> AgentOutcome {
@@ -580,6 +626,17 @@ pub async fn run_agent<T: AgentTransport>(
     let mut last_observation: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     let mut authorization_streak = 0usize;
+    // Bounded repair state is separate from the protocol-repair counter above.
+    let mut repair = RepairCoordinator::new(config.limits.repair.clone());
+    let mut repair_baseline: Option<edit::EditProposal> = None;
+    // One informed opt-in covers this run; each stage still has its own approval.
+    let mut unconfined_opt_in = false;
+    let VerificationRun {
+        session: verification_session,
+        gate: mut verification_gate,
+        isolation: mut isolation_gate,
+        finals: mut final_gate,
+    } = verification;
 
     emit(events, AgentEvent::State(AgentState::Preparing)).await;
 
@@ -632,6 +689,18 @@ pub async fn run_agent<T: AgentTransport>(
         };
 
         emit(events, AgentEvent::State(AgentState::WaitingForProvider)).await;
+        // Every provider request made inside a repair cycle counts against the
+        // repair budget, including retries.
+        if repair.is_active() {
+            if let Err(stop) = repair.charge(RepairCost {
+                model_requests: 1,
+                ..RepairCost::default()
+            }) {
+                return progress
+                    .finish(events, repair_stop_reason(stop), None)
+                    .await;
+            }
+        }
         progress.stats.requests += 1;
         let mut cancel_select = cancel.clone();
         // A cloned sender keeps the call future from borrowing `events`, so
@@ -699,6 +768,24 @@ pub async fn run_agent<T: AgentTransport>(
             usage: reply.usage.clone(),
         });
         progress.merge_usage(&reply.usage);
+        if repair.is_active() {
+            let tokens = reply.usage.total_tokens.or_else(|| {
+                match (reply.usage.prompt_tokens, reply.usage.completion_tokens) {
+                    (Some(prompt), Some(completion)) => Some(prompt + completion),
+                    (Some(prompt), None) => Some(prompt),
+                    (None, Some(completion)) => Some(completion),
+                    (None, None) => None,
+                }
+            });
+            if let Err(stop) = repair.charge(RepairCost {
+                tokens,
+                ..RepairCost::default()
+            }) {
+                return progress
+                    .finish(events, repair_stop_reason(stop), None)
+                    .await;
+            }
+        }
         if reply.usage.prompt_tokens.is_some()
             || reply.usage.completion_tokens.is_some()
             || reply.usage.total_tokens.is_some()
@@ -768,6 +855,37 @@ pub async fn run_agent<T: AgentTransport>(
             }
             conversation.push_group(group);
             continue;
+        }
+
+        // Resolve observation references inside the engine: the model never
+        // supplies integrity information it cannot verify, and a stale,
+        // partial, fabricated or cross-workspace reference is refused before
+        // anything is staged.
+        let mut calls = calls;
+        let mut reference_error = None;
+        for call in &mut calls {
+            if let Err(error) = resolve_edit_references(call, &progress.observations, &scope) {
+                reference_error = Some(error);
+                break;
+            }
+        }
+        if let Some(error) = reference_error {
+            let mut group = vec![AgentMessage::AssistantToolCalls {
+                content: (!reply.content.is_empty()).then(|| reply.content.clone()),
+                calls: reply.tool_calls.clone(),
+            }];
+            for pending in &reply.tool_calls {
+                group.push(AgentMessage::ToolResult {
+                    call_id: pending.id.clone(),
+                    content: format!(
+                        "The host refused this proposal: {error}. Nothing was written or executed. \
+                         Read the file again and reference the new observation, or use the complete \
+                         digest that read observation prints."
+                    ),
+                });
+            }
+            conversation.push_group(group);
+            continue 'run;
         }
 
         if let Some(control) = calls.iter().find(|call| call.is_control()) {
@@ -957,167 +1075,32 @@ pub async fn run_agent<T: AgentTransport>(
             progress.stats.tool_calls += 1;
             emit(events, AgentEvent::State(AgentState::ReceivingObservation)).await;
 
-            // A prepared edit proposal is reviewed by the owner before any
-            // write. The engine keeps the exact proposed bytes and applies
-            // only the approved patches, re-checking each binding first.
-            let mut outcome = outcome;
-            let mut verification_note: Option<String> = None;
-            if outcome.status.is_success() {
-                if let Some(proposal) = outcome.edit.as_ref().map(|edit| edit.proposal.clone()) {
-                    let request = PatchReviewRequest::new(config.workspace.name.clone(), proposal);
-                    emit(
-                        events,
-                        AgentEvent::PatchReviewNeeded {
-                            request: Box::new(request.clone()),
-                        },
-                    )
-                    .await;
-                    emit(events, AgentEvent::State(AgentState::AwaitingPatchReview)).await;
-                    if *cancel.borrow() {
-                        return progress
-                            .finish(events, AgentStopReason::Cancelled, None)
-                            .await;
-                    }
-                    let mut cancel_wait = cancel.clone();
-                    let review_started = std::time::Instant::now();
-                    let answer = tokio::select! {
-                        biased;
-                        _ = cancel_wait.changed() => {
-                            return progress.finish(events, AgentStopReason::Cancelled, None).await;
-                        }
-                        _ = until_deadline(progress.deadline) => {
-                            return progress.finish(events, AgentStopReason::BudgetExhausted(String::from("run deadline reached")), None).await;
-                        }
-                        answer = patches.ask(&request.proposal) => answer,
-                    };
-                    progress.stats.review_ms += review_started.elapsed().as_millis() as u64;
-                    if *cancel.borrow() {
-                        return progress
-                            .finish(events, AgentStopReason::Cancelled, None)
-                            .await;
-                    }
-                    let proposal = request.proposal;
-                    // Verification runs on the exact reviewed subset, before
-                    // any write. Only a passing result (or an explicitly
-                    // permitted unverified one) may proceed to application.
-                    let selected: Vec<usize> = answer
-                        .decisions
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, decision)| {
-                            **decision == crate::tools::edit::PatchDecision::Apply
-                        })
-                        .map(|(index, _)| index)
-                        .collect();
-                    if !selected.is_empty() {
-                        let requested = match call {
-                            AgentToolCall::ProposeEdits {
-                                verification: requested,
-                                ..
-                            } if !requested.is_empty() => requested.clone(),
-                            _ => verification.session.default_capabilities.clone(),
-                        };
-                        let report = verify_proposal(
-                            &mut verification,
-                            &scope,
-                            &proposal,
-                            &selected,
-                            &requested,
-                            cancel.clone(),
-                            events,
-                        )
-                        .await;
-                        if *cancel.borrow() || report.outcome == VerificationOutcome::Cancelled {
-                            return progress
-                                .finish(events, AgentStopReason::Cancelled, None)
-                                .await;
-                        }
-                        let permitted = verification.session.policy.permits_apply(report.outcome);
-                        verification_note = Some(if report.is_verified() {
-                            format!("verification passed ({})", report.outcome.label())
-                        } else if permitted {
-                            format!(
-                                "applied WITHOUT successful verification ({})",
-                                report.outcome.label()
-                            )
-                        } else {
-                            format!(
-                                "application blocked: verification {}",
-                                report.outcome.label()
-                            )
-                        });
-                        if !permitted {
-                            outcome.status = ToolStatus::Failed;
-                            outcome.failure = Some(ToolFailure::Unauthorized {
-                                reason: format!(
-                                    "the changes were not applied: verification did not pass ({})",
-                                    report.outcome.label()
-                                ),
-                            });
-                            if let Some(edit) = &mut outcome.edit {
-                                edit.apply = Some(edit::ApplyReport::failed(
-                                    proposal.proposal_id.clone(),
-                                    outcome
-                                        .failure
-                                        .clone()
-                                        .unwrap_or(ToolFailure::Unauthorized {
-                                            reason: String::from("verification did not pass"),
-                                        }),
-                                ));
-                            }
-                        } else {
-                            emit(events, AgentEvent::State(AgentState::ApplyingChanges)).await;
-                            match apply_approved(
-                                &scope,
-                                &proposal,
-                                &answer,
-                                &cancel,
-                                progress.deadline,
-                            )
-                            .await
-                            {
-                                ApplyStep::Report(report) => {
-                                    let report = *report;
-                                    if let Some(edit) = &mut outcome.edit {
-                                        if !report.is_success() {
-                                            outcome.status = ToolStatus::Failed;
-                                            outcome.failure = report.failure.clone();
-                                        }
-                                        edit.apply = Some(report);
-                                    }
-                                }
-                                ApplyStep::Cancelled => {
-                                    return progress
-                                        .finish(events, AgentStopReason::Cancelled, None)
-                                        .await;
-                                }
-                                ApplyStep::Deadline => {
-                                    return progress
-                                        .finish(
-                                            events,
-                                            AgentStopReason::BudgetExhausted(String::from(
-                                                "run deadline reached",
-                                            )),
-                                            None,
-                                        )
-                                        .await;
-                                }
-                            }
-                        }
-                    } else {
-                        emit(events, AgentEvent::State(AgentState::ApplyingChanges)).await;
-                        let report = edit::apply(&scope, &proposal, &answer, &Cancellation::new());
-                        if let Some(edit) = &mut outcome.edit {
-                            if !report.is_success() {
-                                outcome.status = ToolStatus::Failed;
-                                outcome.failure = report.failure.clone();
-                            }
-                            edit.apply = Some(report);
-                        }
-                    }
-                }
-            }
-
+            // A prepared edit proposal is reviewed, verified and finally
+            // re-approved by the owner before any write. Every intermediate
+            // decision is bound to exact bytes and exact evidence.
+            let step = handle_edit_candidate(
+                call,
+                outcome,
+                &scope,
+                &config.workspace.name,
+                &verification_session,
+                &mut verification_gate,
+                &mut isolation_gate,
+                &mut unconfined_opt_in,
+                &mut final_gate,
+                &mut patches,
+                &mut repair,
+                &mut repair_baseline,
+                &mut progress.stats,
+                &cancel,
+                progress.deadline,
+                events,
+            )
+            .await;
+            let (outcome, verification_note) = match step {
+                EditStep::Continue { outcome, note } => (*outcome, note),
+                EditStep::Stop(reason) => return progress.finish(events, reason, None).await,
+            };
             if is_authorization_failure(&outcome) {
                 authorization_streak += 1;
                 if authorization_streak >= 3 {
@@ -1140,12 +1123,31 @@ pub async fn run_agent<T: AgentTransport>(
                 .limits
                 .max_observation_bytes
                 .saturating_sub(progress.stats.observation_bytes);
+            // The verification note is part of the same byte budget as the
+            // observation: reserve its bytes first, then bound the whole
+            // serialized message, never the pieces separately.
+            let note_text = verification_note.map(|note| {
+                format!(
+                    "\n[verification: {}]",
+                    crate::agent::evidence::truncate_bytes(&note, 4 * 1024)
+                )
+            });
+            let note_bytes = note_text
+                .as_ref()
+                .map(|note| note.len() as u64)
+                .unwrap_or(0);
+            let observation_budget = remaining.saturating_sub(note_bytes);
             let observation =
                 Observation::new(&evidence_id, Some(raw.id.clone()), tool_request, outcome);
-            let mut content = context::observation_content(&observation, &config.limits, remaining);
-            if let Some(note) = &verification_note {
-                let bounded: String = note.chars().take(512).collect();
-                content.push_str(&format!("\n[verification: {bounded}]"));
+            let mut content =
+                context::observation_content(&observation, &config.limits, observation_budget);
+            if let Some(note) = note_text {
+                if content.len() as u64 + note.len() as u64 <= remaining {
+                    content.push_str(&note);
+                }
+            }
+            if content.len() as u64 > remaining {
+                content = crate::agent::evidence::truncate_bytes(&content, remaining);
             }
             progress.stats.observation_bytes += content.len() as u64;
             let activity = observation.activity_label();
@@ -1250,7 +1252,7 @@ fn verification_update(event: VerificationStageEvent) -> VerificationUpdate {
 fn verification_failure(error: &VerificationError) -> Option<VerificationFailureKind> {
     match error {
         VerificationError::Toolchain(_) => Some(VerificationFailureKind::MissingToolchain),
-        VerificationError::UnsupportedProject(_) => {
+        VerificationError::UnsupportedProject(_) | VerificationError::UnsupportedIsolation(_) => {
             Some(VerificationFailureKind::UnsupportedProject)
         }
         VerificationError::Cancelled => Some(VerificationFailureKind::Cancelled),
@@ -1261,12 +1263,673 @@ fn verification_failure(error: &VerificationError) -> Option<VerificationFailure
     }
 }
 
+/// Outcome of the edit branch for one tool call.
+enum EditStep {
+    /// Keep the observation (and optionally a verification note) and continue.
+    Continue {
+        outcome: Box<ToolOutcome>,
+        note: Option<String>,
+    },
+    /// End the run.
+    Stop(AgentStopReason),
+}
+
+/// How a wait on an owner prompt ended.
+enum PromptWait<T> {
+    Answered(T),
+    Cancelled,
+    Deadline,
+}
+
+fn repair_stop_reason(stop: RepairStop) -> AgentStopReason {
+    let label = stop.label();
+    if stop.is_budget() {
+        AgentStopReason::BudgetExhausted(label)
+    } else {
+        AgentStopReason::NoProgress(label)
+    }
+}
+
+async fn wait_patch(
+    patches: &mut PatchGate,
+    proposal: &edit::EditProposal,
+    cancel: &watch::Receiver<bool>,
+    deadline: Option<tokio::time::Instant>,
+) -> PromptWait<PatchReviewAnswer> {
+    let mut cancel_wait = cancel.clone();
+    tokio::select! {
+        biased;
+        _ = cancel_wait.changed() => PromptWait::Cancelled,
+        _ = until_deadline(deadline) => PromptWait::Deadline,
+        answer = patches.ask(proposal) => PromptWait::Answered(answer),
+    }
+}
+
+async fn wait_final(
+    finals: &mut FinalGate,
+    request: &FinalReviewRequest,
+    cancel: &watch::Receiver<bool>,
+    deadline: Option<tokio::time::Instant>,
+) -> PromptWait<FinalReviewAnswer> {
+    let mut cancel_wait = cancel.clone();
+    tokio::select! {
+        biased;
+        _ = cancel_wait.changed() => PromptWait::Cancelled,
+        _ = until_deadline(deadline) => PromptWait::Deadline,
+        answer = finals.ask(request) => PromptWait::Answered(answer),
+    }
+}
+
+/// Bounded, sanitized diagnostic text for the repair turn. It is built from the
+/// structured findings only - never the raw compiler stream - and it is what
+/// the observation byte budget is charged for.
+fn repair_diagnostics(report: &VerificationReport) -> String {
+    let findings = report.observation_text_bounded(3 * 1024);
+    format!(
+        "The verification did not pass; revise the proposed code.\n{findings}\n\
+         Keep the original request and constraints. Do not remove or weaken tests, \
+         do not add dependencies, and do not change files outside the original proposal."
+    )
+}
+
+/// What follows a non-passing verification.
+enum FailureNext {
+    /// A bounded revision is expected; the note goes into the observation.
+    Repair(String),
+    /// Stop the run with this reason.
+    Stop(AgentStopReason),
+    /// Repair is disabled: report the failure and let the model answer.
+    Blocked(String),
+}
+
+async fn decide_failure(
+    report: &VerificationReport,
+    proposal: &edit::EditProposal,
+    repair: &mut RepairCoordinator,
+    baseline: &mut Option<edit::EditProposal>,
+    events: &mut Sender<AgentEvent>,
+) -> FailureNext {
+    let diagnostics = repair_diagnostics(report);
+    match repair.after_verification(proposal, report, &diagnostics) {
+        RepairDecision::Repair {
+            revision,
+            max_revisions,
+        } => {
+            emit(
+                events,
+                AgentEvent::Verification(Box::new(VerificationUpdate::Repairing {
+                    revision,
+                    max_revisions,
+                })),
+            )
+            .await;
+            if let Err(stop) = repair.charge_revision(report, proposal.patch_count()) {
+                emit(
+                    events,
+                    AgentEvent::Verification(Box::new(VerificationUpdate::RepairStopped {
+                        reason: stop.label(),
+                    })),
+                )
+                .await;
+                return FailureNext::Stop(repair_stop_reason(stop));
+            }
+            *baseline = Some(proposal.clone());
+            FailureNext::Repair(diagnostics)
+        }
+        RepairDecision::Stop(stop) => {
+            emit(
+                events,
+                AgentEvent::Verification(Box::new(VerificationUpdate::RepairStopped {
+                    reason: stop.label(),
+                })),
+            )
+            .await;
+            if repair.limits().is_enabled() {
+                FailureNext::Stop(repair_stop_reason(stop))
+            } else {
+                FailureNext::Blocked(format!(
+                    "application blocked: verification {}",
+                    report.outcome.label()
+                ))
+            }
+        }
+    }
+}
+
+/// The final approval request's evidence, built only from the actual report.
+fn final_context(
+    report: &VerificationReport,
+    selection: &[usize],
+    unverified: bool,
+    revision_warnings: &[String],
+    attempts: Vec<String>,
+) -> FinalReviewContext {
+    let mut stage_lines = Vec::new();
+    let mut diagnostic_lines = Vec::new();
+    let mut warnings: Vec<String> = revision_warnings.to_vec();
+    if let Some(evidence) = &report.evidence {
+        for stage in &evidence.stages {
+            stage_lines.push(format!(
+                "{}: {} · {} · {:.1}s",
+                stage.capability.label(),
+                stage.outcome.label(),
+                stage.summary,
+                stage.duration_ms as f64 / 1000.0
+            ));
+            for diagnostic in stage.diagnostics.items.iter().take(8) {
+                diagnostic_lines.push(diagnostic.line());
+            }
+            for test in stage.diagnostics.failed_tests.iter().take(8) {
+                diagnostic_lines.push(format!("failing test: {test}"));
+            }
+        }
+        if !evidence.skipped.is_empty() {
+            warnings.push(format!(
+                "not run: {}",
+                evidence
+                    .skipped
+                    .iter()
+                    .map(|capability| capability.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if evidence.unconfined_opt_in {
+            warnings.push(String::from(
+                "execution was NOT confined (explicit owner opt-in)",
+            ));
+        }
+        if !evidence
+            .cleanup
+            .as_ref()
+            .is_some_and(|cleanup| cleanup.is_complete())
+        {
+            warnings.push(String::from("snapshot cleanup was incomplete"));
+        }
+    }
+    if unverified {
+        warnings.push(String::from(
+            "UNVERIFIED: applying writes code that was not compiled or tested",
+        ));
+    }
+    FinalReviewContext {
+        outcome: report.outcome,
+        failure: report.failure,
+        verified: report.is_verified(),
+        unverified,
+        evidence_digest: report
+            .evidence
+            .as_ref()
+            .map(|evidence| evidence.inputs.digest())
+            .unwrap_or_default(),
+        verified_selection: selection.to_vec(),
+        stage_lines,
+        diagnostic_lines,
+        attempt_lines: attempts,
+        warnings,
+    }
+}
+
+/// Mark an edit outcome as blocked by verification.
+fn block_outcome(
+    outcome: &mut ToolOutcome,
+    proposal: &edit::EditProposal,
+    report: &VerificationReport,
+) {
+    outcome.status = ToolStatus::Failed;
+    let failure = ToolFailure::Unauthorized {
+        reason: format!(
+            "the changes were not applied: verification did not pass ({})",
+            report.outcome.label()
+        ),
+    };
+    outcome.failure = Some(failure.clone());
+    if let Some(edit) = &mut outcome.edit {
+        edit.apply = Some(edit::ApplyReport::failed(
+            proposal.proposal_id.clone(),
+            failure,
+        ));
+    }
+}
+
+/// Resolve every `expected_observation` in an edit call to the complete
+/// whole-file digest the engine recorded, after revalidating the live file.
+///
+/// A reference is accepted only when it names an observation of this run, is a
+/// complete whole-file read, belongs to the same workspace, targets the same
+/// canonical path, and the file's current bytes still hash to the observed
+/// digest. Abbreviated or partial digests can never authorize a write.
+fn resolve_edit_references(
+    call: &mut AgentToolCall,
+    observations: &[Observation],
+    scope: &AuthorizedScope,
+) -> Result<(), String> {
+    use crate::tools::read::DigestScope;
+    use crate::tools::scope::Expect;
+    use std::io::Read;
+
+    let AgentToolCall::ProposeEdits { args, .. } = call else {
+        return Ok(());
+    };
+    for patch in &mut args.patches {
+        let Some(reference) = patch.expected_observation.clone() else {
+            continue;
+        };
+        let observation = observations
+            .iter()
+            .find(|observation| observation.evidence_id == reference)
+            .ok_or_else(|| format!("{reference} is not an observation of this run"))?;
+        if observation.outcome.workspace_id != scope.workspace_id() {
+            return Err(format!(
+                "{reference} belongs to another workspace and cannot authorize this edit"
+            ));
+        }
+        let read = observation
+            .outcome
+            .read
+            .as_ref()
+            .ok_or_else(|| format!("{reference} is not a file read"))?;
+        if read.digest_scope != DigestScope::WholeFile || read.truncated || !read.evidence.complete
+        {
+            return Err(format!(
+                "{reference} is a partial or truncated read; read the whole file again before editing it"
+            ));
+        }
+        let observed_path = scope
+            .resolve_existing(&read.path, Expect::File)
+            .map_err(|failure| failure.to_string())?;
+        let patched_path = scope
+            .resolve_existing(&patch.path, Expect::File)
+            .map_err(|failure| failure.to_string())?;
+        if observed_path != patched_path {
+            return Err(format!(
+                "{reference} observed {} but the patch targets {}",
+                read.path, patch.path
+            ));
+        }
+        let (mut file, metadata) = scope
+            .open_file(&patched_path)
+            .map_err(|failure| failure.to_string())?;
+        if metadata.len() > 8 * 1024 * 1024 {
+            return Err(format!(
+                "{} is too large to revalidate against {reference}",
+                patch.path
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| format!("could not re-read {}: {error}", patch.path))?;
+        let current = crate::tools::content_digest(&bytes);
+        if !current.eq_ignore_ascii_case(&read.digest) {
+            return Err(format!(
+                "{} changed since {reference} was observed; read it again",
+                patch.path
+            ));
+        }
+        if let Some(expected) = &patch.expected_sha256 {
+            if !expected.eq_ignore_ascii_case(&read.digest) {
+                return Err(format!(
+                    "expected_sha256 and {reference} disagree for {}",
+                    patch.path
+                ));
+            }
+        }
+        patch.expected_sha256 = Some(read.digest.clone());
+        patch.expected_observation = None;
+    }
+    Ok(())
+}
+
+/// One reviewed-and-verified candidate: selection, verification, final
+/// approval bound to the exact bytes and evidence, live revalidation and the
+/// write. Never writes before the final approval.
+#[allow(clippy::too_many_arguments)]
+async fn handle_edit_candidate(
+    call: &AgentToolCall,
+    mut outcome: ToolOutcome,
+    scope: &Arc<AuthorizedScope>,
+    workspace: &str,
+    session: &VerificationSession,
+    verification_gate: &mut VerificationGate,
+    isolation_gate: &mut IsolationGate,
+    unconfined_opt_in: &mut bool,
+    final_gate: &mut FinalGate,
+    patches: &mut PatchGate,
+    repair: &mut RepairCoordinator,
+    baseline: &mut Option<edit::EditProposal>,
+    stats: &mut AgentStats,
+    cancel: &watch::Receiver<bool>,
+    deadline: Option<tokio::time::Instant>,
+    events: &mut Sender<AgentEvent>,
+) -> EditStep {
+    const MAX_FINAL_ROUNDS: usize = 3;
+    if !outcome.status.is_success() {
+        return EditStep::Continue {
+            outcome: Box::new(outcome),
+            note: None,
+        };
+    }
+    let Some(proposal) = outcome.edit.as_ref().map(|edit| edit.proposal.clone()) else {
+        return EditStep::Continue {
+            outcome: Box::new(outcome),
+            note: None,
+        };
+    };
+
+    // A revision is a new candidate, but it may not silently widen the task or
+    // weaken its tests.
+    let mut revision_warnings = Vec::new();
+    if let Some(previous) = baseline.as_ref() {
+        let guard = check_revision(previous, &proposal);
+        if let Some(refusal) = guard.refusal {
+            outcome.status = ToolStatus::Failed;
+            let failure = ToolFailure::Unauthorized {
+                reason: format!("the revision was refused: {refusal}"),
+            };
+            outcome.failure = Some(failure.clone());
+            if let Some(edit) = &mut outcome.edit {
+                edit.apply = Some(edit::ApplyReport::failed(
+                    proposal.proposal_id.clone(),
+                    failure,
+                ));
+            }
+            return EditStep::Continue {
+                outcome: Box::new(outcome),
+                note: Some(format!("[repair refused] {refusal}")),
+            };
+        }
+        revision_warnings = guard.warnings;
+    }
+
+    // 1. Initial candidate selection: which patches should be verified.
+    let request = PatchReviewRequest::new(workspace, proposal.clone());
+    emit(
+        events,
+        AgentEvent::PatchReviewNeeded {
+            request: Box::new(request),
+        },
+    )
+    .await;
+    emit(events, AgentEvent::State(AgentState::AwaitingPatchReview)).await;
+    if *cancel.borrow() {
+        return EditStep::Stop(AgentStopReason::Cancelled);
+    }
+    let review_started = std::time::Instant::now();
+    let answer = match wait_patch(patches, &proposal, cancel, deadline).await {
+        PromptWait::Answered(answer) => answer,
+        PromptWait::Cancelled => return EditStep::Stop(AgentStopReason::Cancelled),
+        PromptWait::Deadline => {
+            return EditStep::Stop(AgentStopReason::BudgetExhausted(String::from(
+                "run deadline reached",
+            )))
+        }
+    };
+    stats.review_ms += review_started.elapsed().as_millis() as u64;
+    if *cancel.borrow() {
+        return EditStep::Stop(AgentStopReason::Cancelled);
+    }
+    let selected: Vec<usize> = answer
+        .decisions
+        .iter()
+        .enumerate()
+        .filter(|(_, decision)| **decision == edit::PatchDecision::Apply)
+        .map(|(index, _)| index)
+        .collect();
+    if selected.is_empty() {
+        emit(events, AgentEvent::State(AgentState::ApplyingChanges)).await;
+        let report = edit::apply(scope, &proposal, &answer, &Cancellation::new());
+        if let Some(edit) = &mut outcome.edit {
+            if !report.is_success() {
+                outcome.status = ToolStatus::Failed;
+                outcome.failure = report.failure.clone();
+            }
+            edit.apply = Some(report);
+        }
+        return EditStep::Continue {
+            outcome: Box::new(outcome),
+            note: Some(String::from(
+                "the owner rejected the proposal; nothing was written",
+            )),
+        };
+    }
+
+    // 2. Verify exactly the selected subset. The model may name extra
+    // capabilities; the host-required checks are always included.
+    let requested = match call {
+        AgentToolCall::ProposeEdits { verification, .. } => verification.clone(),
+        _ => Vec::new(),
+    };
+    let effective = session.effective_capabilities(&requested);
+    let mut report = verify_proposal(
+        session,
+        verification_gate,
+        isolation_gate,
+        unconfined_opt_in,
+        scope,
+        &proposal,
+        &selected,
+        &effective,
+        cancel.clone(),
+        events,
+    )
+    .await;
+    if *cancel.borrow() || report.outcome == VerificationOutcome::Cancelled {
+        return EditStep::Stop(AgentStopReason::Cancelled);
+    }
+    let mut permitted = session.policy.permits_apply(report.outcome);
+    if !permitted {
+        match decide_failure(&report, &proposal, repair, baseline, events).await {
+            FailureNext::Repair(note) => {
+                block_outcome(&mut outcome, &proposal, &report);
+                return EditStep::Continue {
+                    outcome: Box::new(outcome),
+                    note: Some(note),
+                };
+            }
+            FailureNext::Stop(reason) => return EditStep::Stop(reason),
+            FailureNext::Blocked(note) => {
+                block_outcome(&mut outcome, &proposal, &report);
+                return EditStep::Continue {
+                    outcome: Box::new(outcome),
+                    note: Some(note),
+                };
+            }
+        }
+    }
+
+    // 3. Final write approval, bound to the exact verified bytes and evidence.
+    let mut verified_selection = selected;
+    let mut rounds = 0usize;
+    loop {
+        rounds += 1;
+        if rounds > MAX_FINAL_ROUNDS {
+            return EditStep::Stop(AgentStopReason::NoProgress(String::from(
+                "the final review did not converge on one verified subset",
+            )));
+        }
+        let unverified = !report.is_verified() && permitted;
+        let context = final_context(
+            &report,
+            &verified_selection,
+            unverified,
+            &revision_warnings,
+            repair.attempt_lines(),
+        );
+        let request = FinalReviewRequest {
+            workspace: workspace.to_string(),
+            proposal: proposal.clone(),
+            context,
+        };
+        let binding = request.binding();
+        emit(
+            events,
+            AgentEvent::FinalReviewNeeded {
+                request: Box::new(request.clone()),
+            },
+        )
+        .await;
+        emit(events, AgentEvent::State(AgentState::AwaitingFinalReview)).await;
+        let answer = match wait_final(final_gate, &request, cancel, deadline).await {
+            PromptWait::Answered(answer) => answer,
+            PromptWait::Cancelled => return EditStep::Stop(AgentStopReason::Cancelled),
+            PromptWait::Deadline => {
+                return EditStep::Stop(AgentStopReason::BudgetExhausted(String::from(
+                    "run deadline reached",
+                )))
+            }
+        };
+        // The answer must be bound to exactly what was shown.
+        if answer.proposal_id != proposal.proposal_id
+            || answer.binding != binding
+            || answer.decisions.len() != proposal.patch_count()
+        {
+            block_outcome(&mut outcome, &proposal, &report);
+            return EditStep::Continue {
+                outcome: Box::new(outcome),
+                note: Some(String::from(
+                    "the final approval did not match the reviewed changes; nothing was written",
+                )),
+            };
+        }
+        let final_selected = answer.selected();
+        if final_selected.is_empty() {
+            block_outcome(&mut outcome, &proposal, &report);
+            return EditStep::Continue {
+                outcome: Box::new(outcome),
+                note: Some(String::from(
+                    "the owner declined at the final review; nothing was written",
+                )),
+            };
+        }
+        if final_selected != verified_selection {
+            // A changed subset requires its own verification before it can be
+            // written - the earlier evidence covered different bytes.
+            verified_selection = final_selected;
+            report = verify_proposal(
+                session,
+                verification_gate,
+                isolation_gate,
+                unconfined_opt_in,
+                scope,
+                &proposal,
+                &verified_selection,
+                &effective,
+                cancel.clone(),
+                events,
+            )
+            .await;
+            if *cancel.borrow() || report.outcome == VerificationOutcome::Cancelled {
+                return EditStep::Stop(AgentStopReason::Cancelled);
+            }
+            permitted = session.policy.permits_apply(report.outcome);
+            if !permitted {
+                match decide_failure(&report, &proposal, repair, baseline, events).await {
+                    FailureNext::Repair(note) => {
+                        block_outcome(&mut outcome, &proposal, &report);
+                        return EditStep::Continue {
+                            outcome: Box::new(outcome),
+                            note: Some(note),
+                        };
+                    }
+                    FailureNext::Stop(reason) => return EditStep::Stop(reason),
+                    FailureNext::Blocked(note) => {
+                        block_outcome(&mut outcome, &proposal, &report);
+                        return EditStep::Continue {
+                            outcome: Box::new(outcome),
+                            note: Some(note),
+                        };
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 4. Recompute every live input against the verified base immediately
+        // before the write. A changed input invalidates the evidence. When no
+        // verification evidence exists at all (verification disabled for a
+        // non-Rust project), the final approval plus the edit engine's own
+        // binding re-checks remain the authorization.
+        if let Some(evidence) = report.evidence.as_ref() {
+            let Some(verifier) = session.verifier.as_ref() else {
+                block_outcome(&mut outcome, &proposal, &report);
+                return EditStep::Continue {
+                    outcome: Box::new(outcome),
+                    note: Some(String::from("no verifier exists; nothing was written")),
+                };
+            };
+            let revalidation = verifier.revalidate(
+                scope,
+                &proposal,
+                &verified_selection,
+                evidence,
+                session.policy,
+                &Cancellation::new(),
+            );
+            if !revalidation.is_valid() {
+                return EditStep::Stop(AgentStopReason::NoProgress(format!(
+                    "verification evidence is no longer valid before application: {}",
+                    revalidation.summary()
+                )));
+            }
+        }
+
+        // 5. Apply exactly the approved subset, re-checking every binding.
+        emit(events, AgentEvent::State(AgentState::ApplyingChanges)).await;
+        let apply_answer = PatchReviewAnswer {
+            proposal_id: proposal.proposal_id.clone(),
+            decisions: (0..proposal.patch_count())
+                .map(|index| {
+                    if verified_selection.contains(&index) {
+                        edit::PatchDecision::Apply
+                    } else {
+                        edit::PatchDecision::Reject
+                    }
+                })
+                .collect(),
+        };
+        match apply_approved(scope, &proposal, &apply_answer, cancel, deadline).await {
+            ApplyStep::Report(apply_report) => {
+                let apply_report = *apply_report;
+                if !apply_report.is_success() {
+                    outcome.status = ToolStatus::Failed;
+                    outcome.failure = apply_report.failure.clone();
+                }
+                if let Some(edit) = &mut outcome.edit {
+                    edit.apply = Some(apply_report);
+                }
+            }
+            ApplyStep::Cancelled => return EditStep::Stop(AgentStopReason::Cancelled),
+            ApplyStep::Deadline => {
+                return EditStep::Stop(AgentStopReason::BudgetExhausted(String::from(
+                    "run deadline reached",
+                )))
+            }
+        }
+        *baseline = None;
+        let note = if report.is_verified() {
+            format!("verified and applied ({})", report.outcome.label())
+        } else {
+            format!(
+                "applied WITHOUT successful verification ({}) - explicitly approved",
+                report.outcome.label()
+            )
+        };
+        return EditStep::Continue {
+            outcome: Box::new(outcome),
+            note: Some(note),
+        };
+    }
+}
+
 /// Stage the snapshot, ask the owner about each exact program through the
 /// gate, run them, and return a typed report. Progress reaches the client
 /// through the agent event channel as it happens.
 #[allow(clippy::too_many_arguments)]
 async fn verify_proposal(
-    verification: &mut VerificationRun,
+    session: &VerificationSession,
+    gate: &mut VerificationGate,
+    isolation: &mut IsolationGate,
+    unconfined_opt_in: &mut bool,
     scope: &Arc<AuthorizedScope>,
     proposal: &edit::EditProposal,
     selected: &[usize],
@@ -1275,8 +1938,8 @@ async fn verify_proposal(
     events: &mut Sender<AgentEvent>,
 ) -> VerificationReport {
     let finish = |report: VerificationReport| VerificationUpdate::Finished(Box::new(report));
-    let Some(verifier) = verification.session.verifier.clone() else {
-        let outcome = if verification.session.unavailable.is_some() {
+    let Some(mut verifier) = session.verifier.clone() else {
+        let outcome = if session.unavailable.is_some() {
             VerificationOutcome::ToolchainUnavailable
         } else {
             VerificationOutcome::NotRequested
@@ -1286,8 +1949,7 @@ async fn verify_proposal(
         let report = VerificationReport::unavailable(
             outcome,
             failure,
-            verification
-                .session
+            session
                 .unavailable
                 .clone()
                 .unwrap_or_else(|| String::from("verification is not configured for this run")),
@@ -1299,6 +1961,64 @@ async fn verify_proposal(
         .await;
         return report;
     };
+
+    // Confinement is the default for agent-generated code. When this host has
+    // no backend, the owner is asked a separate, informed question - never
+    // silently downgraded, and never as a retry after a failed confined run.
+    if verifier.profile().isolation_mode() == IsolationMode::Confined
+        && !VerificationProfile::host_supports_confined()
+        && !*unconfined_opt_in
+    {
+        let opt_in = UnconfinedOptIn {
+            workspace: scope.workspace_id().to_string(),
+            profile: verifier.profile().name().to_string(),
+            requested_isolation: String::from(
+                "filesystem confined to the snapshot and read-only toolchain inputs, network denied",
+            ),
+            enforceable: crate::process_runtime::isolation_capabilities().summary(),
+            stages: requested.to_vec(),
+        };
+        emit(
+            events,
+            AgentEvent::Verification(Box::new(VerificationUpdate::UnconfinedOptInNeeded(
+                Box::new(opt_in.clone()),
+            ))),
+        )
+        .await;
+        let mut cancel_wait = cancel.clone();
+        let approved = tokio::select! {
+            biased;
+            _ = cancel_wait.changed() => {
+                let report = VerificationReport::unavailable(
+                    VerificationOutcome::Cancelled,
+                    Some(VerificationFailureKind::Cancelled),
+                    String::from("verification was cancelled"),
+                );
+                emit(events, AgentEvent::Verification(Box::new(finish(report.clone())))).await;
+                return report;
+            }
+            approved = isolation.ask(&opt_in) => approved,
+        };
+        if !approved {
+            let report = VerificationReport::unavailable(
+                VerificationOutcome::Unsupported,
+                Some(VerificationFailureKind::Infrastructure),
+                String::from(
+                    "confinement is not enforceable on this host, and unconfined execution was not approved",
+                ),
+            );
+            emit(
+                events,
+                AgentEvent::Verification(Box::new(finish(report.clone()))),
+            )
+            .await;
+            return report;
+        }
+        *unconfined_opt_in = true;
+    }
+    if *unconfined_opt_in && verifier.profile().isolation_mode() != IsolationMode::TrustedHost {
+        verifier = verifier.with_isolation(IsolationMode::TrustedHost);
+    }
 
     // Preparation is cancellable: the watcher cancels the token the snapshot
     // builder checks per file.
@@ -1376,9 +2096,7 @@ async fn verify_proposal(
     let mut on_event = move |stage_event: VerificationStageEvent| {
         let _ = progress_tx.send(stage_event);
     };
-    let evidence = verifier
-        .run(prepared, &mut verification.gate, cancel, &mut on_event)
-        .await;
+    let evidence = verifier.run(prepared, gate, cancel, &mut on_event).await;
     drop(on_event);
     forwarder.await.ok();
     let report = VerificationReport::from_evidence(evidence);
@@ -1442,6 +2160,9 @@ mod tests {
             AgentState::ReceivingDecision,
             AgentState::AwaitingAuthorization,
             AgentState::AwaitingPatchReview,
+            AgentState::AwaitingFinalReview,
+            AgentState::AwaitingExecutionApproval,
+            AgentState::AwaitingIsolationOptIn,
             AgentState::ExecutingTool,
             AgentState::ReceivingObservation,
             AgentState::GeneratingAnswer,

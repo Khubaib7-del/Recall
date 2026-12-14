@@ -121,11 +121,21 @@ impl Observation {
             self.outcome.status.label()
         );
         if let Some(read) = &self.outcome.read {
+            // The model needs the complete whole-file digest to build a valid
+            // update proposal; abbreviations are for human-facing surfaces
+            // only and can never authorize a write.
             header.push_str(&format!(
                 " · digest {} ({})",
-                short(&read.digest),
+                read.digest,
                 read.digest_scope.label()
             ));
+            if read.digest_scope == crate::tools::read::DigestScope::WholeFile && !read.truncated {
+                header.push_str(" · whole-file digest usable as expected_sha256");
+            } else {
+                header.push_str(
+                    " · partial digest only: read the whole file before proposing an update",
+                );
+            }
             header.push_str(&format!(
                 " · rev {}@{}",
                 read.revision.length,
@@ -160,10 +170,6 @@ impl Observation {
         }
         truncate_bytes(&body, max_bytes)
     }
-}
-
-fn short(digest: &str) -> String {
-    digest.chars().take(12).collect()
 }
 
 /// Cut to `max_bytes` on a character boundary. A truncation marker is added

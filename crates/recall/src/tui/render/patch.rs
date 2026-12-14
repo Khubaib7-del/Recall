@@ -39,7 +39,19 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
         .border_style(Style::default().fg(theme.iris))
         .style(Style::default().bg(theme.slate))
         .title(Span::styled(
-            format!(" Review changes in {} ", prompt.request.workspace),
+            if prompt.is_final() {
+                format!(
+                    " Final review in {} · {} ",
+                    prompt.workspace(),
+                    prompt
+                        .final_request
+                        .as_ref()
+                        .map(|request| request.context.title())
+                        .unwrap_or_default()
+                )
+            } else {
+                format!(" Review changes in {} ", prompt.workspace())
+            },
             Style::default()
                 .fg(theme.peach)
                 .add_modifier(Modifier::BOLD),
@@ -66,8 +78,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
     }
 
     let current = prompt
-        .request
-        .proposal
+        .proposal()
         .patches
         .get(prompt.selected)
         .map(|patch| patch.path.clone())
@@ -91,7 +102,12 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
     lines.push(Line::from(Span::styled(
         if prompt.can_approve(prompt.selected) {
             format!(
-                " Enter confirm · Esc reject all · PgUp/PgDn scroll · {}/{} ",
+                " {} · Esc reject all · PgUp/PgDn scroll · {}/{} ",
+                if prompt.is_final() {
+                    "Enter submit final decision"
+                } else {
+                    "Enter confirm"
+                },
                 scroll + 1,
                 max_scroll + 1
             )

@@ -52,6 +52,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::watch;
 
+/// Default byte cap for the model-facing verification summary.
+pub const DEFAULT_OBSERVATION_BYTES: usize = 16 * 1024;
+
 /// ADR 0020's outcome vocabulary. Only `Passed` is a verified result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerificationOutcome {
@@ -150,6 +153,8 @@ pub enum VerificationError {
     Snapshot(SnapshotError),
     Toolchain(ToolchainError),
     UnsupportedCapability(String),
+    /// A required isolation guarantee has no backend on this host.
+    UnsupportedIsolation(String),
     NoCapabilities,
     UnsupportedProject(String),
     Limit(String),
@@ -162,6 +167,7 @@ impl VerificationError {
             VerificationError::Snapshot(_) => "snapshot",
             VerificationError::Toolchain(_) => "toolchain",
             VerificationError::UnsupportedCapability(_) => "unsupported capability",
+            VerificationError::UnsupportedIsolation(_) => "unsupported isolation",
             VerificationError::NoCapabilities => "no capabilities",
             VerificationError::UnsupportedProject(_) => "unsupported project",
             VerificationError::Limit(_) => "limit",
@@ -173,7 +179,8 @@ impl VerificationError {
         match self {
             VerificationError::Cancelled => VerificationOutcome::Cancelled,
             VerificationError::Toolchain(_) => VerificationOutcome::ToolchainUnavailable,
-            VerificationError::UnsupportedProject(_) => VerificationOutcome::Unsupported,
+            VerificationError::UnsupportedProject(_)
+            | VerificationError::UnsupportedIsolation(_) => VerificationOutcome::Unsupported,
             VerificationError::NoCapabilities => VerificationOutcome::NotRequested,
             VerificationError::UnsupportedCapability(_)
             | VerificationError::Snapshot(_)
@@ -190,6 +197,9 @@ impl std::fmt::Display for VerificationError {
             VerificationError::Toolchain(error) => write!(f, "{error}"),
             VerificationError::UnsupportedCapability(name) => {
                 write!(f, "verification capability {name:?} is not registered")
+            }
+            VerificationError::UnsupportedIsolation(reason) => {
+                write!(f, "the required isolation is not enforceable: {reason}")
             }
             VerificationError::NoCapabilities => {
                 write!(f, "no verification capability was requested")
@@ -245,6 +255,14 @@ impl VerificationPolicy {
             VerificationOutcome::NotRequested => self.allow_unverified_apply && !self.require_pass,
             _ => false,
         }
+    }
+
+    /// Stable text for an approval binding.
+    pub fn binding_text(self) -> String {
+        format!(
+            "require_pass={} allow_unverified_apply={}",
+            self.require_pass, self.allow_unverified_apply
+        )
     }
 }
 
@@ -364,6 +382,9 @@ pub struct VerificationApproval {
     pub environment_names: Vec<String>,
     pub limits: ProcessLimits,
     pub isolation: IsolationPolicy,
+    pub isolation_mode: IsolationMode,
+    /// True when the owner separately opted into unconfined execution.
+    pub unconfined: bool,
     pub isolation_capabilities: IsolationCapabilities,
     pub snapshot_digest: String,
     pub snapshot_files: usize,
@@ -395,6 +416,15 @@ impl VerificationApproval {
                     "denied"
                 } else {
                     "inherited"
+                }
+            ),
+            format!(
+                "isolation mode: {}{}",
+                self.isolation_mode.label(),
+                if self.unconfined {
+                    " · EXPLICITLY OPTED IN, NOT CONFINED"
+                } else {
+                    ""
                 }
             ),
             format!(
@@ -490,6 +520,85 @@ impl VerificationGate {
     }
 }
 
+/// The separate, informed decision that agent-generated code may run without
+/// filesystem or network confinement on this host.
+///
+/// It is deliberately not implied by project trust, by reviewing an edit, or by
+/// approving a verification stage: it is its own question, asked before any
+/// plan exists, and it is only ever offered when confined execution is
+/// unavailable - never as a retry after a confined run failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnconfinedOptIn {
+    pub workspace: String,
+    pub profile: String,
+    /// What confinement would have guaranteed.
+    pub requested_isolation: String,
+    /// What this host can actually enforce.
+    pub enforceable: String,
+    /// The checks that would run unconfined.
+    pub stages: Vec<VerificationCapability>,
+}
+
+impl UnconfinedOptIn {
+    /// Owner-facing lines: what is missing, what would run, what it means.
+    pub fn describe(&self) -> Vec<String> {
+        vec![
+            format!("project: {}", self.workspace),
+            format!("profile: {}", self.profile),
+            format!("requested isolation: {}", self.requested_isolation),
+            format!("enforceable on this host: {}", self.enforceable),
+            format!(
+                "stages that would run WITHOUT confinement: {}",
+                self.stages
+                    .iter()
+                    .map(|stage| stage.label())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            String::from(
+                "Compiler, build scripts, procedural macros and tests are executable code.",
+            ),
+            String::from(
+                "Unconfined execution can read and write your files and reach the network.",
+            ),
+            String::from(
+                "This decision is separate from project trust, from the edit review and from",
+            ),
+            String::from("each stage approval. It never follows a failed confined run."),
+        ]
+    }
+}
+
+/// Where the unconfined opt-in comes from. `Denied` is the default: the
+/// question is not offered and unconfined execution never happens.
+pub enum IsolationGate {
+    Denied,
+    Scripted(std::collections::VecDeque<bool>),
+    Channel(tokio::sync::mpsc::Receiver<bool>),
+}
+
+impl std::fmt::Debug for IsolationGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IsolationGate::Denied => f.write_str("Denied"),
+            IsolationGate::Scripted(queue) => f.debug_tuple("Scripted").field(queue).finish(),
+            IsolationGate::Channel(_) => f.write_str("Channel(..)"),
+        }
+    }
+}
+
+impl IsolationGate {
+    /// Ask whether unconfined execution is allowed. Anything but an explicit
+    /// yes - closed channel, cancellation, no answer - is a no.
+    pub async fn ask(&mut self, _request: &UnconfinedOptIn) -> bool {
+        match self {
+            IsolationGate::Denied => false,
+            IsolationGate::Scripted(queue) => queue.pop_front().unwrap_or(false),
+            IsolationGate::Channel(receiver) => receiver.recv().await.unwrap_or(false),
+        }
+    }
+}
+
 /// A verification ready to run: the staged snapshot, the exact plan and the
 /// identities they were prepared from.
 #[derive(Debug)]
@@ -499,6 +608,46 @@ pub struct PreparedVerification {
     pub inputs: VerificationInputs,
     pub toolchain: ToolchainIdentity,
     pub limits: ProcessLimits,
+    /// The exact capabilities this plan covers (host-required plus the
+    /// model's permitted additions).
+    pub capabilities: Vec<VerificationCapability>,
+}
+
+/// The result of re-checking an earlier verification's live inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revalidation {
+    /// The first input that changed, or `None` when every input still matches.
+    pub invalidated_by: Option<String>,
+    pub cleanup: Option<CleanupReport>,
+}
+
+impl Revalidation {
+    pub fn invalid(reason: impl Into<String>) -> Self {
+        Self {
+            invalidated_by: Some(reason.into()),
+            cleanup: None,
+        }
+    }
+
+    /// Evidence is still valid only when every input matches and the fresh
+    /// snapshot was removed completely.
+    pub fn is_valid(&self) -> bool {
+        self.invalidated_by.is_none() && self.cleanup_complete()
+    }
+
+    pub fn cleanup_complete(&self) -> bool {
+        self.cleanup
+            .as_ref()
+            .is_some_and(CleanupReport::is_complete)
+    }
+
+    pub fn summary(&self) -> String {
+        match (&self.invalidated_by, self.cleanup_complete()) {
+            (Some(reason), _) => format!("invalidated: {reason} changed"),
+            (None, true) => String::from("all inputs unchanged"),
+            (None, false) => String::from("inputs unchanged, but snapshot cleanup was incomplete"),
+        }
+    }
 }
 
 /// The evidence one verification produced.
@@ -509,6 +658,14 @@ pub struct VerificationEvidence {
     /// Requested stages that were not attempted.
     pub skipped: Vec<VerificationCapability>,
     pub inputs: VerificationInputs,
+    /// The exact capabilities the plan covered.
+    pub capabilities: Vec<VerificationCapability>,
+    /// The policy in force when the result was produced.
+    pub policy: VerificationPolicy,
+    /// The isolation the plan actually requested.
+    pub isolation_mode: IsolationMode,
+    /// True when the owner explicitly opted into unconfined execution.
+    pub unconfined_opt_in: bool,
     pub snapshot_files: usize,
     pub snapshot_bytes: u64,
     pub duration_ms: u64,
@@ -521,10 +678,13 @@ pub struct VerificationEvidence {
 }
 
 impl VerificationEvidence {
-    /// A verified result: `Passed`, every attempted stage passed, and at least
-    /// one stage ran.
+    /// A verified result: `Passed`, every requested stage attempted and passed,
+    /// and at least one stage ran. A skipped check or empty plan is never
+    /// verified, even when the stages that did run succeeded.
     pub fn is_verified(&self) -> bool {
         self.outcome.is_verified()
+            && !self.capabilities.is_empty()
+            && self.skipped.is_empty()
             && !self.stages.is_empty()
             && self.stages.iter().all(|stage| stage.outcome.is_verified())
     }
@@ -628,36 +788,78 @@ impl VerificationReport {
 
     /// Bounded diagnostics for the model's next turn. Never the raw stream.
     pub fn observation_text(&self) -> String {
+        self.observation_text_bounded(DEFAULT_OBSERVATION_BYTES)
+    }
+
+    /// The same structured text, hard-bounded to `max_bytes` of UTF-8 with an
+    /// explicit truncation marker. The final serialized observation is what
+    /// counts against the agent's byte budget, so callers budget this string,
+    /// not the pieces it was built from.
+    pub fn observation_text_bounded(&self, max_bytes: usize) -> String {
         let mut text = format!("verification outcome: {}", self.outcome.label());
         if let Some(failure) = self.failure {
             text.push_str(&format!(" ({})", failure.label()));
         }
+        let mut truncated = false;
+        let push = |text: &mut String, line: String| -> bool {
+            if text.len() + line.len() + 1 > max_bytes {
+                return false;
+            }
+            text.push_str(&line);
+            true
+        };
         if let Some(evidence) = &self.evidence {
             for stage in &evidence.stages {
-                text.push_str(&format!(
-                    "\n- {}: {} in {:.1}s",
-                    stage.capability.label(),
-                    stage.outcome.label(),
-                    stage.duration_ms as f64 / 1000.0
-                ));
+                if !push(
+                    &mut text,
+                    format!(
+                        "\n- {}: {} in {:.1}s",
+                        stage.capability.label(),
+                        stage.outcome.label(),
+                        stage.duration_ms as f64 / 1000.0
+                    ),
+                ) {
+                    truncated = true;
+                    break;
+                }
                 for diagnostic in stage.diagnostics.items.iter().take(12) {
-                    text.push_str(&format!("\n  {}", diagnostic.line()));
+                    if !push(&mut text, format!("\n  {}", diagnostic.line())) {
+                        truncated = true;
+                        break;
+                    }
+                }
+                if truncated {
+                    break;
                 }
             }
-            if !evidence.skipped.is_empty() {
-                text.push_str(&format!(
-                    "\n- not run: {}",
-                    evidence
-                        .skipped
-                        .iter()
-                        .map(|capability| capability.name())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
+            if !truncated && !evidence.skipped.is_empty() {
+                truncated = !push(
+                    &mut text,
+                    format!(
+                        "\n- not run: {}",
+                        evidence
+                            .skipped
+                            .iter()
+                            .map(|capability| capability.name())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                );
             }
         }
-        for note in &self.notes {
-            text.push_str(&format!("\nnote: {note}"));
+        if !truncated {
+            for note in &self.notes {
+                if !push(&mut text, format!("\nnote: {note}")) {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        if truncated {
+            let marker = "\n[diagnostics truncated to the byte budget]";
+            if text.len() + marker.len() <= max_bytes {
+                text.push_str(marker);
+            }
         }
         text
     }
@@ -698,7 +900,21 @@ impl Verifier {
         &self.profile
     }
 
+    /// The same verifier (authority and gate) with a different isolation mode.
+    /// Only an explicit owner opt-in may select the trusted-host mode.
+    pub fn with_isolation(&self, mode: IsolationMode) -> Self {
+        Self {
+            profile: self.profile.with_isolation_mode(mode),
+            authority: self.authority.clone(),
+            gate: self.gate.clone(),
+        }
+    }
+
     /// Stage the snapshot and build the exact plan. No program runs here.
+    ///
+    /// A plan whose isolation this host cannot enforce is refused here with a
+    /// typed `Unsupported` outcome - never silently relaxed to an
+    /// unconfined run.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &self,
@@ -722,6 +938,17 @@ impl Verifier {
         if plan.stages.is_empty() {
             return Err(VerificationError::NoCapabilities);
         }
+        let capabilities = plan.capabilities();
+        if self.profile.isolation_mode() == IsolationMode::Confined
+            && !(plan.isolation_capabilities.filesystem.is_available()
+                && plan.isolation_capabilities.network.is_available())
+        {
+            return Err(VerificationError::UnsupportedIsolation(format!(
+                "{} requested confined execution, but this host enforces: {}",
+                self.profile.name(),
+                plan.isolation_capabilities.summary()
+            )));
+        }
         let inputs = VerificationInputs {
             workspace_id: snapshot.workspace_id().to_string(),
             proposal_id: snapshot.proposal_id().to_string(),
@@ -736,7 +963,85 @@ impl Verifier {
             inputs,
             toolchain: self.profile.toolchain().clone(),
             limits: self.profile.limits().clone(),
+            capabilities,
         })
+    }
+
+    /// Recompute every live input an earlier verification depended on and
+    /// report the first one that changed.
+    ///
+    /// The toolchain is rediscovered (a different compiler invalidates the
+    /// evidence), a fresh full-project snapshot of the current working tree is
+    /// measured (any changed file - including an unchanged dependency the
+    /// change did not touch - moves the manifest digest), the plan is rebuilt
+    /// from the same capabilities (programs, arguments, limits, frozen
+    /// environment and isolation), and the policy is compared. The checkout is
+    /// never written; the fresh snapshot is discarded with a measured cleanup.
+    pub fn revalidate(
+        &self,
+        scope: &AuthorizedScope,
+        proposal: &EditProposal,
+        selected: &[usize],
+        evidence: &VerificationEvidence,
+        policy: VerificationPolicy,
+        cancel: &Cancellation,
+    ) -> Revalidation {
+        if evidence.inputs.workspace_id != scope.workspace_id() {
+            return Revalidation::invalid("workspace");
+        }
+        if policy != evidence.policy {
+            return Revalidation::invalid("verification policy");
+        }
+        let toolchain = match ToolchainIdentity::discover() {
+            Ok(toolchain) => toolchain,
+            Err(error) => return Revalidation::invalid(format!("toolchain ({error})")),
+        };
+        if toolchain.digest() != evidence.inputs.toolchain_digest {
+            return Revalidation::invalid("toolchain");
+        }
+        let snapshot = match ProjectSnapshot::prepare(
+            scope,
+            proposal,
+            selected,
+            &SnapshotLimits::defaults(),
+            cancel,
+        ) {
+            Ok(snapshot) => snapshot,
+            Err(SnapshotError::StaleProposal(_)) => {
+                return Revalidation::invalid("workspace files")
+            }
+            Err(SnapshotError::Cancelled) => return Revalidation::invalid("cancelled"),
+            Err(error) => return Revalidation::invalid(format!("snapshot ({error})")),
+        };
+        let has_lockfile = snapshot.manifest().entry("Cargo.lock").is_some();
+        // Rebuild the plan in the isolation mode the evidence was produced
+        // under: an explicit opt-in is part of the recorded inputs, and the
+        // plan digest still covers the exact policy text.
+        let plan_profile = self.profile.with_isolation_mode(evidence.isolation_mode);
+        let plan = plan_profile.plan(&evidence.capabilities, has_lockfile);
+        let current = match plan {
+            Ok(plan) => {
+                if plan.isolation_mode != evidence.isolation_mode {
+                    Some(String::from("isolation mode"))
+                } else {
+                    let inputs = VerificationInputs {
+                        workspace_id: snapshot.workspace_id().to_string(),
+                        proposal_id: snapshot.proposal_id().to_string(),
+                        patch_binding: VerificationInputs::patch_binding(proposal, selected),
+                        snapshot_digest: snapshot.manifest().digest().to_string(),
+                        toolchain_digest: toolchain.digest(),
+                        plan_digest: plan.digest(),
+                    };
+                    inputs.invalidated_by(&evidence.inputs).map(str::to_string)
+                }
+            }
+            Err(error) => Some(format!("verification plan ({error})")),
+        };
+        let cleanup = snapshot.cleanup(self.profile.limits().cleanup_deadline);
+        Revalidation {
+            invalidated_by: current,
+            cleanup: Some(cleanup),
+        }
     }
 
     /// Execute the plan after the owner's per-program approvals.
@@ -757,8 +1062,10 @@ impl Verifier {
             plan,
             inputs,
             toolchain,
+            capabilities,
             ..
         } = prepared;
+        let unconfined_opt_in = plan.isolation_mode == IsolationMode::TrustedHost;
         let mut stages: Vec<StageResult> = Vec::new();
         let mut skipped: Vec<VerificationCapability> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
@@ -781,6 +1088,10 @@ impl Verifier {
                 stages,
                 skipped: plan.capabilities(),
                 inputs,
+                capabilities,
+                policy: VerificationPolicy::required(),
+                isolation_mode: plan.isolation_mode,
+                unconfined_opt_in,
                 snapshot_files: 0,
                 snapshot_bytes: 0,
                 duration_ms: started.elapsed().as_millis() as u64,
@@ -825,6 +1136,8 @@ impl Verifier {
                 environment_names: request.environment().names().map(str::to_string).collect(),
                 limits: stage.spec.process_limits().clone(),
                 isolation: plan.isolation.clone(),
+                isolation_mode: plan.isolation_mode,
+                unconfined: plan.isolation_mode == IsolationMode::TrustedHost,
                 isolation_capabilities: plan.isolation_capabilities,
                 snapshot_digest: inputs.snapshot_digest.clone(),
                 snapshot_files,
@@ -917,6 +1230,16 @@ impl Verifier {
                 Err(_) => DiagnosticSet::default(),
             };
             let (stage_outcome, failure) = evaluate(stage.capability, &outcome, &diagnostics);
+            if stage.capability == VerificationCapability::Test
+                && stage_outcome == VerificationOutcome::Incomplete
+                && diagnostics
+                    .test_summary
+                    .is_some_and(|summary| summary.discovered() == 0)
+            {
+                notes.push(String::from(
+                    "the test harness ran but discovered no tests; a vacuous run is not a pass",
+                ));
+            }
             if let Ok(outcome) = &outcome {
                 receipt_identities.push(receipt_identity(&outcome.receipt));
             }
@@ -967,12 +1290,16 @@ impl Verifier {
         if !cleanup_ok {
             notes.push(cleanup.summary());
         }
-        let outcome = aggregate(&stages, cancelled, cleanup_ok);
+        let outcome = aggregate(&stages, &skipped, cancelled, cleanup_ok);
         VerificationEvidence {
             outcome,
             stages,
             skipped,
             inputs,
+            capabilities,
+            policy: VerificationPolicy::required(),
+            isolation_mode: plan.isolation_mode,
+            unconfined_opt_in,
             snapshot_files,
             snapshot_bytes,
             duration_ms: started.elapsed().as_millis() as u64,
@@ -986,7 +1313,12 @@ impl Verifier {
     }
 }
 
-fn aggregate(stages: &[StageResult], cancelled: bool, cleanup_ok: bool) -> VerificationOutcome {
+fn aggregate(
+    stages: &[StageResult],
+    skipped: &[VerificationCapability],
+    cancelled: bool,
+    cleanup_ok: bool,
+) -> VerificationOutcome {
     let has = |outcome: VerificationOutcome| stages.iter().any(|stage| stage.outcome == outcome);
     if cancelled || has(VerificationOutcome::Cancelled) {
         return VerificationOutcome::Cancelled;
@@ -1011,6 +1343,10 @@ fn aggregate(stages: &[StageResult], cancelled: bool, cleanup_ok: bool) -> Verif
     }
     if stages.is_empty() {
         return VerificationOutcome::NotRequested;
+    }
+    // A run that skipped a requested check is partial evidence, never a pass.
+    if !skipped.is_empty() {
+        return VerificationOutcome::Incomplete;
     }
     if stages.iter().all(|stage| stage.outcome.is_verified()) {
         VerificationOutcome::Passed
@@ -1118,7 +1454,14 @@ fn evaluate(
     }
     if capability == VerificationCapability::Test {
         match diagnostics.test_summary {
-            Some(summary) if summary.failed == 0 => {}
+            Some(summary) if summary.failed == 0 && summary.discovered() > 0 => {}
+            // A harness that discovered nothing proves nothing.
+            Some(summary) if summary.failed == 0 && summary.discovered() == 0 => {
+                return (
+                    VerificationOutcome::Incomplete,
+                    Some(VerificationFailureKind::Incomplete),
+                )
+            }
             Some(_) => {
                 return (
                     VerificationOutcome::Failed,
@@ -1172,7 +1515,10 @@ pub struct VerificationSession {
     pub policy: VerificationPolicy,
     /// Why no verifier exists, when discovery failed.
     pub unavailable: Option<String>,
-    /// Capabilities the profile defaults to when the model does not ask.
+    /// Checks the host requires for every verification. A model request can
+    /// add capabilities but can never remove these.
+    pub required_capabilities: Vec<VerificationCapability>,
+    /// Capabilities used when the model does not ask for any.
     pub default_capabilities: Vec<VerificationCapability>,
 }
 
@@ -1182,6 +1528,7 @@ impl std::fmt::Debug for VerificationSession {
             .field("enabled", &self.verifier.is_some())
             .field("policy", &self.policy)
             .field("unavailable", &self.unavailable)
+            .field("required", &self.required_capabilities)
             .finish_non_exhaustive()
     }
 }
@@ -1193,6 +1540,7 @@ impl VerificationSession {
             verifier: None,
             policy: VerificationPolicy::optional(),
             unavailable: None,
+            required_capabilities: Vec::new(),
             default_capabilities: Vec::new(),
         }
     }
@@ -1202,6 +1550,10 @@ impl VerificationSession {
             verifier: Some(verifier),
             policy: VerificationPolicy::required(),
             unavailable: None,
+            required_capabilities: vec![
+                VerificationCapability::Build,
+                VerificationCapability::Test,
+            ],
             default_capabilities: vec![VerificationCapability::Build, VerificationCapability::Test],
         }
     }
@@ -1211,12 +1563,34 @@ impl VerificationSession {
             verifier: None,
             policy: VerificationPolicy::required(),
             unavailable: Some(reason.into()),
+            required_capabilities: Vec::new(),
             default_capabilities: Vec::new(),
         }
     }
 
     pub fn is_enabled(&self) -> bool {
         self.verifier.is_some()
+    }
+
+    /// The exact capability set a request produces: the host-required checks
+    /// always, plus the model's permitted additions (or the defaults when it
+    /// asked for none). Unknown names never reach this point - the decision
+    /// validator rejects them.
+    pub fn effective_capabilities(
+        &self,
+        requested: &[VerificationCapability],
+    ) -> Vec<VerificationCapability> {
+        let mut wanted: std::collections::BTreeSet<VerificationCapability> =
+            self.required_capabilities.iter().copied().collect();
+        if requested.is_empty() {
+            wanted.extend(self.default_capabilities.iter().copied());
+        } else {
+            wanted.extend(requested.iter().copied());
+        }
+        VerificationCapability::ALL
+            .into_iter()
+            .filter(|capability| wanted.contains(capability))
+            .collect()
     }
 }
 
@@ -1344,11 +1718,11 @@ mod tests {
     fn aggregation_never_maps_a_skip_to_success() {
         let passed = stage(VerificationCapability::Build, VerificationOutcome::Passed);
         assert_eq!(
-            aggregate(std::slice::from_ref(&passed), false, true),
+            aggregate(std::slice::from_ref(&passed), &[], false, true),
             VerificationOutcome::Passed
         );
         assert_eq!(
-            aggregate(&[], false, true),
+            aggregate(&[], &[], false, true),
             VerificationOutcome::NotRequested
         );
         assert_eq!(
@@ -1357,6 +1731,7 @@ mod tests {
                     passed.clone(),
                     stage(VerificationCapability::Test, VerificationOutcome::Failed)
                 ],
+                &[],
                 false,
                 true
             ),
@@ -1364,7 +1739,7 @@ mod tests {
         );
         // Incomplete cleanup spoils an otherwise passing result.
         assert_eq!(
-            aggregate(&[passed], false, false),
+            aggregate(std::slice::from_ref(&passed), &[], false, false),
             VerificationOutcome::Incomplete
         );
         assert_eq!(
@@ -1373,11 +1748,126 @@ mod tests {
                     VerificationCapability::Build,
                     VerificationOutcome::Unsupported
                 )],
+                &[],
                 false,
                 true
             ),
             VerificationOutcome::Unsupported
         );
+        // A requested check that was never attempted is partial evidence.
+        assert_eq!(
+            aggregate(
+                std::slice::from_ref(&passed),
+                &[VerificationCapability::Test],
+                false,
+                true
+            ),
+            VerificationOutcome::Incomplete
+        );
+        // Everything skipped with nothing run is NotRequested, never passed.
+        assert_eq!(
+            aggregate(&[], &[VerificationCapability::Build], false, true),
+            VerificationOutcome::NotRequested
+        );
+    }
+
+    #[test]
+    fn host_required_capabilities_cannot_be_removed_by_a_narrow_request() {
+        let verifier = VerificationProfile::discover_rust(IsolationMode::TrustedHost).ok();
+        let Some(profile) = verifier else {
+            return;
+        };
+        let session = VerificationSession::enabled(Verifier::new(
+            profile,
+            ExecutionAuthority::new(),
+            ExecutionGate::new(1),
+        ));
+        let effective = session.effective_capabilities(&[VerificationCapability::Check]);
+        assert!(
+            effective.contains(&VerificationCapability::Build),
+            "{effective:?}"
+        );
+        assert!(
+            effective.contains(&VerificationCapability::Test),
+            "{effective:?}"
+        );
+        assert!(
+            effective.contains(&VerificationCapability::Check),
+            "{effective:?}"
+        );
+        // No request at all still yields the host-required set.
+        let defaults = session.effective_capabilities(&[]);
+        assert!(defaults.contains(&VerificationCapability::Build));
+        assert!(defaults.contains(&VerificationCapability::Test));
+    }
+
+    #[test]
+    fn isolation_defaults_to_confined_and_trusted_host_must_be_explicit() {
+        assert_eq!(
+            VerificationProfile::default_isolation_mode(),
+            IsolationMode::Confined
+        );
+        let Ok(profile) = VerificationProfile::discover_rust(IsolationMode::Confined) else {
+            return;
+        };
+        assert_eq!(profile.isolation_mode(), IsolationMode::Confined);
+        let opted_in = profile.with_isolation_mode(IsolationMode::TrustedHost);
+        assert_eq!(opted_in.isolation_mode(), IsolationMode::TrustedHost);
+        assert_eq!(opted_in.name(), profile.name());
+        assert_eq!(opted_in.limits(), profile.limits());
+    }
+
+    #[test]
+    fn observation_text_is_hard_bounded() {
+        let mut diagnostics = DiagnosticSet::default();
+        for index in 0..50 {
+            diagnostics.items.push(StructuredDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: Some(String::from("E0001")),
+                path: Some(String::from("src/lib.rs")),
+                line: Some(index),
+                column: Some(1),
+                message: "x".repeat(200),
+                notes: Vec::new(),
+                test_name: None,
+                category: DiagnosticCategory::Compiler,
+            });
+        }
+        diagnostics.errors = 50;
+        let evidence = VerificationEvidence {
+            outcome: VerificationOutcome::Failed,
+            stages: vec![StageResult {
+                capability: VerificationCapability::Build,
+                outcome: VerificationOutcome::Failed,
+                failure: Some(VerificationFailureKind::Compilation),
+                duration_ms: 1,
+                receipt: None,
+                diagnostics,
+                program_identity: String::from("cargo:0"),
+                summary: String::from("build: failed"),
+            }],
+            skipped: Vec::new(),
+            inputs: inputs("p", "s", "d"),
+            capabilities: vec![VerificationCapability::Build],
+            policy: VerificationPolicy::required(),
+            isolation_mode: IsolationMode::TrustedHost,
+            unconfined_opt_in: false,
+            snapshot_files: 1,
+            snapshot_bytes: 1,
+            duration_ms: 1,
+            cleanup: None,
+            isolation: crate::process_runtime::isolation_capabilities(),
+            toolchain: String::new(),
+            request_fingerprints: Vec::new(),
+            receipt_identities: Vec::new(),
+            notes: Vec::new(),
+        };
+        let report = VerificationReport::from_evidence(evidence);
+        let text = report.observation_text_bounded(1_000);
+        assert!(text.len() <= 1_000, "{} bytes", text.len());
+        assert!(text.contains("truncated"), "{text}");
+        let unbounded = report.observation_text();
+        assert!(unbounded.len() > text.len());
     }
 
     #[test]
@@ -1427,6 +1917,7 @@ mod tests {
                     path: String::from("src/lib.rs"),
                     content: String::from("pub fn new_name() -> u8 { 2 }\n"),
                     expected_sha256: Some(sha256_hex(old)),
+                    expected_observation: None,
                 }],
             },
             &EditLimits::defaults(),
@@ -1487,11 +1978,13 @@ mod tests {
                         path: String::from("a.txt"),
                         content: String::from("ONE\n"),
                         expected_sha256: Some(sha256_hex(b"one\n")),
+                        expected_observation: None,
                     },
                     PatchArgs {
                         path: String::from("b.txt"),
                         content: String::from("TWO\n"),
                         expected_sha256: Some(sha256_hex(b"two\n")),
+                        expected_observation: None,
                     },
                 ],
             },

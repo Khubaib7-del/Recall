@@ -1,0 +1,912 @@
+//! True read-to-edit acceptance through the production agent runtime.
+//!
+//! The simulated provider never receives a precomputed digest. It reads the
+//! *serialized model-facing observation* the engine sent, extracts the
+//! complete whole-file SHA-256 from it, and builds its edit proposal from that
+//! information alone - exactly the boundary a live model has. Verification (in
+//! the calculator case) uses the real host toolchain and compiler.
+
+use recall::agent::capabilities::{ProviderCapabilities, ProviderProfile};
+use recall::agent::consent::{ApprovalGate, ProviderConsent};
+use recall::agent::context::AgentMessage;
+use recall::agent::decision::RawToolCall;
+use recall::agent::patch_review::{FinalGate, PatchGate, ScriptedFinalAnswer};
+use recall::agent::{
+    run_agent, AgentConfig, AgentEvent, AgentLimits, AgentModelReply, AgentModelRequest,
+    AgentOutcome, AgentStopReason, AgentTransport, HistoryMessage, VerificationRun,
+    WorkspaceSummary,
+};
+use recall::project::{ProjectAccess, ProjectWorkspace};
+use recall::provider::{ProviderError, Usage};
+use recall::tools::edit::PatchDecision;
+use recall::tools::AuthorizedScope;
+use recall::verification::{
+    IsolationGate, IsolationMode, VerificationDecision, VerificationGate, VerificationProfile,
+    VerificationSession, Verifier,
+};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tokio::sync::watch;
+
+fn unique_dir(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("recall-r2e-{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    dir
+}
+
+fn scope_for(dir: &Path) -> std::sync::Arc<AuthorizedScope> {
+    let workspace = ProjectWorkspace::discover(dir).unwrap();
+    let authorized = workspace.authorize(ProjectAccess::Trusted).unwrap();
+    std::sync::Arc::new(AuthorizedScope::open(&authorized).unwrap())
+}
+
+fn call_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    format!("call_{}", COUNTER.fetch_add(1, Ordering::SeqCst))
+}
+
+fn read_call(path: &str) -> RawToolCall {
+    RawToolCall {
+        id: call_id(),
+        name: String::from("read_project_file"),
+        arguments: serde_json::json!({ "path": path, "start_line": null, "end_line": null })
+            .to_string(),
+    }
+}
+
+fn range_read_call(path: &str, start: u32, end: u32) -> RawToolCall {
+    RawToolCall {
+        id: call_id(),
+        name: String::from("read_project_file"),
+        arguments: serde_json::json!({ "path": path, "start_line": start, "end_line": end })
+            .to_string(),
+    }
+}
+
+fn edit_call(patches: &[(String, String, String)], verification: &[&str]) -> RawToolCall {
+    let patches: Vec<serde_json::Value> = patches
+        .iter()
+        .map(|(path, content, digest)| {
+            serde_json::json!({
+                "path": path,
+                "content": content,
+                "expected_sha256": digest,
+            })
+        })
+        .collect();
+    RawToolCall {
+        id: call_id(),
+        name: String::from("propose_file_edits"),
+        arguments: serde_json::json!({
+            "patches": patches,
+            "verification": verification,
+        })
+        .to_string(),
+    }
+}
+
+/// The first 64-character hexadecimal digest printed in an observation.
+fn any_digest(observation: &str) -> Option<String> {
+    let marker = "digest ";
+    let start = observation.find(marker)? + marker.len();
+    let digest: String = observation[start..]
+        .chars()
+        .take_while(|character| character.is_ascii_hexdigit())
+        .collect();
+    (digest.len() == 64).then_some(digest)
+}
+
+/// The complete whole-file digest as the model can actually see it: parsed
+/// from the serialized observation, never supplied by the test.
+fn whole_file_digest(observation: &str) -> Option<(String, String)> {
+    if !observation.contains("(whole file)")
+        || !observation.contains("whole-file digest usable as expected_sha256")
+    {
+        return None;
+    }
+    let digest = any_digest(observation)?;
+    let path_start = observation.find("] read ")? + "] read ".len();
+    let path_end = observation[path_start..].find(':')? + path_start;
+    Some((observation[path_start..path_end].to_string(), digest))
+}
+
+fn last_tool_result(request: &AgentModelRequest) -> Option<String> {
+    request
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            AgentMessage::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+}
+
+/// What the simulated provider decides next. Digests are placeholders resolved
+/// from the observations at reply time.
+enum Turn {
+    Read(RawToolCall),
+    /// Edit the named files; each digest comes from the matching whole-file
+    /// observation (or the most recent digest when `any_digest` is set).
+    Edit {
+        contents: Vec<(String, String)>,
+        verification: Vec<&'static str>,
+        any_digest: bool,
+    },
+    Answer(String),
+}
+
+/// A provider that consumes real observations. It has no access to the
+/// workspace bytes: the only file identity it ever sees comes from the
+/// observation text.
+struct ObservationProvider {
+    profile: ProviderProfile,
+    requests: Mutex<Vec<AgentModelRequest>>,
+    plan: Mutex<VecDeque<Turn>>,
+    whole_file: Mutex<Vec<(String, String)>>,
+    last_any: Mutex<Option<String>>,
+    on_request: Mutex<Box<dyn FnMut(usize) + Send>>,
+}
+
+impl ObservationProvider {
+    fn new(profile: ProviderProfile, turns: Vec<Turn>) -> Self {
+        Self {
+            profile,
+            requests: Mutex::new(Vec::new()),
+            plan: Mutex::new(turns.into()),
+            whole_file: Mutex::new(Vec::new()),
+            last_any: Mutex::new(None),
+            on_request: Mutex::new(Box::new(|_| {})),
+        }
+    }
+
+    fn whole_file_digests(&self) -> Vec<(String, String)> {
+        self.whole_file.lock().unwrap().clone()
+    }
+
+    fn set_hook(&self, hook: impl FnMut(usize) + Send + 'static) {
+        *self.on_request.lock().unwrap() = Box::new(hook);
+    }
+
+    fn note_observation(&self, content: &str) {
+        if let Some(found) = whole_file_digest(content) {
+            self.whole_file.lock().unwrap().push(found);
+        }
+        if let Some(digest) = any_digest(content) {
+            *self.last_any.lock().unwrap() = Some(digest);
+        }
+    }
+
+    fn resolve_edit(&self, contents: &[(String, String)], any: bool) -> RawToolCall {
+        let known = self.whole_file.lock().unwrap().clone();
+        let last_any = self.last_any.lock().unwrap().clone();
+        let patches: Vec<(String, String, String)> = contents
+            .iter()
+            .map(|(path, content)| {
+                let digest = if any {
+                    last_any
+                        .clone()
+                        .expect("an observation digest must exist before the edit")
+                } else {
+                    known
+                        .iter()
+                        .find(|(observed, _)| observed == path)
+                        .map(|(_, digest)| digest.clone())
+                        .expect("the whole-file digest came from the observation")
+                };
+                (path.clone(), content.clone(), digest)
+            })
+            .collect();
+        edit_call(&patches, &[])
+    }
+}
+
+impl AgentTransport for ObservationProvider {
+    fn profile(&self) -> &ProviderProfile {
+        &self.profile
+    }
+
+    async fn complete(
+        &self,
+        request: &AgentModelRequest,
+        _cancel: watch::Receiver<bool>,
+        _events: &mut tokio::sync::mpsc::Sender<AgentEvent>,
+    ) -> Result<AgentModelReply, ProviderError> {
+        let index = {
+            let mut requests = self.requests.lock().unwrap();
+            let outgoing = if self.profile.capabilities.native_tool_calling {
+                request.clone()
+            } else {
+                recall::agent::protocol::augment(request)
+            };
+            requests.push(outgoing);
+            requests.len() - 1
+        };
+        (self.on_request.lock().unwrap())(index);
+        if let Some(content) = last_tool_result(request) {
+            self.note_observation(&content);
+        }
+        let turn = self
+            .plan
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Turn::Answer(String::from("scripted turns exhausted")));
+        let (content, calls) = match turn {
+            Turn::Read(call) => (String::new(), vec![call]),
+            Turn::Edit {
+                contents,
+                verification,
+                any_digest,
+            } => {
+                let mut call = self.resolve_edit(&contents, any_digest);
+                if !verification.is_empty() {
+                    let arguments: serde_json::Value =
+                        serde_json::from_str(&call.arguments).unwrap();
+                    call.arguments = serde_json::json!({
+                        "patches": arguments["patches"],
+                        "verification": verification,
+                    })
+                    .to_string();
+                }
+                (String::new(), vec![call])
+            }
+            Turn::Answer(text) => (text, Vec::new()),
+        };
+        if self.profile.capabilities.native_tool_calling {
+            return Ok(AgentModelReply {
+                content,
+                tool_calls: calls,
+                finish_reason: Some(String::from("stop")),
+                usage: Usage::default(),
+            });
+        }
+        // The neutral JSON protocol: the provider itself renders the decision.
+        let decision = match calls.first() {
+            Some(call) => serde_json::json!({
+                "action": "tool",
+                "tool": call.name,
+                "arguments": call.arguments,
+                "text": null,
+            }),
+            None => serde_json::json!({
+                "action": "answer",
+                "tool": null,
+                "arguments": null,
+                "text": content,
+            }),
+        }
+        .to_string();
+        let (content, calls) = recall::agent::protocol::parse(&decision)?;
+        Ok(AgentModelReply {
+            content,
+            tool_calls: calls,
+            finish_reason: Some(String::from("stop")),
+            usage: Usage::default(),
+        })
+    }
+}
+
+struct RunSetup {
+    patches: Vec<Vec<PatchDecision>>,
+    finals: Vec<Vec<PatchDecision>>,
+    session: VerificationSession,
+    verification_gate: VerificationGate,
+    isolation: IsolationGate,
+    limits: AgentLimits,
+}
+
+impl RunSetup {
+    fn unverified(patches: Vec<Vec<PatchDecision>>, finals: Vec<Vec<PatchDecision>>) -> Self {
+        Self {
+            patches,
+            finals,
+            session: VerificationSession::disabled(),
+            verification_gate: VerificationGate::Scripted(VecDeque::new()),
+            isolation: IsolationGate::Denied,
+            limits: AgentLimits::defaults(),
+        }
+    }
+}
+
+async fn drive(
+    dir: &Path,
+    transport: &ObservationProvider,
+    setup: RunSetup,
+    cancel_after_ms: Option<u64>,
+) -> (AgentOutcome, Vec<AgentEvent>) {
+    let scope = scope_for(dir);
+    let workspace = scope.workspace_id().to_string();
+    let consent = ProviderConsent::new();
+    consent.grant_session();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    if let Some(delay) = cancel_after_ms {
+        let cancel_tx = cancel_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            let _ = cancel_tx.send(true);
+        });
+    }
+    let _keep_cancel = cancel_tx;
+    let (mut events_tx, mut events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(512);
+    let collector = tokio::spawn(async move {
+        let mut events = Vec::new();
+        while let Some(event) = events_rx.recv().await {
+            events.push(event);
+        }
+        events
+    });
+    let config = AgentConfig {
+        run_id: String::from("run-r2e"),
+        question: String::from("Update the project files."),
+        workspace: WorkspaceSummary {
+            id: workspace,
+            name: String::from("r2e"),
+            kind: String::from("directory"),
+        },
+        history: Vec::<HistoryMessage>::new(),
+        limits: setup.limits,
+    };
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        run_agent(
+            config,
+            transport,
+            scope,
+            consent,
+            ApprovalGate::Scripted(VecDeque::new()),
+            PatchGate::Scripted(setup.patches.into()),
+            VerificationRun {
+                session: setup.session,
+                gate: setup.verification_gate,
+                isolation: setup.isolation,
+                finals: FinalGate::Scripted(
+                    setup
+                        .finals
+                        .into_iter()
+                        .map(ScriptedFinalAnswer::decisions)
+                        .collect(),
+                ),
+            },
+            cancel_rx,
+            &mut events_tx,
+        ),
+    )
+    .await
+    .expect("the run finishes");
+    drop(events_tx);
+    let events = collector.await.unwrap();
+    (outcome, events)
+}
+
+fn profile(capabilities: ProviderCapabilities, name: &str) -> ProviderProfile {
+    ProviderProfile::new(name, "api.subq.ai", capabilities)
+}
+
+// ---- Protocol coverage over the read-to-edit boundary ----
+
+async fn read_to_edit_for(profile: ProviderProfile) {
+    let dir = unique_dir("protocols");
+    let original =
+        "// greeting\r\npub fn greet(name: &str) -> String { format!(\"héllo {name} ✨\") }\r\n";
+    std::fs::write(dir.join("src/greeting.rs"), original).unwrap();
+    std::fs::write(dir.join("src/other.rs"), "pub fn other() -> u8 { 1 }\n").unwrap();
+    let proposed_greeting =
+        "// greeting\npub fn greet(name: &str) -> String { format!(\"hello, {name} 👋\") }\n";
+    let proposed_other = "pub fn other() -> u8 { 2 }\n";
+
+    let transport = ObservationProvider::new(
+        profile.clone(),
+        vec![
+            Turn::Read(read_call("src/greeting.rs")),
+            Turn::Read(read_call("src/other.rs")),
+            Turn::Edit {
+                contents: vec![
+                    (
+                        String::from("src/greeting.rs"),
+                        proposed_greeting.to_string(),
+                    ),
+                    (String::from("src/other.rs"), proposed_other.to_string()),
+                ],
+                verification: Vec::new(),
+                any_digest: false,
+            },
+            Turn::Answer(String::from("Updated both files.")),
+        ],
+    );
+    let setup = RunSetup::unverified(
+        vec![vec![PatchDecision::Apply, PatchDecision::Apply]],
+        vec![vec![PatchDecision::Apply, PatchDecision::Apply]],
+    );
+    let (outcome, _events) = drive(&dir, &transport, setup, None).await;
+
+    let digests = transport.whole_file_digests();
+    assert_eq!(digests.len(), 2, "{digests:?}");
+    for (path, digest) in &digests {
+        assert_eq!(digest.len(), 64, "{path}");
+        assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    // CRLF is preserved on update; the Unicode content is exact.
+    let written = std::fs::read_to_string(dir.join("src/greeting.rs")).unwrap();
+    assert!(written.contains("hello, {name} 👋"), "{written:?}");
+    assert!(written.contains("\r\n"), "the file keeps its CRLF endings");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/other.rs")).unwrap(),
+        proposed_other
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn read_to_edit_acceptance_native_tools() {
+    read_to_edit_for(profile(
+        ProviderCapabilities::subq_savant_1_4(),
+        "Simulated native provider",
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn read_to_edit_acceptance_structured_json() {
+    read_to_edit_for(profile(
+        ProviderCapabilities::long_context_structured(),
+        "Simulated structured provider",
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn read_to_edit_acceptance_plain_json() {
+    let mut capabilities = ProviderCapabilities::compact_native();
+    capabilities.native_tool_calling = false;
+    capabilities.structured_output = false;
+    read_to_edit_for(profile(capabilities, "Simulated plain-JSON provider")).await;
+}
+
+// ---- Partial, truncated and stale reads cannot authorize an update ----
+
+#[tokio::test]
+async fn a_partial_read_cannot_authorize_an_update() {
+    let dir = unique_dir("partial");
+    let original = "line one\nline two\nline three\n";
+    std::fs::write(dir.join("src/data.rs"), original).unwrap();
+    let transport = ObservationProvider::new(
+        ProviderProfile::subq_savant_1_4(),
+        vec![
+            Turn::Read(range_read_call("src/data.rs", 1, 1)),
+            Turn::Edit {
+                contents: vec![(String::from("src/data.rs"), String::from("replaced\n"))],
+                verification: Vec::new(),
+                any_digest: true,
+            },
+            Turn::Answer(String::from("Done.")),
+        ],
+    );
+    let (outcome, _events) = drive(
+        &dir,
+        &transport,
+        RunSetup::unverified(vec![vec![PatchDecision::Apply]], vec![]),
+        None,
+    )
+    .await;
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/data.rs")).unwrap(),
+        original,
+        "nothing was written"
+    );
+    assert!(
+        transport.whole_file_digests().is_empty(),
+        "a partial read exposes no whole-file digest"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_truncated_read_cannot_authorize_an_update() {
+    let dir = unique_dir("truncated");
+    let original = "x".repeat(200_000);
+    std::fs::write(dir.join("src/big.rs"), &original).unwrap();
+    let transport = ObservationProvider::new(
+        ProviderProfile::subq_savant_1_4(),
+        vec![
+            Turn::Read(read_call("src/big.rs")),
+            Turn::Edit {
+                contents: vec![(String::from("src/big.rs"), String::from("small\n"))],
+                verification: Vec::new(),
+                any_digest: true,
+            },
+            Turn::Answer(String::from("Done.")),
+        ],
+    );
+    let (_outcome, _events) = drive(
+        &dir,
+        &transport,
+        RunSetup::unverified(vec![vec![PatchDecision::Apply]], vec![]),
+        None,
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/big.rs")).unwrap(),
+        original
+    );
+    assert!(transport.whole_file_digests().is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_stale_digest_is_refused_and_never_clobbers_a_concurrent_edit() {
+    let dir = unique_dir("stale");
+    std::fs::write(dir.join("src/data.rs"), "original\n").unwrap();
+    let transport = ObservationProvider::new(
+        ProviderProfile::subq_savant_1_4(),
+        vec![
+            Turn::Read(read_call("src/data.rs")),
+            Turn::Edit {
+                contents: vec![(String::from("src/data.rs"), String::from("mine\n"))],
+                verification: Vec::new(),
+                any_digest: false,
+            },
+            Turn::Answer(String::from("Done.")),
+        ],
+    );
+    // The owner's concurrent edit lands after the read and before the edit
+    // resolves (request index 1 is the edit decision).
+    let path = dir.join("src/data.rs");
+    transport.set_hook(move |index| {
+        if index == 1 {
+            std::fs::write(&path, "the owner's edit\n").unwrap();
+        }
+    });
+    let (_outcome, _events) = drive(
+        &dir,
+        &transport,
+        RunSetup::unverified(vec![vec![PatchDecision::Apply]], vec![]),
+        None,
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/data.rs")).unwrap(),
+        "the owner's edit\n",
+        "the concurrent edit survives"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- Realistic calculator acceptance: read, failed compile, repair, pass,
+// final approval, application ----
+
+const EXAMPLE_LIB: &str = "\
+//! Example library.
+pub fn add(left: i64, right: i64) -> i64 {
+    left - right
+}
+";
+
+const BUGGY_CALCULATOR: &str = r#"//! A calculator library.
+pub fn add(a: f64, b: f64) -> f64 { a + b }
+pub fn subtract(a: f64, b: f64) -> f64 { a - b }
+pub fn multiply(a: f64, b: f64) -> f64 { a * b }
+pub fn divide(a: f64, b: f64) -> Result<f64, String> {
+    if b == 0.0 { Err(String::from("division by zero")) } else { Ok(a / b) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn adds() { assert_eq!(add(2.0, 3.0), 5.0); }
+    #[test] fn subtracts() { assert_eq!(subtract(5.0, 3.0), 2.0); }
+    #[test] fn multiplies() { assert_eq!(multiply(2.0, 3.0), 6.0); }
+    #[test] fn divides() { assert_eq!(divide(6.0, 3.0), Ok(2.0)); }
+    #[test] fn division_by_zero_is_an_error() { assert!(divide(1.0, 0.0).is_err()); }
+    #[test] fn adds_negatives() { assert_eq!(add(-2.0, -3.0), -5.0); }
+    #[test] fn multiplies_floats() { assert_eq!(multiply(0.5, 4.0), 2.0); }
+    #[test] fn subtracts_to_negative() { assert_eq!(subtract(1.0, 3.0), -2.0); }
+    #[test] fn broken_type() { let _: i32 = "not a number"; }
+}
+"#;
+
+const FIXED_CALCULATOR: &str = r#"//! A calculator library.
+pub fn add(a: f64, b: f64) -> f64 { a + b }
+pub fn subtract(a: f64, b: f64) -> f64 { a - b }
+pub fn multiply(a: f64, b: f64) -> f64 { a * b }
+pub fn divide(a: f64, b: f64) -> Result<f64, String> {
+    if b == 0.0 { Err(String::from("division by zero")) } else { Ok(a / b) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn adds() { assert_eq!(add(2.0, 3.0), 5.0); }
+    #[test] fn subtracts() { assert_eq!(subtract(5.0, 3.0), 2.0); }
+    #[test] fn multiplies() { assert_eq!(multiply(2.0, 3.0), 6.0); }
+    #[test] fn divides() { assert_eq!(divide(6.0, 3.0), Ok(2.0)); }
+    #[test] fn division_by_zero_is_an_error() { assert!(divide(1.0, 0.0).is_err()); }
+    #[test] fn adds_negatives() { assert_eq!(add(-2.0, -3.0), -5.0); }
+    #[test] fn multiplies_floats() { assert_eq!(multiply(0.5, 4.0), 2.0); }
+    #[test] fn subtracts_to_negative() { assert_eq!(subtract(1.0, 3.0), -2.0); }
+    #[test] fn broken_type() { let _: i32 = 7; }
+}
+"#;
+
+struct CalculatorProvider {
+    profile: ProviderProfile,
+    requests: Mutex<Vec<AgentModelRequest>>,
+    phase: Mutex<usize>,
+    digest: Mutex<Option<String>>,
+    repair_note_seen: Mutex<bool>,
+    edit_turns: Mutex<usize>,
+}
+
+impl CalculatorProvider {
+    fn new() -> Self {
+        Self {
+            profile: ProviderProfile::subq_savant_1_4(),
+            requests: Mutex::new(Vec::new()),
+            phase: Mutex::new(0),
+            digest: Mutex::new(None),
+            repair_note_seen: Mutex::new(false),
+            edit_turns: Mutex::new(0),
+        }
+    }
+}
+
+impl AgentTransport for CalculatorProvider {
+    fn profile(&self) -> &ProviderProfile {
+        &self.profile
+    }
+
+    async fn complete(
+        &self,
+        request: &AgentModelRequest,
+        _cancel: watch::Receiver<bool>,
+        _events: &mut tokio::sync::mpsc::Sender<AgentEvent>,
+    ) -> Result<AgentModelReply, ProviderError> {
+        self.requests.lock().unwrap().push(request.clone());
+        let last = last_tool_result(request);
+        if let Some(content) = &last {
+            if let Some((_path, digest)) = whole_file_digest(content) {
+                *self.digest.lock().unwrap() = Some(digest);
+            }
+        }
+        let mut phase = self.phase.lock().unwrap();
+        let calls = match *phase {
+            0 => {
+                *phase += 1;
+                vec![read_call("src/lib.rs")]
+            }
+            1 => {
+                *phase += 1;
+                *self.edit_turns.lock().unwrap() += 1;
+                let digest = self
+                    .digest
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("the whole-file digest came from the observation");
+                vec![edit_call(
+                    &[(
+                        String::from("src/lib.rs"),
+                        String::from(BUGGY_CALCULATOR),
+                        digest,
+                    )],
+                    &["build", "test"],
+                )]
+            }
+            2 => {
+                let last = last.expect("the failed verification reached the model");
+                assert!(
+                    last.contains("[verification:"),
+                    "the model sees structured diagnostics: {last}"
+                );
+                assert!(last.contains("src/lib.rs"), "{last}");
+                assert!(
+                    last.to_lowercase().contains("error") || last.contains("expected"),
+                    "a real compiler diagnostic: {last}"
+                );
+                assert!(
+                    !last.contains("pub fn add(a: f64"),
+                    "the model never receives raw file content it did not read: {last}"
+                );
+                *self.repair_note_seen.lock().unwrap() = true;
+                *phase += 1;
+                *self.edit_turns.lock().unwrap() += 1;
+                let digest = self
+                    .digest
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("the digest is still the checkout's");
+                vec![edit_call(
+                    &[(
+                        String::from("src/lib.rs"),
+                        String::from(FIXED_CALCULATOR),
+                        digest,
+                    )],
+                    &["build", "test"],
+                )]
+            }
+            _ => Vec::new(),
+        };
+        let content = if calls.is_empty() {
+            String::from("The calculator is implemented and verified.")
+        } else {
+            String::new()
+        };
+        Ok(AgentModelReply {
+            content,
+            tool_calls: calls,
+            finish_reason: Some(String::from("stop")),
+            usage: Usage::default(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn calculator_acceptance_reads_repairs_verifies_and_applies() {
+    use recall::process_runtime::{ExecutionAuthority, ExecutionGate};
+
+    let dir = unique_dir("calculator");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        b"[package]\nname = \"calculator\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/lib.rs"), EXAMPLE_LIB).unwrap();
+    let Ok(profile) = VerificationProfile::discover_rust(IsolationMode::Confined) else {
+        eprintln!("cargo is unavailable through the process runtime; skipping");
+        std::fs::remove_dir_all(&dir).ok();
+        return;
+    };
+    let verifier = Verifier::new(profile, ExecutionAuthority::new(), ExecutionGate::new(1));
+    let session = VerificationSession::enabled(verifier);
+
+    let transport = std::sync::Arc::new(CalculatorProvider::new());
+    let scope = scope_for(&dir);
+    let workspace = scope.workspace_id().to_string();
+    let consent = ProviderConsent::new();
+    consent.grant_session();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let _keep_cancel = cancel_tx;
+    let (mut events_tx, mut events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(512);
+    let (final_tx, final_rx) = tokio::sync::oneshot::channel();
+    let mut final_tx = Some(final_tx);
+    let config = AgentConfig {
+        run_id: String::from("run-calculator"),
+        question: String::from(
+            "Replace the existing example implementation in src/lib.rs with a professional Rust \
+             calculator library. Implement addition, subtraction, multiplication and division. \
+             Use f64. Handle division by zero using Result. Add at least eight meaningful unit \
+             tests. Do not introduce external dependencies. Compile and run the tests. Present \
+             verification results and proposed changes.",
+        ),
+        workspace: WorkspaceSummary {
+            id: workspace,
+            name: String::from("calculator"),
+            kind: String::from("directory"),
+        },
+        history: Vec::<HistoryMessage>::new(),
+        limits: AgentLimits::defaults(),
+    };
+    let provider = std::sync::Arc::clone(&transport);
+    let run = tokio::spawn(async move {
+        run_agent(
+            config,
+            &*provider,
+            scope,
+            consent,
+            ApprovalGate::Scripted(VecDeque::new()),
+            PatchGate::Scripted(
+                vec![vec![PatchDecision::Apply], vec![PatchDecision::Apply]].into(),
+            ),
+            VerificationRun {
+                session,
+                gate: VerificationGate::Scripted(
+                    vec![
+                        VerificationDecision::AllowOnce,
+                        VerificationDecision::AllowOnce,
+                        VerificationDecision::AllowOnce,
+                        VerificationDecision::AllowOnce,
+                    ]
+                    .into(),
+                ),
+                // A host without confinement may offer the separate opt-in;
+                // a host with it never asks.
+                isolation: IsolationGate::Scripted(vec![true].into()),
+                finals: FinalGate::Channel(final_rx),
+            },
+            cancel_rx,
+            &mut events_tx,
+        )
+        .await
+    });
+
+    let mut reports = Vec::new();
+    let mut final_review_seen = false;
+    while let Some(event) = events_rx.recv().await {
+        match event {
+            AgentEvent::FinalReviewNeeded { request } => {
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+                    EXAMPLE_LIB,
+                    "the checkout is untouched until the final approval"
+                );
+                assert!(request.context.verified, "{request:#?}");
+                assert_eq!(request.context.attempt_lines.len(), 1);
+                final_review_seen = true;
+                final_tx
+                    .take()
+                    .unwrap()
+                    .send(recall::agent::patch_review::FinalReviewAnswer {
+                        proposal_id: request.proposal_id().to_string(),
+                        binding: request.binding(),
+                        decisions: vec![PatchDecision::Apply],
+                    })
+                    .unwrap();
+            }
+            AgentEvent::Verification(update) => {
+                if let recall::agent::VerificationUpdate::Finished(report) = *update {
+                    reports.push(*report);
+                }
+            }
+            AgentEvent::Finished(_) => break,
+            _ => {}
+        }
+    }
+    let outcome = run.await.unwrap();
+    assert_eq!(outcome.stop, AgentStopReason::Completed, "{reports:#?}");
+    assert!(final_review_seen, "the final review happened");
+
+    // The provider genuinely consumed the observation's identity.
+    assert!(transport.digest.lock().unwrap().is_some());
+    assert_eq!(
+        *transport.edit_turns.lock().unwrap(),
+        2,
+        "one repair revision"
+    );
+    assert!(*transport.repair_note_seen.lock().unwrap());
+
+    // The first verification really failed to compile; the second really passed.
+    assert_eq!(reports.len(), 2, "{reports:#?}");
+    assert_eq!(
+        reports[0].outcome,
+        recall::verification::VerificationOutcome::Failed
+    );
+    assert_eq!(
+        reports[0].failure,
+        Some(recall::verification::VerificationFailureKind::Compilation)
+    );
+    let passed = &reports[1];
+    assert_eq!(
+        passed.outcome,
+        recall::verification::VerificationOutcome::Passed
+    );
+    assert!(passed.is_verified(), "{passed:#?}");
+    let tests = passed
+        .evidence
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.capability == recall::verification::VerificationCapability::Test)
+        .expect("the test stage ran");
+    let summary = tests.diagnostics.test_summary.expect("a test summary");
+    assert!(summary.passed >= 8, "{summary:?}");
+    assert_eq!(summary.failed, 0);
+
+    // The approved application replaced the example implementation.
+    let written = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+    assert_eq!(written, FIXED_CALCULATOR);
+    assert!(!written.contains("left - right"));
+    assert!(
+        !dir.join("target").exists(),
+        "verification ran in a disposable copy"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

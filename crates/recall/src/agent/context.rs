@@ -76,8 +76,10 @@ evidence before making claims about the code. Prefer a search, then a bounded \
 read of the most relevant range. Do not repeat an identical call.
 
 When a change is warranted, call propose_file_edits with the complete new file \
-content. For an existing file, expected_sha256 must be the whole-file digest from \
-a prior read; for a new file it must be null. The user reviews the exact diff and \
+content. For an existing file, give expected_observation with the evidence id of an \
+earlier whole-file read (for example \"E2\"), or expected_sha256 with the complete \
+64-character whole-file digest that read observation printed. Never use an \
+abbreviated digest; for a new file both are null. The user reviews the exact diff and \
 approves each patch - you cannot write anything yourself, so never claim a change \
 was made before the review result says it was.
 
