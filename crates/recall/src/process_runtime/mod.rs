@@ -1194,7 +1194,11 @@ fn apply_unix_limits(command: &mut std::process::Command, limits: &ProcessLimits
                 set(libc::RLIMIT_AS as libc::c_int, memory, memory)?;
             }
             if let Some(processes) = limits.max_processes {
-                set(libc::RLIMIT_NPROC as libc::c_int, processes as u64, processes as u64)?;
+                set(
+                    libc::RLIMIT_NPROC as libc::c_int,
+                    processes as u64,
+                    processes as u64,
+                )?;
             }
             if let Some(bytes) = limits.max_file_bytes {
                 set(libc::RLIMIT_FSIZE as libc::c_int, bytes, bytes)?;

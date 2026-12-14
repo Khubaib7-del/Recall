@@ -14,6 +14,22 @@
 //! Model output is never an authority: a grant can only be produced by an
 //! [`ExecutionAuthority`], which host code creates from an owner decision. No
 //! type in this module can be parsed from text or built from a model reply.
+//!
+//! The decisions stay independent by construction - there is no conversion
+//! from another approval:
+//!
+//! ```compile_fail
+//! use recall::agent::consent::ApprovalDecision;
+//! use recall::process_runtime::ExecutionGrant;
+//! // A provider-sharing approval is not an execution approval.
+//! let _: ExecutionGrant = ApprovalDecision::AllowOnce;
+//! ```
+//!
+//! ```compile_fail
+//! use recall::process_runtime::ExecutionGrant;
+//! // No boolean is an authority either.
+//! let _: ExecutionGrant = true;
+//! ```
 
 use crate::sha256::sha256_hex;
 use std::collections::BTreeMap;
