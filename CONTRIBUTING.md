@@ -39,8 +39,9 @@ cargo run --locked --offline --bin recall -- demo
 ```
 
 CI runs the same commands on Windows, Ubuntu and macOS, plus a Markdown link
-check. The first build may need network access to resolve dependencies; runtime
-and the demo stay fully offline.
+check, a runner-label check, and a Windows job that rehearses the PowerShell
+installer. The first build may need network access to resolve dependencies;
+runtime and the demo stay fully offline.
 
 For documentation-only changes, verify that every relative link resolves,
 images render, and Markdown still displays correctly.

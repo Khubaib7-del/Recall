@@ -60,8 +60,28 @@ Workspace trust authorizes local inspection only. Four authorizations stay
 separate and none implies another: local project inspection (`/project
 trust`), provider content sharing (a per-run or per-session approval),
 individual file modification (a per-patch decision in the edit review) and
-process execution (not exposed; the engine's process runtime is host-only
-for now).
+process execution (the engine's process runtime, host-only; the agent has no
+shell or execution tool).
+
+### Process execution and containment
+
+The engine can run a host-selected program - never a model-selected one - in a
+disposable directory (ADR 0018, ADR 0022). Before anything starts, the request
+is checked against a typed execution approval that binds the workspace,
+snapshot, executable, arguments, working directory, environment policy,
+limits, isolation policy and operation; missing, stale, revoked or mismatched
+approvals are refused. The child is contained immediately after spawn (a Job
+Object on Windows, its own process group on Unix) and the whole tree is
+terminated on cancellation, on deadline and after a normal exit.
+
+Isolation is enforced only where the host can: Linux uses Landlock and a
+network namespace, macOS uses `sandbox-exec` write confinement and network
+denial, and Windows currently refuses a policy that requires filesystem or
+network isolation instead of running unisolated. What a host cannot enforce
+is reported in the receipt. Report any way to escape the containment (a
+surviving descendant), to run without an approval, to reuse an approval for a
+different command, workspace or snapshot, or to make an unenforced policy run
+anyway.
 
 Report any way to read outside the trusted workspace, to reach an excluded
 file, or to make a tool result enter the model context or conversation
@@ -132,12 +152,17 @@ Nothing is published yet; the first packaged preview is planned after the
 Atlas-in-chat milestone. When it exists, the same `recall` executable will be
 delivered through GitHub Releases (Windows PowerShell installer), npm
 (launcher plus per-platform binary packages) and crates.io (source build). The
-PowerShell installer accepts HTTPS sources only and verifies SHA-256 against
-the release's `SHA256SUMS` before executing anything; npm binaries arrive
-inside registry tarballs with no runtime download. Binaries are currently
-unsigned, so Windows SmartScreen and macOS Gatekeeper will warn about them.
-Report a checksum mismatch, a non-HTTPS download, an artifact with unexpected
-files, or a launcher that runs a different executable than the one installed.
+PowerShell installer accepts HTTPS sources only, verifies SHA-256 against the
+release's `SHA256SUMS`, and checks that the executable reports exactly the
+requested version before changing the destination, the previous installation
+or PATH. It records ownership in a manifest (`recall-install.json`), never
+overwrites files it does not own, and an uninstall removes only files whose
+bytes still match that manifest. npm binaries arrive inside registry tarballs
+with no runtime download. Binaries are currently unsigned, so Windows
+SmartScreen and macOS Gatekeeper will warn about them. Report a checksum
+mismatch, a non-HTTPS download, an artifact with unexpected files, a launcher
+that runs a different executable than the one installed, or an install or
+uninstall that touches a file it does not own.
 
 ## Handling secrets
 

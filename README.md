@@ -55,6 +55,7 @@ Statuses are explicit: **implemented** (in the code, tested), **experimental** (
 | Workspace management | Implemented | Workspace home, in-session project switching, folder picker, recent projects, account screen, Files explorer |
 | Live model evidence | Experimental | Needs your own `SUBQ_API_KEY`; no live receipt is published |
 | Compiler- and test-verified edits | Planned | The reviewed write path exists; running the project's checks on the result is the next milestone |
+| Contained verification processes | Implemented (engine) | Process-tree containment, hard limits, typed execution approvals and isolation policy (ADR 0022); not yet wired into the agent loop |
 | Sandboxing, Atlas graph memory, skills, MCP, routing, desktop | Planned | See the [roadmap](docs/ROADMAP.md) |
 
 ## Installation
@@ -215,7 +216,7 @@ How it is built today:
 
 - **Implemented** - terminal workspace, workspace home and switching, SQLite session history, SubQ chat adapter with streaming and cancellation, credential handling, the offline evidence pipeline, read-only project tools, the provider-neutral agent runtime, owner-reviewed edit proposals with bound approval and rollback.
 - **Experimental** - live provider use (needs a key; unverified in public evidence), the bounded edit loop on in-memory fixtures, the scripted three-arm comparison, live model-driven project answers.
-- **Available from source** — `recall atlas` inspects Rust symbols and relationships offline. The host can run trusted verification programs separately from chat.
+- **Available from source** — `recall atlas` inspects Rust symbols and relationships offline. The host can run trusted verification programs separately from chat, now with process-tree containment, hard resource limits and typed execution approvals; filesystem/network isolation is enforced on Linux and macOS and refused on Windows (ADR 0022).
 - **Planned** — agent-driven verification, sandboxed workers, Atlas queries in chat, persistent graph memory, skills and MCP, model routing and the desktop client.
 
 The [roadmap](docs/ROADMAP.md) targets Atlas chat for PR #35. The first

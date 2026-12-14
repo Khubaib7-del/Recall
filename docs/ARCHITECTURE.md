@@ -212,19 +212,41 @@ is deliberately disconnected from the model, tools, CLI and TUI.
 - **Disposable working directory** - `DisposableDir` is a fresh tree removed
   on drop; a child never runs in the user's checkout.
 - **Bounded concurrent capture** - stdout and stderr are drained by separate
-  reader threads with per-stream byte caps, totals and digests.
+  reader threads with per-stream byte caps, totals and digests. A stream that
+  does not reach EOF within the drain grace is marked incomplete, and
+  incomplete output can never claim success.
 - **Timeouts and cancellation** - a deadline and a `Cancellation` token stop
-  and reap the child; the outcome is a structured status and exit kind.
+  the run; the outcome is a structured status and exit kind.
+- **Process-tree containment** - the child is attached to a containment backend
+  before anything else touches it: a Job Object on Windows (kill-on-close, so
+  no orphans even if Recall dies) or its own process group on Unix. The tree is
+  terminated after a stop *and* after a normal exit, and the cleanup outcome is
+  recorded honestly (survivors possible/observed, incomplete).
+- **Hard limits** - process count, memory and CPU time are enforced by the job
+  object (Windows) or `setrlimit` (Unix) when configured; what a host cannot
+  enforce is reported as unavailable, never silently dropped.
+- **Isolation policy** - filesystem confinement and network denial are
+  requested explicitly (`IsolationPolicy`) and enforced where the host can
+  (Landlock and a network namespace on Linux, `sandbox-exec` on macOS) or
+  refused with a typed `Unsupported` error (Windows today). A confined child
+  gets `HOME`/`TEMP` redirected into its workspace.
+- **Execution approval** - `ExecutionRequest` binds workspace, snapshot,
+  executable, arguments, working directory, environment policy, limits,
+  isolation policy and operation; `ExecutionGrant`s come only from an
+  `ExecutionAuthority` (allow once, allow session, revocable by epoch) and
+  `run_authorized` refuses anything missing, stale, revoked or mismatched.
 - **Redacted receipts** - operation id, program name, argument count, exit,
-  duration and stream sizes/digests; no argument value, path or output text.
+  duration, stream sizes/digests, cleanup, enforcement, isolation digest,
+  approval identity and request binding; no argument value, path or output
+  text.
 - **Integration boundary** - the verify step of the edit workflow stages the
   approved bytes, runs a registered program over the disposable tree and
   attaches the receipt to the proposal as evidence (evidence is not approval).
 
-Known limits: descendants are not contained (only the direct child is
-killed), and there is no filesystem or network isolation - the disposable
-directory is organization, not a sandbox. Only trusted programs may run until
-the containment gate exists.
+Known limits (ADR 0022): Windows has no filesystem or network isolation yet;
+Unix group-scoped containment does not stop a daemon that leaves the process
+group; macOS confines writes and network but not reads. The capability matrix
+is reported per host and a required guarantee that is unavailable is refused.
 
 ## Workspace management
 
