@@ -381,7 +381,9 @@ fn derive_task_outcome(
             if applied == 0 {
                 // A proposal that was only reviewed (or rejected) is never an
                 // applied implementation.
-                if last_verification.is_some_and(|outcome| !outcome.is_verified()) {
+                if last_verification.is_some_and(|outcome| {
+                    !outcome.is_verified() && outcome != VerificationOutcome::NotRequested
+                }) {
                     return TaskOutcome::VerificationFailed;
                 }
                 return TaskOutcome::Blocked;
@@ -1794,6 +1796,18 @@ async fn handle_edit_candidate(
             };
         }
         revision_warnings = guard.warnings;
+        // A revision that repeats an earlier candidate is stopped before any
+        // review or verification of it.
+        if let Some(stop) = repair.precheck(&proposal) {
+            emit(
+                events,
+                AgentEvent::Verification(Box::new(VerificationUpdate::RepairStopped {
+                    reason: stop.label(),
+                })),
+            )
+            .await;
+            return EditStep::Stop(repair_stop_reason(stop));
+        }
     }
 
     // 1. Initial candidate selection: which patches should be verified.

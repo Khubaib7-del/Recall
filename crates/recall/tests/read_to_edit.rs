@@ -314,9 +314,9 @@ impl RunSetup {
     }
 }
 
-async fn drive(
+async fn drive<T: AgentTransport>(
     dir: &Path,
-    transport: &ObservationProvider,
+    transport: &T,
     setup: RunSetup,
     cancel_after_ms: Option<u64>,
 ) -> (AgentOutcome, Vec<AgentEvent>) {
@@ -907,6 +907,285 @@ async fn calculator_acceptance_reads_repairs_verifies_and_applies() {
     assert!(
         !dir.join("target").exists(),
         "verification ran in a disposable copy"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- Repair stops and a changed final selection ----
+
+/// Proposes a fixed sequence of file contents for src/lib.rs after one read.
+struct RepairProvider {
+    profile: ProviderProfile,
+    proposals: Mutex<VecDeque<String>>,
+    phase: Mutex<usize>,
+    digest: Mutex<Option<String>>,
+    cancel_on_repair: bool,
+}
+
+impl RepairProvider {
+    fn new(proposals: Vec<&str>, cancel_on_repair: bool) -> Self {
+        Self {
+            profile: ProviderProfile::subq_savant_1_4(),
+            proposals: Mutex::new(proposals.into_iter().map(str::to_string).collect()),
+            phase: Mutex::new(0),
+            digest: Mutex::new(None),
+            cancel_on_repair,
+        }
+    }
+}
+
+impl AgentTransport for RepairProvider {
+    fn profile(&self) -> &ProviderProfile {
+        &self.profile
+    }
+
+    async fn complete(
+        &self,
+        request: &AgentModelRequest,
+        _cancel: watch::Receiver<bool>,
+        _events: &mut tokio::sync::mpsc::Sender<AgentEvent>,
+    ) -> Result<AgentModelReply, ProviderError> {
+        if let Some(content) = last_tool_result(request) {
+            if let Some((_path, digest)) = whole_file_digest(&content) {
+                *self.digest.lock().unwrap() = Some(digest);
+            }
+        }
+        let mut phase = self.phase.lock().unwrap();
+        let calls = if *phase == 0 {
+            *phase += 1;
+            vec![read_call("src/lib.rs")]
+        } else {
+            let index = *phase - 1;
+            let next = self.proposals.lock().unwrap().get(index).cloned();
+            match next {
+                Some(content) => {
+                    *phase += 1;
+                    if self.cancel_on_repair && index > 0 {
+                        return Err(ProviderError::Cancelled);
+                    }
+                    let digest = self
+                        .digest
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .expect("a whole-file digest from the observation");
+                    vec![edit_call(
+                        &[(String::from("src/lib.rs"), content, digest)],
+                        &["build"],
+                    )]
+                }
+                None => Vec::new(),
+            }
+        };
+        let content = if calls.is_empty() {
+            String::from("The repair stopped.")
+        } else {
+            String::new()
+        };
+        Ok(AgentModelReply {
+            content,
+            tool_calls: calls,
+            finish_reason: Some(String::from("stop")),
+            usage: Usage::default(),
+        })
+    }
+}
+
+fn rust_project(dir: &Path, source: &str) {
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        b"[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/lib.rs"), source).unwrap();
+}
+
+fn repair_setup(gate_answers: Vec<VerificationDecision>, max_revisions: usize) -> RunSetup {
+    use recall::process_runtime::{ExecutionAuthority, ExecutionGate};
+    let Ok(profile) = VerificationProfile::discover_rust(IsolationMode::TrustedHost) else {
+        panic!("cargo is unavailable through the process runtime");
+    };
+    let verifier = Verifier::new(profile, ExecutionAuthority::new(), ExecutionGate::new(1));
+    RunSetup {
+        patches: vec![vec![PatchDecision::Apply], vec![PatchDecision::Apply]],
+        finals: Vec::new(),
+        session: VerificationSession::enabled(verifier),
+        verification_gate: VerificationGate::Scripted(gate_answers.into()),
+        isolation: IsolationGate::Denied,
+        limits: AgentLimits {
+            repair: recall::agent::repair::RepairLimits {
+                max_revisions,
+                ..recall::agent::repair::RepairLimits::defaults()
+            },
+            ..AgentLimits::defaults()
+        },
+    }
+}
+
+#[tokio::test]
+async fn repair_budget_exhaustion_stops_the_run_without_writing() {
+    let dir = unique_dir("repair-budget");
+    let original = "pub fn value() -> u8 { 1 }\n";
+    rust_project(&dir, original);
+    let transport = RepairProvider::new(
+        vec![
+            "pub fn value() -> u8 { \"not a number\" }\n",
+            "pub fn value() -> u8 { true }\n",
+        ],
+        false,
+    );
+    let setup = repair_setup(
+        vec![
+            VerificationDecision::AllowOnce,
+            VerificationDecision::AllowOnce,
+        ],
+        1,
+    );
+    let (outcome, _events) = drive(&dir, &transport, setup, None).await;
+    assert!(
+        matches!(outcome.stop, AgentStopReason::BudgetExhausted(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+        original
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn an_identical_revision_stops_repair() {
+    let dir = unique_dir("repair-identical");
+    let original = "pub fn value() -> u8 { 1 }\n";
+    rust_project(&dir, original);
+    let broken = "pub fn value() -> u8 { \"not a number\" }\n";
+    let transport = RepairProvider::new(vec![broken, broken], false);
+    let setup = repair_setup(
+        vec![
+            VerificationDecision::AllowOnce,
+            VerificationDecision::AllowOnce,
+        ],
+        2,
+    );
+    let (outcome, _events) = drive(&dir, &transport, setup, None).await;
+    assert!(
+        matches!(outcome.stop, AgentStopReason::NoProgress(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+        original
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn cancelling_during_repair_writes_nothing() {
+    let dir = unique_dir("repair-cancel");
+    let original = "pub fn value() -> u8 { 1 }\n";
+    rust_project(&dir, original);
+    let transport = RepairProvider::new(
+        vec![
+            "pub fn value() -> u8 { \"not a number\" }\n",
+            "pub fn value() -> u8 { 2 }\n",
+        ],
+        true,
+    );
+    let setup = repair_setup(vec![VerificationDecision::AllowOnce], 2);
+    let (outcome, _events) = drive(&dir, &transport, setup, None).await;
+    assert_eq!(outcome.stop, AgentStopReason::Cancelled);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+        original
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_changed_final_selection_is_reverified_before_writing() {
+    use recall::process_runtime::{ExecutionAuthority, ExecutionGate};
+
+    let dir = unique_dir("final-subset");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        b"[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn one() -> u8 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert!(super::one() >= 1); } }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/other.rs"), "pub fn two() -> u8 { 2 }\n").unwrap();
+    let Ok(profile) = VerificationProfile::discover_rust(IsolationMode::TrustedHost) else {
+        eprintln!("cargo is unavailable through the process runtime; skipping");
+        std::fs::remove_dir_all(&dir).ok();
+        return;
+    };
+    let verifier = Verifier::new(profile, ExecutionAuthority::new(), ExecutionGate::new(1));
+    let transport = ObservationProvider::new(
+        ProviderProfile::subq_savant_1_4(),
+        vec![
+            Turn::Read(read_call("src/lib.rs")),
+            Turn::Read(read_call("src/other.rs")),
+            Turn::Edit {
+                contents: vec![
+                    (
+                        String::from("src/lib.rs"),
+                        String::from("pub fn one() -> u8 { 11 }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert!(super::one() >= 1); } }\n"),
+                    ),
+                    (String::from("src/other.rs"), String::from("pub fn two() -> u8 { 22 }\n")),
+                ],
+                verification: vec!["build", "test"],
+                any_digest: false,
+            },
+            Turn::Answer(String::from("Updated the selected file.")),
+        ],
+    );
+    let setup = RunSetup {
+        patches: vec![vec![PatchDecision::Apply, PatchDecision::Apply]],
+        // The first final answer narrows the subset; the second approves it.
+        finals: vec![
+            vec![PatchDecision::Apply, PatchDecision::Reject],
+            vec![PatchDecision::Apply, PatchDecision::Reject],
+        ],
+        session: VerificationSession::enabled(verifier),
+        verification_gate: VerificationGate::Scripted(
+            vec![
+                VerificationDecision::AllowOnce,
+                VerificationDecision::AllowOnce,
+                VerificationDecision::AllowOnce,
+                VerificationDecision::AllowOnce,
+            ]
+            .into(),
+        ),
+        isolation: IsolationGate::Denied,
+        limits: AgentLimits::defaults(),
+    };
+    let (outcome, events) = drive(&dir, &transport, setup, None).await;
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    let mut bindings = Vec::new();
+    for event in &events {
+        if let AgentEvent::Verification(update) = event {
+            if let recall::agent::VerificationUpdate::Finished(report) = &**update {
+                if let Some(evidence) = &report.evidence {
+                    bindings.push(evidence.inputs.patch_binding.clone());
+                }
+            }
+        }
+    }
+    assert_eq!(bindings.len(), 2, "the changed subset was verified again");
+    assert_ne!(
+        bindings[0], bindings[1],
+        "different bytes, different evidence"
+    );
+    assert!(std::fs::read_to_string(dir.join("src/lib.rs"))
+        .unwrap()
+        .contains("11"));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/other.rs")).unwrap(),
+        "pub fn two() -> u8 { 2 }\n",
+        "the rejected patch was never written"
     );
     std::fs::remove_dir_all(&dir).ok();
 }

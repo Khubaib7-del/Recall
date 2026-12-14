@@ -327,15 +327,6 @@ impl Harness {
         patches: Vec<Vec<PatchDecision>>,
         limits: AgentLimits,
     ) -> (AgentOutcome, Vec<AgentEvent>) {
-        let (mut events_tx, mut events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(2048);
-        let collector = tokio::spawn(async move {
-            let mut events = Vec::new();
-            while let Some(event) = events_rx.recv().await {
-                events.push(event);
-            }
-            events
-        });
-        let config = self.config(limits);
         // Each candidate review is followed by a final approval with the same
         // decisions: the tests exercise the two-stage flow, and a test that
         // wants a different final answer uses its own harness.
@@ -349,6 +340,28 @@ impl Harness {
             isolation: crate::verification::IsolationGate::Denied,
             finals: FinalGate::Scripted(finals),
         };
+        self.run_with_verification(transport, consent, approvals, patches, verification, limits)
+            .await
+    }
+
+    async fn run_with_verification(
+        &self,
+        transport: &ScriptedTransport,
+        consent: ProviderConsent,
+        approvals: Vec<ApprovalDecision>,
+        patches: Vec<Vec<PatchDecision>>,
+        verification: VerificationRun,
+        limits: AgentLimits,
+    ) -> (AgentOutcome, Vec<AgentEvent>) {
+        let (mut events_tx, mut events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(2048);
+        let collector = tokio::spawn(async move {
+            let mut events = Vec::new();
+            while let Some(event) = events_rx.recv().await {
+                events.push(event);
+            }
+            events
+        });
+        let config = self.config(limits);
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(60),
             run_agent(
@@ -1737,6 +1750,134 @@ mod tests {
         "a failed verification never authorizes a write"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- Final write approval and repair stops (PR #32) ----
+
+/// Answering the first review is not enough: the post-verification approval is
+/// a separate decision, and rejecting it leaves the checkout unchanged.
+#[tokio::test]
+async fn a_rejected_final_approval_writes_nothing() {
+    let harness = Harness::new("final-rejected");
+    let target = harness.dir.join("notes.md");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![edit_call("notes.md", "content\n", None)]),
+        ScriptedReply::Answer(String::from("The owner declined the final write.")),
+    ]);
+    let verification = VerificationRun {
+        session: VerificationSession::disabled(),
+        gate: VerificationGate::Scripted(VecDeque::new()),
+        isolation: crate::verification::IsolationGate::Denied,
+        finals: FinalGate::Scripted(
+            vec![ScriptedFinalAnswer::decisions(vec![PatchDecision::Reject])].into(),
+        ),
+    };
+    let (outcome, _events) = harness
+        .run_with_verification(
+            &transport,
+            session_consent(),
+            Vec::new(),
+            vec![vec![PatchDecision::Apply]],
+            verification,
+            limits(),
+        )
+        .await;
+    assert!(!target.exists(), "nothing was written");
+    assert_eq!(outcome.task, TaskOutcome::Blocked);
+}
+
+/// A final answer bound to different bytes than the ones shown is refused.
+#[tokio::test]
+async fn an_unbound_final_approval_writes_nothing() {
+    let harness = Harness::new("final-unbound");
+    let target = harness.dir.join("notes.md");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![edit_call("notes.md", "content\n", None)]),
+        ScriptedReply::Answer(String::from("Nothing was applied.")),
+    ]);
+    let verification = VerificationRun {
+        session: VerificationSession::disabled(),
+        gate: VerificationGate::Scripted(VecDeque::new()),
+        isolation: crate::verification::IsolationGate::Denied,
+        finals: FinalGate::Scripted(
+            vec![ScriptedFinalAnswer::unbound(vec![PatchDecision::Apply])].into(),
+        ),
+    };
+    let (outcome, _events) = harness
+        .run_with_verification(
+            &transport,
+            session_consent(),
+            Vec::new(),
+            vec![vec![PatchDecision::Apply]],
+            verification,
+            limits(),
+        )
+        .await;
+    assert!(!target.exists(), "an unbound approval cannot write");
+    assert_eq!(outcome.task, TaskOutcome::Blocked);
+}
+
+/// A denied execution is a refusal: no repair is ever requested for it.
+#[tokio::test]
+async fn a_denied_verification_is_never_repaired() {
+    use crate::process_runtime::{ExecutionAuthority, ExecutionGate};
+    use crate::verification::{
+        IsolationMode, VerificationDecision, VerificationGate, VerificationProfile,
+        VerificationSession, Verifier,
+    };
+
+    let harness = Harness::new("verify-denied");
+    std::fs::write(
+        harness.dir.join("Cargo.toml"),
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let original = std::fs::read(harness.dir.join("src/session_store.rs")).unwrap();
+    let digest = crate::sha256::sha256_hex(&original);
+    let transport =
+        ScriptedTransport::native(vec![ScriptedReply::Calls(vec![verified_edit_call(
+            "src/session_store.rs",
+            "// changed\npub fn save() {}\n",
+            Some(&digest),
+            &["build"],
+        )])]);
+    let Ok(profile) = VerificationProfile::discover_rust(IsolationMode::TrustedHost) else {
+        eprintln!("cargo is unavailable through the process runtime; skipping");
+        return;
+    };
+    let verifier = Verifier::new(profile, ExecutionAuthority::new(), ExecutionGate::new(1));
+    let verification = VerificationRun {
+        session: VerificationSession::enabled(verifier),
+        gate: VerificationGate::Scripted(vec![VerificationDecision::Deny].into()),
+        isolation: crate::verification::IsolationGate::Denied,
+        finals: FinalGate::Scripted(VecDeque::new()),
+    };
+    let (outcome, events) = harness
+        .run_with_verification(
+            &transport,
+            session_consent(),
+            Vec::new(),
+            vec![vec![PatchDecision::Apply]],
+            verification,
+            limits(),
+        )
+        .await;
+    assert_eq!(
+        std::fs::read(harness.dir.join("src/session_store.rs")).unwrap(),
+        original,
+        "nothing was written"
+    );
+    assert!(
+        matches!(outcome.stop, AgentStopReason::NoProgress(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        events.iter().all(|event| !matches!(
+            event,
+            AgentEvent::Verification(update) if matches!(**update, VerificationUpdate::Repairing { .. })
+        )),
+        "a refusal never becomes another execution request"
+    );
 }
 
 // ---- Read-to-edit information boundary (PR #32) ----

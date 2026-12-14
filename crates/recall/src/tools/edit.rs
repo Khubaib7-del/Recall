@@ -216,6 +216,21 @@ impl EditProposal {
         }
         text
     }
+
+    /// Content identity independent of the proposal id: re-proposing the same
+    /// bytes is recognizable even though its proposal id is new.
+    pub fn content_binding(&self) -> String {
+        let mut text = format!("workspace={}", self.workspace_id);
+        for patch in &self.patches {
+            text.push_str(&format!(
+                " | {} base={} new={}",
+                patch.path,
+                patch.base_digest.as_deref().unwrap_or("-"),
+                patch.new_digest
+            ));
+        }
+        text
+    }
 }
 
 /// Combined edit result carried by a tool outcome.

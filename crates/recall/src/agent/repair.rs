@@ -223,6 +223,7 @@ pub struct RepairCoordinator {
     spent: RepairCost,
     attempts: Vec<RepairAttempt>,
     seen_proposals: HashSet<String>,
+    last_proposal: Option<String>,
     last_failure_digest: Option<String>,
 }
 
@@ -234,6 +235,7 @@ impl RepairCoordinator {
             spent: RepairCost::default(),
             attempts: Vec::new(),
             seen_proposals: HashSet::new(),
+            last_proposal: None,
             last_failure_digest: None,
         }
     }
@@ -317,6 +319,22 @@ impl RepairCoordinator {
             )
     }
 
+    /// Whether a revised proposal repeats something already tried, checked
+    /// before any review or verification of it.
+    pub fn precheck(&self, proposal: &EditProposal) -> Option<RepairStop> {
+        if !self.limits.is_enabled() {
+            return None;
+        }
+        let binding = proposal.content_binding();
+        if self.last_proposal.as_deref() == Some(binding.as_str()) {
+            return Some(RepairStop::IdenticalProposal);
+        }
+        if self.seen_proposals.contains(&binding) {
+            return Some(RepairStop::Cycle);
+        }
+        None
+    }
+
     /// Decide after a verification result. On `Repair`, the attempt is
     /// recorded with a new identity and the failed candidate's evidence is
     /// superseded.
@@ -345,13 +363,12 @@ impl RepairCoordinator {
         if self.attempts.len() >= self.limits.max_revisions {
             return RepairDecision::Stop(RepairStop::RevisionsExhausted);
         }
-        let binding = proposal.binding();
+        let binding = proposal.content_binding();
+        if self.last_proposal.as_deref() == Some(binding.as_str()) {
+            return RepairDecision::Stop(RepairStop::IdenticalProposal);
+        }
         if self.seen_proposals.contains(&binding) {
-            return RepairDecision::Stop(if self.attempts.is_empty() {
-                RepairStop::IdenticalProposal
-            } else {
-                RepairStop::Cycle
-            });
+            return RepairDecision::Stop(RepairStop::Cycle);
         }
         let digest = sha256_hex(diagnostics.as_bytes());
         if self.last_failure_digest.as_deref() == Some(digest.as_str()) {
@@ -379,7 +396,8 @@ impl RepairCoordinator {
                 })
                 .unwrap_or_default(),
         });
-        self.seen_proposals.insert(binding);
+        self.seen_proposals.insert(binding.clone());
+        self.last_proposal = Some(binding);
         self.last_failure_digest = Some(digest);
         RepairDecision::Repair {
             revision,
@@ -692,7 +710,7 @@ mod tests {
         // Identical proposal again: no progress.
         assert_eq!(
             repair.after_verification(&first, &failed_report("two"), "two"),
-            RepairDecision::Stop(RepairStop::Cycle)
+            RepairDecision::Stop(RepairStop::IdenticalProposal)
         );
         assert_eq!(
             repair.after_verification(&second, &failed_report("three"), "three"),
