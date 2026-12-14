@@ -345,6 +345,13 @@ fn cancellation_stops_a_running_child() {
     assert_eq!(outcome.status, ProcessStatus::Cancelled);
     assert_eq!(outcome.exit, ExitKind::Cancelled);
     assert!(started.elapsed() < Duration::from_secs(20));
+    // Measured: cancellation is polled every 10 ms, so the run ends shortly
+    // after the request, not at the 30 s sleep.
+    assert!(
+        outcome.receipt.duration_ms < 5_000,
+        "cancelled after {} ms",
+        outcome.receipt.duration_ms
+    );
 }
 
 #[test]
@@ -595,6 +602,8 @@ fn the_receipt_reports_containment_and_accounting() {
     assert!(!outcome.receipt.cleanup.incomplete);
     assert!(outcome.receipt.enforcement.process_tree.is_enforced());
     if cfg!(windows) {
+        // The job reports zero live processes after cleanup.
+        assert_eq!(outcome.receipt.cleanup.survivors_observed, Some(0));
         assert!(
             outcome.receipt.accounting.total_processes.unwrap_or(0) >= 2,
             "the job counted the child and its grandchild: {:?}",
