@@ -43,6 +43,10 @@ const USAGE: &str =
                               search project text (offline)
   atlas stats|symbols [query]|inspect <symbol>|dependencies <symbol>|references <symbol>|duplicates [--root DIR]
                               inspect the source graph (offline, read-only)
+  longcontext [--project DIR] [--question TEXT] [--symbol NAME] [--expect TEXT]
+              [--full-budget BYTES] [--live] [--show-packet] [--json]
+                              measure graph evidence and full-context reasoning
+                              (offline by default; --live needs SUBQ_API_KEY)
   support                     print the platform support matrix";
 
 fn main() -> ExitCode {
@@ -70,6 +74,7 @@ fn main() -> ExitCode {
         Some("journal") => journal_demo(),
         Some("project") => project(&args[1..]),
         Some("atlas") => atlas(&args[1..]),
+        Some("longcontext") => longcontext(&args[1..]),
         Some("support") => support(),
         Some("--version") | Some("-V") => {
             println!("recall {}", env!("CARGO_PKG_VERSION"));
@@ -525,6 +530,110 @@ fn atlas(args: &[String]) -> ExitCode {
 fn demo() -> ExitCode {
     println!("{}", recall::demo::render_report());
     ExitCode::SUCCESS
+}
+
+/// Long-context demonstration: graph evidence, an explicitly accounted
+/// full-context packet and (owner-run) one live measurement.
+fn longcontext(args: &[String]) -> ExitCode {
+    use recall::longcontext::{self, LongContextOptions};
+    let current = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let mut options = LongContextOptions::new(current);
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--project" => match args.get(index + 1) {
+                Some(value) => {
+                    options.project_dir = std::path::PathBuf::from(value);
+                    index += 2;
+                }
+                None => {
+                    eprintln!("--project needs a directory");
+                    return ExitCode::from(2);
+                }
+            },
+            "--question" => match args.get(index + 1) {
+                Some(value) => {
+                    options.question = value.clone();
+                    index += 2;
+                }
+                None => {
+                    eprintln!("--question needs text");
+                    return ExitCode::from(2);
+                }
+            },
+            "--symbol" => match args.get(index + 1) {
+                Some(value) => {
+                    options.symbol = Some(value.clone());
+                    index += 2;
+                }
+                None => {
+                    eprintln!("--symbol needs a name");
+                    return ExitCode::from(2);
+                }
+            },
+            "--expect" => match args.get(index + 1) {
+                Some(value) => {
+                    options.expect.push(value.clone());
+                    index += 2;
+                }
+                None => {
+                    eprintln!("--expect needs text");
+                    return ExitCode::from(2);
+                }
+            },
+            "--full-budget" => match args.get(index + 1).map(|value| value.parse::<u64>()) {
+                Some(Ok(value)) if value > 0 => {
+                    options.full_budget = value;
+                    index += 2;
+                }
+                _ => {
+                    eprintln!("--full-budget needs a positive byte count");
+                    return ExitCode::from(2);
+                }
+            },
+            "--live" => {
+                options.live = true;
+                index += 1;
+            }
+            "--show-packet" => {
+                options.show_packet = true;
+                index += 1;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            other => {
+                eprintln!("longcontext: unknown option {other:?}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    match longcontext::run(&options) {
+        Ok(report) => {
+            let runs = std::path::PathBuf::from("runs");
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis())
+                .unwrap_or(0);
+            let record = runs.join(format!("longcontext-{stamp}.json"));
+            if std::fs::create_dir_all(&runs).is_ok() {
+                let _ = std::fs::write(&record, longcontext::record_json(&report));
+            }
+            if json {
+                println!("{}", longcontext::record_json(&report));
+            } else {
+                println!("{}", longcontext::render(&report, options.show_packet));
+                println!("record: {}", record.display());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("longcontext: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn support() -> ExitCode {
