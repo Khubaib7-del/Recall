@@ -660,6 +660,7 @@ mod tests {
             snapshot_files: 1,
             snapshot_bytes: 1,
             duration_ms: 1,
+            approval_ms: 0,
             cleanup: None,
             isolation: crate::process_runtime::isolation_capabilities(),
             toolchain: String::new(),

@@ -916,12 +916,35 @@ async fn calculator_acceptance_reads_repairs_verifies_and_applies() {
     assert_eq!(summary.failed, 0);
 
     // The approved application replaced the example implementation.
-    let written = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+    let written_bytes = std::fs::read(dir.join("src/lib.rs")).unwrap();
+    let written = String::from_utf8(written_bytes.clone()).unwrap();
     assert_eq!(written, FIXED_CALCULATOR);
     assert!(!written.contains("left - right"));
+    assert_eq!(
+        recall::sha256::sha256_hex(&written_bytes),
+        recall::sha256::sha256_hex(FIXED_CALCULATOR.as_bytes()),
+        "the applied bytes are exactly the verified ones"
+    );
     assert!(
         !dir.join("target").exists(),
         "verification ran in a disposable copy"
+    );
+    // Independent rerun: the resulting project's own tests, outside the engine.
+    let rerun = std::process::Command::new("cargo")
+        .args(["test", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .expect("cargo runs");
+    assert!(
+        rerun.status.success(),
+        "the applied project fails its own tests:\n{}\n{}",
+        String::from_utf8_lossy(&rerun.stdout),
+        String::from_utf8_lossy(&rerun.stderr)
+    );
+    let summary = String::from_utf8_lossy(&rerun.stdout);
+    assert!(
+        summary.contains("9 passed") || summary.contains("9 passed; 0 failed"),
+        "all nine tests ran: {summary}"
     );
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1515,6 +1538,8 @@ struct RepairBudgetRun {
     /// Edit calls the engine actually executed.
     edits_executed: usize,
     written: String,
+    /// The resulting project's own test run, when requested: (success, output).
+    rerun: Option<(bool, String)>,
 }
 
 fn reports_of(events: &[AgentEvent]) -> Vec<recall::verification::VerificationReport> {
@@ -1550,6 +1575,14 @@ async fn run_repair_budget_case(
     proposals: Vec<(&str, Vec<&'static str>)>,
     repair: recall::agent::repair::RepairLimits,
 ) -> RepairBudgetRun {
+    run_repair_budget_case_inner(proposals, repair, false).await
+}
+
+async fn run_repair_budget_case_inner(
+    proposals: Vec<(&str, Vec<&'static str>)>,
+    repair: recall::agent::repair::RepairLimits,
+    rerun: bool,
+) -> RepairBudgetRun {
     use recall::process_runtime::{ExecutionAuthority, ExecutionGate};
 
     let dir = unique_dir("repair-accounting");
@@ -1575,6 +1608,24 @@ async fn run_repair_budget_case(
     };
     let (outcome, events) = drive(&dir, &transport, setup, None).await;
     let written = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+    // Independent rerun of the resulting project, outside the engine.
+    let rerun = if rerun && outcome.stop == AgentStopReason::Completed {
+        let output = std::process::Command::new("cargo")
+            .args(["test", "--offline"])
+            .current_dir(&dir)
+            .output()
+            .expect("cargo runs");
+        Some((
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        ))
+    } else {
+        None
+    };
     std::fs::remove_dir_all(&dir).ok();
     let edits_executed = outcome
         .observations
@@ -1587,7 +1638,48 @@ async fn run_repair_budget_case(
         edit_turns: transport.edit_turns(),
         edits_executed,
         written,
+        rerun,
     }
+}
+
+/// The separate acceptance scenario: the code compiles, a real unit-test
+/// assertion fails, the structured diagnostic drives one bounded revision,
+/// the revised candidate is re-verified, approved and applied - and the
+/// resulting project passes its own tests independently.
+#[tokio::test]
+async fn a_failing_unit_test_is_diagnosed_repaired_and_rerun() {
+    let run = run_repair_budget_case_inner(
+        vec![
+            (FAILING_TEST_LIB, vec!["build", "test"]),
+            (PASSING_TEST_LIB, vec!["build", "test"]),
+        ],
+        recall::agent::repair::RepairLimits::defaults(),
+        true,
+    )
+    .await;
+    assert_eq!(
+        run.outcome.stop,
+        AgentStopReason::Completed,
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.written, PASSING_TEST_LIB);
+    assert_eq!(run.reports.len(), 2, "the revision was verified again");
+    assert_eq!(
+        run.reports[0].failure,
+        Some(recall::verification::VerificationFailureKind::Test),
+        "a failing assertion is a test failure, not a compile error"
+    );
+    assert_eq!(
+        run.reports[1].outcome,
+        recall::verification::VerificationOutcome::Passed
+    );
+    let (success, output) = run.rerun.expect("the applied project was rerun");
+    assert!(
+        success,
+        "the applied project fails its own tests:\n{output}"
+    );
+    assert!(output.contains("1 passed"), "{output}");
 }
 
 #[tokio::test]
