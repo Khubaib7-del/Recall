@@ -3,6 +3,17 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-15 · PR #34: safe composition, honest outcomes, measured waiting and recovery checkpoints
+
+- **Live recording findings, fixed first:**
+  - *Split paste submitted its first line.* Windows terminals deliver Win+V as characters plus Enter. On Windows the composer now starts in safe multiline mode (Enter adds a line), `Ctrl+E` still toggles the single-line binding, and `Ctrl+S`/`Ctrl+Enter` send in either mode independent of Alt+Enter. A clickable `[ Send ]` control sits on the composer border, drawn from the same rectangle the mouse handler hit-tests. A one-line rule keeps pasted `/`-blocks from running as commands, and the sharing approval now starts unarmed like review and verification, so a pasted key stream cannot decide it. README and hints were corrected.
+  - *A run that only read files said "task completed".* Closing turns are now classified by finish reason: `length` gets a bounded continuation (at most two, joined text) or `NoProgress`; empty/whitespace replies get one bounded continuation or `NoProgress`; `content_filter` fails with the reason; tool-only turns continue normally. A question containing an imperative change verb whose run produced no edit is the new `NoChanges` outcome ("no changes made"), never `Completed`; ordinary Q&A is unchanged. The terminal warns with next actions, restores the request into an empty composer, and drops empty answer placeholders.
+  - *Static waiting and lost elapsed time.* `AgentEvent::Progress` reports the request number, remaining deadline and last actual step. The activity line shows the animated silk mark (static under reduced motion), the measured state, request number, an aged countdown, last progress, a delay notice after ten quiet seconds and `Esc cancels`; failed and cancelled waits keep their measured elapsed time.
+- **Recovery checkpoints (`checkpoint.rs`, ADR 0025):** engine-owned, versioned, digest-chained records per proposal (workspace identity and inputs digest, candidate binding, snapshot and evidence digests, exact approved patches, operation identity, approval binding). Every transition is an immutable version; gaps, edits or schema drift are `Corrupt`. Recovery is read-only and idempotent: proposed resumes review, verified re-verifies, changed inputs are `Stale` (approval invalid), an interrupted write `NeedsReconciliation` (never repeated), a completed write returns the same receipts twice. History-off writes nothing; secret-like payloads are refused. The agent records proposal, verification and write intent, and does not write if the intent cannot be persisted.
+- **Evidence (local, Windows 11, rustc 1.100.1):** 927 workspace tests pass (746 unit, 19 transport, 7 CLI, 37 input pipeline, 33 process, 11 project tools, 21 read-to-edit, 5 real toolchain, 27 Atlas, 18 verification, 3 doc); formatting and strict Clippy clean.
+- **Not verified:** a real-terminal Win+V recording, live Savant runs, and a recovery inbox in the terminal (recovery is an engine API today).
+- **Next:** owner review of the draft PR.
+
 ## 2026-12-15 · PR #33: coding acceptance, accounted budgets and approval interface
 
 - **PR #32 findings (each reproduced first by a failing integration test through the production `run_agent` path):**
