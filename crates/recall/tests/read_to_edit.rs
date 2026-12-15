@@ -373,6 +373,7 @@ async fn drive<T: AgentTransport>(
         history: Vec::<HistoryMessage>::new(),
         limits: setup.limits,
         checkpoint_dir: setup.checkpoint_dir,
+        atlas: None,
     };
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(300),
@@ -816,6 +817,7 @@ async fn calculator_acceptance_reads_repairs_verifies_and_applies() {
         history: Vec::<HistoryMessage>::new(),
         limits: AgentLimits::defaults(),
         checkpoint_dir: None,
+        atlas: None,
     };
     let provider = std::sync::Arc::clone(&transport);
     let run = tokio::spawn(async move {
@@ -1291,6 +1293,7 @@ async fn owner_review_time_does_not_consume_the_run_deadline() {
             ..AgentLimits::defaults()
         },
         checkpoint_dir: None,
+        atlas: None,
     };
     let run = tokio::spawn(async move {
         run_agent(
@@ -1381,6 +1384,7 @@ async fn a_later_deadline_does_not_erase_an_owner_rejection() {
             ..AgentLimits::defaults()
         },
         checkpoint_dir: None,
+        atlas: None,
     };
     let run = tokio::spawn(async move {
         run_agent(

@@ -3569,6 +3569,9 @@ fn home_help_lines(state: &AppState) -> Vec<String> {
         String::from(
             "  /files [path] [--depth N]   /search-code <query>   /read <path> [start end]",
         ),
+        String::from(
+            "  /atlas [symbols|inspect|callers|deps|tests|impact|duplicates|reuse|stats] [target]",
+        ),
         String::from("  /evidence                  references from the last agent run"),
         String::from("conversations: /new /chats /resume /search /rename /history"),
         String::from("workspace: /home /open /projects /explorer /account"),
@@ -4197,8 +4200,12 @@ fn history_messages(state: &AppState) -> Vec<crate::chat::Message> {
 /// Suggestions shown above the composer for a partial slash command.
 pub fn slash_suggestions(state: &AppState) -> Vec<Command> {
     let text = state.composer.text();
-    if !text.starts_with('/') || text.contains(char::is_whitespace) || text.contains('\n') {
+    if !text.starts_with('/') || text.contains('\n') {
         return Vec::new();
+    }
+    if text.contains(' ') {
+        // `/atlas <partial subcommand>`: complete the whole draft.
+        return commands::argument_matching(&text);
     }
     commands::matching(&text)
 }
@@ -4498,6 +4505,7 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
             Vec::new()
         }
         Some("/files") => files_command(state, text),
+        Some("/atlas") => atlas_command(state, text),
         Some("/read") => read_command(state, text),
         Some("/search-code") => search_code_command(state, text),
         Some("/recover") => {
@@ -4935,6 +4943,39 @@ fn files_command(state: &mut AppState, text: &str) -> Vec<Effect> {
         request,
         format!("files · {}", path.unwrap_or_else(|| String::from("."))),
     )
+}
+
+/// `/atlas [action] [target]`
+///
+/// Local and read-only: the graph is built from this workspace through the
+/// same authorized scope as `/files`, and nothing is sent to a provider.
+/// Browsing or querying never grants trust; `begin_tool` refuses an
+/// untrusted workspace first.
+fn atlas_command(state: &mut AppState, text: &str) -> Vec<Effect> {
+    let argument = text.split_once(' ').map(|pair| pair.1).unwrap_or("").trim();
+    let words: Vec<String> = argument.split_whitespace().map(str::to_string).collect();
+    let query = match crate::source_graph::AtlasQuery::parse(&words) {
+        Ok(query) => query,
+        Err(message) => {
+            state.notify(NoticeKind::Error, format!("{message} (/atlas help)"));
+            return Vec::new();
+        }
+    };
+    if query == crate::source_graph::AtlasQuery::Help {
+        state.tool_output = Some(OutputPanel::info(
+            "atlas · help",
+            crate::source_graph::query::help_lines(),
+        ));
+        return Vec::new();
+    }
+    let request = ToolRequest::atlas(
+        crate::tools::new_operation_id(ToolKind::Atlas),
+        crate::tools::AtlasArgs {
+            query: query.clone(),
+        },
+        crate::tools::ToolLimits::atlas(),
+    );
+    begin_tool(state, request, format!("atlas · {}", query.intent()))
 }
 
 /// `/read <path> [start-line end-line]`
@@ -6771,8 +6812,12 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
                 let text = state.composer.text();
                 // An exact command name always runs as typed, even when it is
                 // a prefix of a longer registered command (/search vs
-                // /search-code).
-                if text.trim() == text && commands::find(&text).is_some() {
+                // /search-code) - and an exact completion (/atlas inspect)
+                // runs rather than completing itself forever.
+                if text.trim() == text
+                    && (commands::find(&text).is_some()
+                        || suggestions.iter().any(|suggestion| suggestion.name == text))
+                {
                     state.composer.clear();
                     return execute_command(state, &text);
                 }
@@ -8386,6 +8431,72 @@ mod tests {
     }
 
     #[test]
+    fn atlas_requires_trust_and_navigates_options() {
+        let dir = temp_project("atlas-command");
+        let mut app = chat_state();
+        app.project_dir = dir.clone();
+        app.project_kind = Some(ProjectKind::Directory);
+        let effects = send_message(&mut app, "/atlas inspect main");
+        assert!(effects.is_empty(), "no graph query without trust");
+        assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Warning);
+        assert!(app.notice_text().unwrap().contains("not authorized"));
+
+        send_message(&mut app, "/project trust");
+        let effects = send_message(&mut app, "/atlas inspect main");
+        let (request_id, request) = run_tool_effect(&effects);
+        assert_eq!(request.kind(), ToolKind::Atlas);
+        assert_eq!(app.tool_active, Some(request_id));
+        assert!(app.tool_output.as_ref().unwrap().running);
+        assert!(app.tool_output.as_ref().unwrap().title.contains("atlas"));
+
+        // An unknown action is an error notice, never a tool run.
+        let effects = send_message(&mut app, "/atlas nonsense");
+        assert!(effects.is_empty());
+        assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Error);
+
+        // Help is local: it opens a panel without touching the workspace.
+        let effects = send_message(&mut app, "/atlas help");
+        assert!(effects.is_empty());
+        let panel = app.tool_output.as_ref().unwrap();
+        assert!(panel.title.contains("help"), "{}", panel.title);
+        assert!(panel.lines.iter().any(|line| line.contains("inspect")));
+        assert!(panel.lines.iter().any(|line| line.contains("Legend")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn atlas_results_fill_a_scrollable_panel() {
+        let dir = temp_project("atlas-panel");
+        let mut app = trusted_state(&dir);
+        let effects = send_message(&mut app, "/atlas stats");
+        let (request_id, _request) = run_tool_effect(&effects);
+        let index = crate::source_graph::SourceIndex::new("ws");
+        let result = crate::source_graph::query::run(
+            &index,
+            &crate::source_graph::AtlasQuery::Stats,
+            &crate::source_graph::AtlasQueryLimits::defaults(),
+        );
+        let outcome = ToolOutcome::atlas("op-atlas", "ws", result, Default::default());
+        let _ = reduce(
+            &mut app,
+            AppEvent::ToolFinished {
+                request_id,
+                outcome: Box::new(outcome),
+            },
+        );
+        let panel = app.tool_output.as_ref().unwrap();
+        assert!(!panel.running);
+        assert!(panel.lines.iter().any(|line| line.contains("files")));
+        // Wheel and keys scroll the same clamped panel.
+        app.scroll_output(2);
+        let scrolled = app.tool_output.as_ref().unwrap().scroll;
+        app.scroll_output(-5);
+        assert_eq!(app.tool_output.as_ref().unwrap().scroll, 0);
+        assert!(scrolled <= app.output_max_scroll());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn blocked_locations_cannot_be_trusted() {
         let mut app = chat_state();
         app.project_blocked = Some(String::from("it is your home directory"));
@@ -9789,6 +9900,7 @@ mod tests {
             read: None,
             search: None,
             edit: None,
+            atlas: None,
             stats: Default::default(),
         }
     }
@@ -9827,6 +9939,7 @@ mod tests {
             }),
             search: None,
             edit: None,
+            atlas: None,
             stats: Default::default(),
         }
     }

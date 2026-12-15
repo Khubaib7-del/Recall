@@ -9,7 +9,7 @@ pub struct Command {
     pub description: &'static str,
 }
 
-pub const COMMANDS: [Command; 27] = [
+pub const COMMANDS: [Command; 28] = [
     Command {
         name: "/home",
         description: "Workspace home screen",
@@ -37,6 +37,10 @@ pub const COMMANDS: [Command; 27] = [
     Command {
         name: "/files",
         description: "List project files (read-only)",
+    },
+    Command {
+        name: "/atlas",
+        description: "Ask the source graph (help for options)",
     },
     Command {
         name: "/search-code",
@@ -129,6 +133,71 @@ pub fn matching(prefix: &str) -> Vec<Command> {
         .collect()
 }
 
+/// Argument completions for a command that takes a subcommand: `/atlas ins`
+/// suggests `/atlas inspect`. Returned entries complete the whole draft.
+/// Kept in sync with the engine's list by a test.
+const ATLAS_SUBCOMMANDS: [Command; 10] = [
+    Command {
+        name: "/atlas help",
+        description: "Atlas options and what each result means",
+    },
+    Command {
+        name: "/atlas stats",
+        description: "Counted graph statistics for this project",
+    },
+    Command {
+        name: "/atlas symbols",
+        description: "Find symbols by name or path fragment",
+    },
+    Command {
+        name: "/atlas inspect",
+        description: "Definition, callers, deps, tests and impact",
+    },
+    Command {
+        name: "/atlas callers",
+        description: "Who references a symbol",
+    },
+    Command {
+        name: "/atlas deps",
+        description: "What a symbol depends on",
+    },
+    Command {
+        name: "/atlas tests",
+        description: "Tests that exercise a symbol",
+    },
+    Command {
+        name: "/atlas impact",
+        description: "Files and dependents a change can affect",
+    },
+    Command {
+        name: "/atlas duplicates",
+        description: "Possible duplicate implementations",
+    },
+    Command {
+        name: "/atlas reuse",
+        description: "Existing code that may already do the job",
+    },
+];
+
+pub fn argument_matching(text: &str) -> Vec<Command> {
+    let Some((command, rest)) = text.split_once(' ') else {
+        return Vec::new();
+    };
+    if command != "/atlas" {
+        return Vec::new();
+    }
+    let rest = rest.trim_start();
+    if rest.contains(' ') {
+        return Vec::new();
+    }
+    let prefix = format!("/atlas {rest}");
+    ATLAS_SUBCOMMANDS
+        .iter()
+        .filter(|completion| completion.name.starts_with(&prefix))
+        .copied()
+        .collect()
+}
+
 /// Exact lookup, including the `/exit` alias.
 pub fn find(name: &str) -> Option<Command> {
     if name == "/exit" {
@@ -169,5 +238,26 @@ mod tests {
     fn exit_is_an_alias_for_quit() {
         assert_eq!(find("/exit").unwrap().name, "/quit");
         assert!(find("/nope").is_none());
+    }
+
+    #[test]
+    fn atlas_subcommand_completions_match_the_engine() {
+        let engine = crate::source_graph::query::AtlasQuery::subcommands();
+        assert_eq!(ATLAS_SUBCOMMANDS.len(), engine.len());
+        for (completion, (name, description)) in ATLAS_SUBCOMMANDS.iter().zip(engine) {
+            assert_eq!(completion.name, format!("/atlas {name}"));
+            assert_eq!(completion.description, description);
+        }
+    }
+
+    #[test]
+    fn argument_completion_completes_the_whole_draft() {
+        let suggestions = argument_matching("/atlas ins");
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].name, "/atlas inspect");
+        assert_eq!(argument_matching("/atlas ").len(), ATLAS_SUBCOMMANDS.len());
+        assert!(argument_matching("/atlas inspect foo").is_empty());
+        assert!(argument_matching("/files src").is_empty());
+        assert!(argument_matching("/atl").is_empty());
     }
 }

@@ -6,7 +6,8 @@
 //! becomes a typed [`AgentToolCall`]. Nothing here knows a provider's wire
 //! format - adapters translate to and from these types.
 
-use crate::tools::{edit::EditArgs, ListArgs, ReadArgs, SearchArgs};
+use crate::source_graph::AtlasQuery;
+use crate::tools::{edit::EditArgs, AtlasArgs, ListArgs, ReadArgs, SearchArgs};
 use serde::Deserialize;
 
 /// Tool names exposed to models. Fixed by the engine, never by the model.
@@ -14,6 +15,9 @@ pub const LIST_TOOL: &str = "list_project_files";
 pub const SEARCH_TOOL: &str = "search_project_source";
 pub const READ_TOOL: &str = "read_project_file";
 pub const PROPOSE_EDIT_TOOL: &str = "propose_file_edits";
+pub const FIND_SYMBOLS_TOOL: &str = "find_symbols";
+pub const INSPECT_SYMBOL_TOOL: &str = "inspect_symbol";
+pub const FIND_REUSABLE_TOOL: &str = "find_reusable_implementations";
 pub const CLARIFY_TOOL: &str = "ask_clarification";
 pub const INSUFFICIENT_TOOL: &str = "report_insufficient_evidence";
 
@@ -25,6 +29,10 @@ pub const MAX_PATH_CHARS: usize = 1024;
 pub const MAX_TEXT_CHARS: usize = 8_000;
 /// Longest accepted proposed file content, in characters.
 pub const MAX_EDIT_CHARS: usize = 60_000;
+/// Most graph results one Atlas call may ask for.
+pub const MAX_ATLAS_LIMIT: usize = 20;
+/// Default graph results per Atlas call.
+pub const DEFAULT_ATLAS_LIMIT: usize = 10;
 
 /// One tool definition in provider-neutral JSON Schema form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +122,45 @@ pub fn tool_catalog() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: FIND_SYMBOLS_TOOL,
+            description: "Find symbol definitions in the project's source graph by name or path fragment. Use it to learn what already exists before proposing new code. Results are classified: exact, resolved, ambiguous (several definitions - none chosen) or heuristic (substring match).",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Symbol name, qualified path fragment or file path fragment." },
+                    "limit": { "type": ["integer", "null"], "description": "Maximum results (1-20), or null for the default." }
+                },
+                "required": ["query", "limit"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: INSPECT_SYMBOL_TOOL,
+            description: "Inspect one symbol in the source graph: its definition, callers, references, dependencies, the tests that call it and the files a change can affect - each with a file and line span. Prefer a qualified path when a short name is ambiguous. Relationships are syntactic evidence, not compiler proof.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string", "description": "Symbol name, qualified path (crate::module::name) or workspace-relative file path." },
+                    "limit": { "type": ["integer", "null"], "description": "Maximum relationships per section (1-20), or null for the default." }
+                },
+                "required": ["symbol", "limit"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: FIND_REUSABLE_TOOL,
+            description: "Look for existing implementations that may already do what new code would: non-test functions whose name or path matches the intent, plus measured duplicate candidates. Read the cited implementations before introducing new code; similarity is lexical evidence, not equivalence.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "intent": { "type": "string", "description": "What the new code should do, in a few words (e.g. \"csv escaping\")." },
+                    "limit": { "type": ["integer", "null"], "description": "Maximum results (1-20), or null for the default." }
+                },
+                "required": ["intent", "limit"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
             name: CLARIFY_TOOL,
             description: "Ask the user one precise question instead of guessing. Ends the current run.",
             parameters: serde_json::json!({
@@ -142,8 +189,16 @@ pub fn tool_catalog() -> Vec<ToolSpec> {
 
 /// Native tool names only (the control tools are also functions, so this is
 /// the whole catalog minus nothing; kept for clarity at call sites).
-pub fn project_tool_names() -> [&'static str; 4] {
-    [LIST_TOOL, SEARCH_TOOL, READ_TOOL, PROPOSE_EDIT_TOOL]
+pub fn project_tool_names() -> [&'static str; 7] {
+    [
+        LIST_TOOL,
+        SEARCH_TOOL,
+        READ_TOOL,
+        PROPOSE_EDIT_TOOL,
+        FIND_SYMBOLS_TOOL,
+        INSPECT_SYMBOL_TOOL,
+        FIND_REUSABLE_TOOL,
+    ]
 }
 
 /// One raw tool call exactly as the model produced it. The arguments string
@@ -167,6 +222,21 @@ pub enum AgentToolCall {
         /// review. Names only: the host owns the programs and arguments.
         verification: Vec<crate::verification::VerificationCapability>,
     },
+    /// Find symbol definitions by name or path fragment.
+    FindSymbols {
+        query: String,
+        limit: usize,
+    },
+    /// One symbol with its relationships and impact.
+    InspectSymbol {
+        symbol: String,
+        limit: usize,
+    },
+    /// Existing implementations that may already serve an intent.
+    FindReusable {
+        intent: String,
+        limit: usize,
+    },
     Clarify {
         question: String,
     },
@@ -182,6 +252,9 @@ impl AgentToolCall {
             AgentToolCall::Search(_) => SEARCH_TOOL,
             AgentToolCall::Read(_) => READ_TOOL,
             AgentToolCall::ProposeEdits { .. } => PROPOSE_EDIT_TOOL,
+            AgentToolCall::FindSymbols { .. } => FIND_SYMBOLS_TOOL,
+            AgentToolCall::InspectSymbol { .. } => INSPECT_SYMBOL_TOOL,
+            AgentToolCall::FindReusable { .. } => FIND_REUSABLE_TOOL,
             AgentToolCall::Clarify { .. } => CLARIFY_TOOL,
             AgentToolCall::Insufficient { .. } => INSUFFICIENT_TOOL,
         }
@@ -218,6 +291,15 @@ impl AgentToolCall {
                     ));
                 }
                 label
+            }
+            AgentToolCall::FindSymbols { query, .. } => {
+                format!("searching the graph for {query:?}")
+            }
+            AgentToolCall::InspectSymbol { symbol, .. } => {
+                format!("inspecting existing implementation {symbol}")
+            }
+            AgentToolCall::FindReusable { intent, .. } => {
+                format!("looking for reusable code for {intent:?}")
             }
             AgentToolCall::Clarify { .. } => String::from("asking a clarifying question"),
             AgentToolCall::Insufficient { .. } => String::from("reporting insufficient evidence"),
@@ -263,6 +345,15 @@ impl AgentToolCall {
                 }
                 key
             }
+            AgentToolCall::FindSymbols { query, limit } => {
+                format!("atlas-symbols|{query}|{limit}")
+            }
+            AgentToolCall::InspectSymbol { symbol, limit } => {
+                format!("atlas-inspect|{symbol}|{limit}")
+            }
+            AgentToolCall::FindReusable { intent, limit } => {
+                format!("atlas-reuse|{intent}|{limit}")
+            }
             AgentToolCall::Clarify { question } => format!("clarify|{question}"),
             AgentToolCall::Insufficient { summary } => format!("insufficient|{summary}"),
         }
@@ -275,6 +366,9 @@ impl AgentToolCall {
             AgentToolCall::Search(_) => Some(crate::tools::ToolKind::Search),
             AgentToolCall::Read(_) => Some(crate::tools::ToolKind::Read),
             AgentToolCall::ProposeEdits { .. } => Some(crate::tools::ToolKind::Edit),
+            AgentToolCall::FindSymbols { .. }
+            | AgentToolCall::InspectSymbol { .. }
+            | AgentToolCall::FindReusable { .. } => Some(crate::tools::ToolKind::Atlas),
             AgentToolCall::Clarify { .. } | AgentToolCall::Insufficient { .. } => None,
         }
     }
@@ -304,6 +398,40 @@ impl AgentToolCall {
                 ToolLimits::editing(),
                 crate::tools::edit::EditLimits::defaults(),
             )),
+            AgentToolCall::FindSymbols { query, limit } => Some(crate::tools::ToolRequest::atlas(
+                operation_id,
+                AtlasArgs {
+                    query: AtlasQuery::Symbols {
+                        text: query.clone(),
+                        limit: *limit,
+                    },
+                },
+                ToolLimits::atlas(),
+            )),
+            AgentToolCall::InspectSymbol { symbol, limit } => {
+                Some(crate::tools::ToolRequest::atlas(
+                    operation_id,
+                    AtlasArgs {
+                        query: AtlasQuery::Inspect {
+                            target: symbol.clone(),
+                            limit: *limit,
+                        },
+                    },
+                    ToolLimits::atlas(),
+                ))
+            }
+            AgentToolCall::FindReusable { intent, limit } => {
+                Some(crate::tools::ToolRequest::atlas(
+                    operation_id,
+                    AtlasArgs {
+                        query: AtlasQuery::Reuse {
+                            hint: intent.clone(),
+                            limit: *limit,
+                        },
+                    },
+                    ToolLimits::atlas(),
+                ))
+            }
             _ => None,
         }
     }
@@ -327,6 +455,7 @@ impl std::fmt::Display for DecisionError {
                 f,
                 "unknown tool {name:?}; available tools are list_project_files, \
                  search_project_source, read_project_file, propose_file_edits, \
+                 find_symbols, inspect_symbol, find_reusable_implementations, \
                  ask_clarification, report_insufficient_evidence"
             ),
             DecisionError::InvalidArguments { tool, message } => {
@@ -400,6 +529,27 @@ struct EditPatchCall {
     /// the engine to the complete digest it already recorded.
     #[serde(default)]
     expected_observation: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindSymbolsCall {
+    query: String,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectSymbolCall {
+    symbol: String,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindReusableCall {
+    intent: String,
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -615,6 +765,42 @@ fn validate_one(call: &RawToolCall) -> Result<AgentToolCall, DecisionError> {
                 verification,
             })
         }
+        FIND_SYMBOLS_TOOL => {
+            let parsed: FindSymbolsCall =
+                typed(value).map_err(|error| DecisionError::InvalidArguments {
+                    tool: name.to_string(),
+                    message: error.to_string(),
+                })?;
+            bounded_argument(name, "query", &parsed.query, MAX_TEXT_CHARS)?;
+            Ok(AgentToolCall::FindSymbols {
+                query: parsed.query,
+                limit: atlas_limit(parsed.limit),
+            })
+        }
+        INSPECT_SYMBOL_TOOL => {
+            let parsed: InspectSymbolCall =
+                typed(value).map_err(|error| DecisionError::InvalidArguments {
+                    tool: name.to_string(),
+                    message: error.to_string(),
+                })?;
+            bounded_argument(name, "symbol", &parsed.symbol, MAX_PATH_CHARS)?;
+            Ok(AgentToolCall::InspectSymbol {
+                symbol: parsed.symbol,
+                limit: atlas_limit(parsed.limit),
+            })
+        }
+        FIND_REUSABLE_TOOL => {
+            let parsed: FindReusableCall =
+                typed(value).map_err(|error| DecisionError::InvalidArguments {
+                    tool: name.to_string(),
+                    message: error.to_string(),
+                })?;
+            bounded_argument(name, "intent", &parsed.intent, MAX_TEXT_CHARS)?;
+            Ok(AgentToolCall::FindReusable {
+                intent: parsed.intent,
+                limit: atlas_limit(parsed.limit),
+            })
+        }
         CLARIFY_TOOL => {
             let parsed: ClarifyCall =
                 typed(value).map_err(|error| DecisionError::InvalidArguments {
@@ -661,6 +847,30 @@ fn check_path(path: Option<&str>) -> Result<(), DecisionError> {
         }
     }
     Ok(())
+}
+
+/// A required free-text argument: non-empty after trimming and within its cap.
+fn bounded_argument(tool: &str, field: &str, value: &str, max: usize) -> Result<(), DecisionError> {
+    if value.trim().is_empty() {
+        return Err(DecisionError::InvalidArguments {
+            tool: tool.to_string(),
+            message: format!("{field} must not be empty"),
+        });
+    }
+    if value.chars().count() > max {
+        return Err(DecisionError::InvalidArguments {
+            tool: tool.to_string(),
+            message: format!("{field} is longer than {max} characters"),
+        });
+    }
+    Ok(())
+}
+
+/// Clamp a requested result count into the engine's bound.
+fn atlas_limit(limit: Option<usize>) -> usize {
+    limit
+        .unwrap_or(DEFAULT_ATLAS_LIMIT)
+        .clamp(1, MAX_ATLAS_LIMIT)
 }
 
 /// What kind of closing turn this is.
@@ -906,6 +1116,47 @@ mod tests {
         assert!(matches!(
             validate_calls(&[first, second]),
             Err(DecisionError::DuplicateId(_))
+        ));
+    }
+
+    #[test]
+    fn atlas_calls_are_validated_bounded_and_typed() {
+        let calls =
+            validate_calls(&[raw(FIND_SYMBOLS_TOOL, r#"{"query":"save","limit":500}"#)]).unwrap();
+        assert!(
+            matches!(&calls[0], AgentToolCall::FindSymbols { limit, .. } if *limit == MAX_ATLAS_LIMIT),
+            "a requested limit is clamped to the engine bound"
+        );
+        assert_eq!(calls[0].tool_kind(), Some(crate::tools::ToolKind::Atlas));
+        let request = calls[0].to_request(String::from("op-1")).unwrap();
+        match request.arguments() {
+            crate::tools::ToolArguments::Atlas(args) => assert_eq!(
+                args.query,
+                crate::source_graph::AtlasQuery::Symbols {
+                    text: String::from("save"),
+                    limit: MAX_ATLAS_LIMIT,
+                }
+            ),
+            other => panic!("unexpected arguments: {other:?}"),
+        }
+        // Empty text is rejected; a zero limit becomes one.
+        assert!(
+            validate_calls(&[raw(FIND_SYMBOLS_TOOL, r#"{"query":"   ","limit":null}"#)]).is_err()
+        );
+        let zero = validate_calls(&[raw(
+            INSPECT_SYMBOL_TOOL,
+            r#"{"symbol":"crate::a::b","limit":0}"#,
+        )])
+        .unwrap();
+        assert!(matches!(&zero[0], AgentToolCall::InspectSymbol { limit, .. } if *limit == 1));
+        let reuse = validate_calls(&[raw(
+            FIND_REUSABLE_TOOL,
+            r#"{"intent":"csv escaping","limit":null}"#,
+        )])
+        .unwrap();
+        assert!(matches!(
+            &reuse[0],
+            AgentToolCall::FindReusable { limit, .. } if *limit == DEFAULT_ATLAS_LIMIT
         ));
     }
 

@@ -403,13 +403,19 @@ impl AtlasResult {
     /// The complete answer as the model sees it: classification first, then
     /// bounded evidence with source locations.
     pub fn model_text(&self) -> String {
-        let mut text = format!(
-            "atlas {} {:?} · classification {}: {}\n",
+        format!(
+            "atlas {} {:?} · classification {}\n{}",
             self.intent,
             self.request,
             self.resolution.label(),
-            Resolution::legend()
-        );
+            self.model_body()
+        )
+    }
+
+    /// The answer body without its own header: the legend, the evidence, the
+    /// statistics and the notes. Used where the caller supplies the header.
+    pub fn model_body(&self) -> String {
+        let mut text = format!("classification legend: {}\n", Resolution::legend());
         for line in &self.detail {
             text.push_str(line);
             text.push('\n');
@@ -588,6 +594,12 @@ pub fn run(index: &SourceIndex, query: &AtlasQuery, limits: &AtlasQueryLimits) -
 fn help_result() -> AtlasResult {
     let mut result = AtlasResult::new("help", "");
     result.resolution = Resolution::Exact;
+    result.detail = help_lines();
+    result
+}
+
+/// The `/atlas` help text, shared by the terminal command and the graph.
+pub fn help_lines() -> Vec<String> {
     let mut lines = vec![String::from(
         "Atlas answers structural questions about this project from the local source graph (read-only, never uploaded).",
     )];
@@ -598,8 +610,7 @@ fn help_result() -> AtlasResult {
         "Targets may be a symbol name, a qualified path (crate::module::name) or a workspace-relative file.",
     ));
     lines.push(format!("Legend: {}", Resolution::legend()));
-    result.detail = lines;
-    result
+    lines
 }
 
 fn stats_result(index: &SourceIndex) -> AtlasResult {

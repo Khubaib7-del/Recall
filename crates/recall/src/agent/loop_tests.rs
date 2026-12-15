@@ -288,6 +288,7 @@ struct Harness {
     cancel_tx: watch::Sender<bool>,
     cancel_rx: watch::Receiver<bool>,
     question: Option<String>,
+    atlas: Option<atlas::AtlasHandle>,
 }
 
 impl Harness {
@@ -301,7 +302,14 @@ impl Harness {
             cancel_tx,
             cancel_rx,
             question: None,
+            atlas: None,
         }
+    }
+
+    /// Share a graph handle with the run so the test can inspect it after.
+    fn with_atlas(mut self, handle: atlas::AtlasHandle) -> Self {
+        self.atlas = Some(handle);
+        self
     }
 
     /// Use a different user question (e.g. an explicit change request).
@@ -322,6 +330,7 @@ impl Harness {
             history: Vec::new(),
             limits,
             checkpoint_dir: None,
+            atlas: self.atlas.clone(),
         }
     }
 
@@ -1518,6 +1527,7 @@ mod tests {
         history: Vec::new(),
         limits: limits(),
         checkpoint_dir: None,
+        atlas: None,
     };
     let run = tokio::spawn(async move {
         run_agent(
@@ -1708,6 +1718,7 @@ mod tests {
         history: Vec::new(),
         limits: limits(),
         checkpoint_dir: None,
+        atlas: None,
     };
     let run = tokio::spawn(async move {
         run_agent(
@@ -2323,4 +2334,199 @@ async fn progress_events_report_the_request_number_and_remaining_time() {
         "{updates:?}"
     );
     assert!(updates.iter().all(|update| update.remaining_ms.is_some()));
+}
+
+// ---- Atlas graph tools ----
+
+fn find_symbols_call(query: &str) -> RawToolCall {
+    call(
+        super::decision::FIND_SYMBOLS_TOOL,
+        serde_json::json!({ "query": query, "limit": null }),
+    )
+}
+
+fn inspect_symbol_call(symbol: &str) -> RawToolCall {
+    call(
+        super::decision::INSPECT_SYMBOL_TOOL,
+        serde_json::json!({ "symbol": symbol, "limit": null }),
+    )
+}
+
+fn find_reusable_call(intent: &str) -> RawToolCall {
+    call(
+        super::decision::FIND_REUSABLE_TOOL,
+        serde_json::json!({ "intent": intent, "limit": null }),
+    )
+}
+
+#[tokio::test]
+async fn atlas_tools_are_in_the_catalog_and_answer_with_classified_evidence() {
+    let harness = Harness::new("atlas-answer");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![find_symbols_call("save")]),
+        ScriptedReply::Answer(String::from(
+            "`save` is defined in src/session_store.rs [E1].",
+        )),
+    ]);
+    let (outcome, _events) = harness
+        .run_with(&transport, session_consent(), Vec::new(), limits())
+        .await;
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    // The catalog the model received really offered the graph tools.
+    let tools: Vec<&str> = transport.requests()[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name)
+        .collect();
+    for name in [
+        super::decision::FIND_SYMBOLS_TOOL,
+        super::decision::INSPECT_SYMBOL_TOOL,
+        super::decision::FIND_REUSABLE_TOOL,
+    ] {
+        assert!(tools.contains(&name), "{tools:?}");
+    }
+    assert_eq!(outcome.observations.len(), 1);
+    let observation = &outcome.observations[0];
+    assert_eq!(observation.tool, crate::tools::ToolKind::Atlas);
+    let atlas = observation.outcome.atlas.as_ref().expect("atlas payload");
+    assert_eq!(atlas.resolution, crate::source_graph::Resolution::Resolved);
+    assert!(atlas
+        .symbols
+        .iter()
+        .any(|symbol| symbol.file == "src/session_store.rs"));
+    // The model saw the classification legend and a real source location.
+    let content = observation.model_content(8192);
+    assert!(content.contains("classification"), "{content}");
+    assert!(content.contains("src/session_store.rs"), "{content}");
+    let answer = outcome.answer.unwrap();
+    assert!(answer.is_grounded());
+    assert_eq!(
+        answer.citations[0].reference,
+        "atlas symbols \"save\" (resolved)"
+    );
+}
+
+#[tokio::test]
+async fn atlas_reports_ambiguity_instead_of_choosing_a_definition() {
+    let harness = Harness::new("atlas-ambiguous");
+    std::fs::write(harness.dir.join("src/other.rs"), b"pub fn save() {}\n").unwrap();
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![inspect_symbol_call("save")]),
+        ScriptedReply::Answer(String::from(
+            "Two definitions matched; which one do you mean?",
+        )),
+    ]);
+    let (outcome, _events) = harness
+        .run_with(&transport, session_consent(), Vec::new(), limits())
+        .await;
+    let atlas = outcome.observations[0]
+        .outcome
+        .atlas
+        .as_ref()
+        .expect("atlas payload");
+    assert_eq!(atlas.resolution, crate::source_graph::Resolution::Ambiguous);
+    assert_eq!(atlas.symbols.len(), 2, "both definitions are listed");
+    assert!(atlas.callers.is_empty(), "nothing is attributed to neither");
+}
+
+#[tokio::test]
+async fn atlas_reuse_is_offered_before_new_code() {
+    let harness = Harness::new("atlas-reuse");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![find_reusable_call("save")]),
+        ScriptedReply::Answer(String::from(
+            "An implementation already exists in src/session_store.rs [E1]; reuse it.",
+        )),
+    ]);
+    let (outcome, _events) = harness
+        .run_with(&transport, session_consent(), Vec::new(), limits())
+        .await;
+    let atlas = outcome.observations[0]
+        .outcome
+        .atlas
+        .as_ref()
+        .expect("atlas payload");
+    assert!(atlas
+        .symbols
+        .iter()
+        .any(|symbol| symbol.qualified_path.contains("save")));
+    assert!(!atlas.symbols.iter().any(|symbol| symbol.is_test));
+}
+
+#[tokio::test]
+async fn atlas_without_provider_consent_runs_nothing() {
+    let harness = Harness::new("atlas-consent");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![find_symbols_call("save")]),
+        ScriptedReply::Answer(String::from("No project access.")),
+    ]);
+    let (outcome, _events) = harness
+        .run_with(
+            &transport,
+            ProviderConsent::new(),
+            vec![ApprovalDecision::Deny],
+            limits(),
+        )
+        .await;
+    assert!(
+        outcome.observations.is_empty(),
+        "the graph was never queried"
+    );
+}
+
+#[tokio::test]
+async fn atlas_refreshes_after_an_approved_edit() {
+    let handle = atlas::new_handle();
+    let harness = Harness::new("atlas-refresh").with_atlas(handle.clone());
+    let original = std::fs::read_to_string(harness.dir.join("src/session_store.rs")).unwrap();
+    let digest = crate::sha256::sha256_hex(original.as_bytes());
+    let edited = format!("{original}\npub fn brand_new_helper() -> u32 {{ 7 }}\n");
+    let transport = ScriptedTransport::native(vec![
+        // Build the graph first so the session exists before the write.
+        ScriptedReply::Calls(vec![find_symbols_call("save")]),
+        ScriptedReply::Calls(vec![read_call("src/session_store.rs")]),
+        ScriptedReply::Calls(vec![edit_call(
+            "src/session_store.rs",
+            &edited,
+            Some(&digest),
+        )]),
+        ScriptedReply::Answer(String::from("Updated.")),
+    ]);
+    let (outcome, _events) = harness
+        .run_with_patches(
+            &transport,
+            session_consent(),
+            Vec::new(),
+            vec![vec![PatchDecision::Apply]],
+            limits(),
+        )
+        .await;
+    assert_eq!(outcome.stop, AgentStopReason::Completed, "{outcome:?}");
+    let new_digest = crate::sha256::sha256_hex(edited.as_bytes());
+    let recorded = atlas::with_session(&handle, harness.scope.workspace_id(), |session| {
+        session
+            .index()
+            .file("src/session_store.rs")
+            .map(|record| record.digest.clone())
+    });
+    assert_eq!(
+        recorded,
+        Some(new_digest),
+        "the shared graph already holds the written bytes"
+    );
+}
+
+#[tokio::test]
+async fn atlas_browsing_gives_no_write_or_trust_authority() {
+    let harness = Harness::new("atlas-readonly");
+    let before = fingerprint(&harness.dir);
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![inspect_symbol_call("save")]),
+        ScriptedReply::Answer(String::from("Inspected [E1].")),
+    ]);
+    let (outcome, _events) = harness
+        .run_with(&transport, session_consent(), Vec::new(), limits())
+        .await;
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    assert_eq!(fingerprint(&harness.dir), before, "nothing was written");
 }
