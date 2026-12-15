@@ -27,6 +27,9 @@ pub enum ApprovalAction {
     ExcludeAll,
     RejectAll,
     Continue,
+    Inspect,
+    Resume,
+    Dismiss,
 }
 
 impl ApprovalAction {
@@ -44,6 +47,9 @@ impl ApprovalAction {
             ApprovalAction::ExcludeAll => "Exclude all",
             ApprovalAction::RejectAll => "Reject all",
             ApprovalAction::Continue => "Continue",
+            ApprovalAction::Inspect => "Inspect",
+            ApprovalAction::Resume => "Resume safely",
+            ApprovalAction::Dismiss => "Dismiss",
         }
     }
 
@@ -55,6 +61,7 @@ impl ApprovalAction {
                 | ApprovalAction::Reject
                 | ApprovalAction::Discard
                 | ApprovalAction::RejectAll
+                | ApprovalAction::Dismiss
         )
     }
 }

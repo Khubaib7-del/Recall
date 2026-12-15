@@ -215,6 +215,84 @@ impl Worker {
             });
     }
 
+    /// Read this workspace's durable checkpoints off the UI thread.
+    fn discover_recoveries(&mut self, workspace_id: String, workspace_root: std::path::PathBuf) {
+        let root = self
+            .checkpoint_root
+            .clone()
+            .filter(|_| self.checkpoints_enabled);
+        let ui = self.ui.clone();
+        self.runtime
+            .as_ref()
+            .expect("runtime lives until drop")
+            .spawn(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    let Some(root) = root else {
+                        return Err(String::from("history is off"));
+                    };
+                    let store = crate::checkpoint::CheckpointStore::open(&root)?;
+                    let runs = store.for_workspace(&workspace_id)?;
+                    Ok(runs
+                        .into_iter()
+                        .map(|(run, _record)| store.inspect(&run, &workspace_root, None))
+                        .collect())
+                })
+                .await;
+                let event = match result {
+                    Ok(Ok(entries)) => AppEvent::RecoveriesLoaded {
+                        entries,
+                        error: None,
+                    },
+                    Ok(Err(error)) => AppEvent::RecoveriesLoaded {
+                        entries: Vec::new(),
+                        error: Some(error),
+                    },
+                    Err(error) => AppEvent::RecoveriesLoaded {
+                        entries: Vec::new(),
+                        error: Some(format!("checkpoint scan failed: {error}")),
+                    },
+                };
+                let _ = ui.send(event).await;
+            });
+    }
+
+    /// Establish the truth of one interrupted write. Records only the
+    /// checkpoint; it never writes to the workspace.
+    fn reconcile_recovery(&mut self, run_id: String, workspace_root: std::path::PathBuf) {
+        let root = self
+            .checkpoint_root
+            .clone()
+            .filter(|_| self.checkpoints_enabled);
+        let ui = self.ui.clone();
+        self.runtime
+            .as_ref()
+            .expect("runtime lives until drop")
+            .spawn(async move {
+                let task = run_id.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let Some(root) = root else {
+                        return Err(String::from("history is off"));
+                    };
+                    let store = crate::checkpoint::CheckpointStore::open(&root)?;
+                    Ok(store.reconcile(&task, &workspace_root))
+                })
+                .await;
+                let event = match result {
+                    Ok(Ok(inspection)) => AppEvent::RecoveryUpdated(Box::new(inspection)),
+                    Ok(Err(error)) => AppEvent::RecoveryUpdated(Box::new(
+                        crate::checkpoint::RecoveryInspection::error(&run_id, error),
+                    )),
+                    Err(error) => AppEvent::RecoveryUpdated(Box::new(
+                        crate::checkpoint::RecoveryInspection::error(
+                            &run_id,
+                            format!("recovery failed: {error}"),
+                        ),
+                    )),
+                };
+                let _ = ui.send(event).await;
+            });
+    }
+
     fn cancel_active(&mut self) {
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(true);
@@ -735,6 +813,14 @@ fn execute(
                 key,
             );
         }
+        Effect::DiscoverRecoveries {
+            workspace_id,
+            workspace_root,
+        } => worker.discover_recoveries(workspace_id, workspace_root),
+        Effect::ReconcileRecovery {
+            run_id,
+            workspace_root,
+        } => worker.reconcile_recovery(run_id, workspace_root),
         Effect::ResolveApproval {
             request_id,
             decision,

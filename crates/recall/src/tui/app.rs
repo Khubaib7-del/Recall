@@ -233,6 +233,13 @@ pub enum AppEvent {
     },
     /// Recent-project references for the home screen.
     RecentLoaded(Vec<RecentProject>),
+    /// Durable checkpoints loaded for the recovery prompt.
+    RecoveriesLoaded {
+        entries: Vec<crate::checkpoint::RecoveryInspection>,
+        error: Option<String>,
+    },
+    /// One checkpoint after inspection or reconciliation.
+    RecoveryUpdated(Box<crate::checkpoint::RecoveryInspection>),
 }
 
 /// The consent prompt shown while a run waits for provider authorization.
@@ -999,6 +1006,66 @@ impl IsolationPrompt {
     }
 }
 
+/// The owner-facing recovery prompt for this workspace's interrupted tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryPrompt {
+    pub entries: Vec<crate::checkpoint::RecoveryInspection>,
+    pub selected: usize,
+    /// Full details for the selected entry (Inspect).
+    pub details: bool,
+    pub scroll: usize,
+    pub bar: ActionBar,
+    /// Enter and letter shortcuts act only after explicit navigation, so a
+    /// pasted key stream cannot reconcile anything by itself.
+    pub armed: bool,
+    /// A reconcile request is in flight.
+    pub busy: bool,
+}
+
+impl RecoveryPrompt {
+    pub fn new(entries: Vec<crate::checkpoint::RecoveryInspection>) -> Self {
+        let mut prompt = Self {
+            entries,
+            selected: 0,
+            details: false,
+            scroll: 0,
+            bar: ActionBar::default(),
+            armed: false,
+            busy: false,
+        };
+        prompt.refresh_bar();
+        prompt
+    }
+
+    pub fn selected_entry(&self) -> Option<&crate::checkpoint::RecoveryInspection> {
+        self.entries.get(self.selected)
+    }
+
+    pub fn refresh_bar(&mut self) {
+        let buttons = match self.selected_entry() {
+            None => vec![ActionButton::disabled(
+                ApprovalAction::Inspect,
+                "nothing selected",
+            )],
+            Some(entry) => vec![
+                ActionButton::enabled(ApprovalAction::Inspect),
+                if self.busy {
+                    ActionButton::disabled(ApprovalAction::Resume, "reconciling")
+                } else if entry.can_resume() {
+                    ActionButton::enabled(ApprovalAction::Resume)
+                } else {
+                    ActionButton::disabled(
+                        ApprovalAction::Resume,
+                        "nothing to resume - re-run the request",
+                    )
+                },
+                ActionButton::enabled(ApprovalAction::Dismiss),
+            ],
+        };
+        self.bar.refresh(buttons);
+    }
+}
+
 /// The shared action for a verification decision.
 fn verification_action(choice: VerificationChoice) -> ApprovalAction {
     match choice {
@@ -1226,6 +1293,17 @@ pub enum Effect {
         id: String,
         name: String,
         root: String,
+    },
+    /// Read the durable checkpoints of this workspace.
+    DiscoverRecoveries {
+        workspace_id: String,
+        workspace_root: std::path::PathBuf,
+    },
+    /// Establish the truth of one interrupted write and record it. Never
+    /// writes to the workspace.
+    ReconcileRecovery {
+        run_id: String,
+        workspace_root: std::path::PathBuf,
     },
 }
 
@@ -1472,6 +1550,8 @@ pub struct AppState {
     pub verification: Option<VerificationPrompt>,
     /// Pending separate opt-in for unconfined execution.
     pub isolation: Option<IsolationPrompt>,
+    /// Pending recovery prompt for interrupted tasks.
+    pub recovery: Option<RecoveryPrompt>,
     /// The last verification result, for display.
     pub last_verification: Option<VerificationReport>,
     /// Evidence references from the last completed agent run, in order.
@@ -1823,6 +1903,7 @@ impl AppState {
             patch_review: None,
             verification: None,
             isolation: None,
+            recovery: None,
             last_verification: None,
             last_agent_evidence: Vec::new(),
             agent_state: None,
@@ -2107,6 +2188,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                 Screen::Chat if state.isolation.is_some() => {}
                 Screen::Chat if state.verification.is_some() => {}
                 Screen::Chat if state.patch_review.is_some() => {}
+                Screen::Chat if state.recovery.is_some() => {}
                 Screen::Chat if state.preferences_open => {}
                 Screen::Chat if state.palette_open => state.palette_query.insert(&text),
                 Screen::Chat => state.composer.insert(&text),
@@ -2169,6 +2251,16 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                         prompt.bar.set_hover(hover);
                     } else if let Some(prompt) = &mut state.isolation {
                         let hover = modal_action_at(&prompt.bar, width, height, column, row);
+                        prompt.bar.set_hover(hover);
+                    } else if let Some(prompt) = &mut state.recovery {
+                        let rect =
+                            layout::recovery_rect(ratatui::layout::Rect::new(0, 0, width, height));
+                        let hover = crate::tui::actions::action_at(
+                            &prompt.bar.buttons,
+                            layout::recovery_bar_rect(rect),
+                            column,
+                            row,
+                        );
                         prompt.bar.set_hover(hover);
                     } else if state.preferences_open {
                         let rects = state.workspace_rects();
@@ -2282,6 +2374,9 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     Vec::new()
                 }
                 Screen::Chat => {
+                    if state.recovery.is_some() {
+                        return recovery_mouse(state, column, row);
+                    }
                     if state.patch_review.is_some() {
                         return patch_review_mouse(state, column, row);
                     }
@@ -2460,6 +2555,51 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
         AppEvent::SessionsLoaded(sessions) => {
             state.sessions = sessions;
             normalize_sidebar(state);
+            Vec::new()
+        }
+        AppEvent::RecoveriesLoaded { entries, error } => {
+            if let Some(error) = error {
+                state.notify(
+                    NoticeKind::Warning,
+                    format!("Recovery unavailable: {error}"),
+                );
+            } else if entries.is_empty() {
+                state.notify(NoticeKind::Info, "No interrupted tasks for this workspace.");
+            } else {
+                state.recovery = Some(RecoveryPrompt::new(entries));
+            }
+            Vec::new()
+        }
+        AppEvent::RecoveryUpdated(inspection) => {
+            let inspection = *inspection;
+            if let Some(prompt) = &mut state.recovery {
+                prompt.busy = false;
+                if let Some(entry) = prompt
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.run_id == inspection.run_id)
+                {
+                    *entry = inspection.clone();
+                }
+                prompt.refresh_bar();
+            }
+            let kind = match inspection.status {
+                crate::checkpoint::RecoveryStatus::AlreadyApplied => NoticeKind::Success,
+                crate::checkpoint::RecoveryStatus::NeedsReconciliation
+                | crate::checkpoint::RecoveryStatus::Corrupt
+                | crate::checkpoint::RecoveryStatus::Stale => NoticeKind::Warning,
+                crate::checkpoint::RecoveryStatus::Failed
+                | crate::checkpoint::RecoveryStatus::Cancelled => NoticeKind::Info,
+                _ => NoticeKind::Info,
+            };
+            state.notify(
+                kind,
+                format!(
+                    "Recovery · {} · {}",
+                    inspection.proposal_id,
+                    inspection.status.label()
+                ),
+            );
             Vec::new()
         }
         AppEvent::SessionRestored { session, messages } => {
@@ -4360,6 +4500,22 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
         Some("/files") => files_command(state, text),
         Some("/read") => read_command(state, text),
         Some("/search-code") => search_code_command(state, text),
+        Some("/recover") => {
+            if state.history_mode == crate::session_store::HistoryMode::SessionOnly {
+                state.notify(
+                    NoticeKind::Info,
+                    "History is off: no checkpoints were stored, so there is nothing to recover.",
+                );
+                Vec::new()
+            } else if state.recovery.is_some() {
+                Vec::new()
+            } else {
+                vec![Effect::DiscoverRecoveries {
+                    workspace_id: state.project_id.clone(),
+                    workspace_root: state.project_dir.clone(),
+                }]
+            }
+        }
         Some("/evidence") => {
             match &state.last_agent_run {
                 None => state.notify(
@@ -4973,6 +5129,171 @@ fn activity_entry(state: &mut AppState, request_id: u64) -> &mut TranscriptEntry
             state.transcript.last_mut().expect("just pushed")
         }
     }
+}
+
+fn recovery_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    let Some(mut prompt) = state.recovery.clone() else {
+        return Vec::new();
+    };
+    if prompt.busy {
+        // The request is in flight; Esc only hides the prompt.
+        if key == Key::Esc {
+            state.recovery = None;
+        }
+        return Vec::new();
+    }
+    // A pasted key stream cannot reconcile a write: shortcuts and Enter only
+    // act after explicit navigation.
+    if !prompt.armed
+        && matches!(
+            key,
+            Key::Enter | Key::Char('i') | Key::Char('r') | Key::Char('d')
+        )
+    {
+        state.recovery = Some(prompt);
+        state.notify(
+            NoticeKind::Info,
+            "Use Tab or the arrows to choose an action first; Enter activates the focused one.",
+        );
+        return Vec::new();
+    }
+    match key {
+        Key::Esc => {
+            state.recovery = None;
+            Vec::new()
+        }
+        Key::Up => {
+            prompt.armed = true;
+            prompt.selected = prompt.selected.saturating_sub(1);
+            prompt.details = false;
+            prompt.scroll = 0;
+            prompt.refresh_bar();
+            state.recovery = Some(prompt);
+            Vec::new()
+        }
+        Key::Down => {
+            prompt.armed = true;
+            prompt.selected = (prompt.selected + 1).min(prompt.entries.len().saturating_sub(1));
+            prompt.details = false;
+            prompt.scroll = 0;
+            prompt.refresh_bar();
+            state.recovery = Some(prompt);
+            Vec::new()
+        }
+        Key::Left | Key::Right | Key::Tab | Key::BackTab => {
+            prompt.armed = true;
+            prompt
+                .bar
+                .move_by(if matches!(key, Key::Left | Key::BackTab) {
+                    -1
+                } else {
+                    1
+                });
+            state.recovery = Some(prompt);
+            Vec::new()
+        }
+        Key::PageUp => {
+            prompt.scroll = prompt.scroll.saturating_sub(8);
+            state.recovery = Some(prompt);
+            Vec::new()
+        }
+        Key::PageDown => {
+            prompt.scroll = prompt.scroll.saturating_add(8);
+            state.recovery = Some(prompt);
+            Vec::new()
+        }
+        Key::Char('i') => recovery_activate(state, prompt, ApprovalAction::Inspect),
+        Key::Char('r') => recovery_activate(state, prompt, ApprovalAction::Resume),
+        Key::Char('d') => recovery_activate(state, prompt, ApprovalAction::Dismiss),
+        Key::Enter => match prompt.bar.focused_action() {
+            Some(action) => recovery_activate(state, prompt, action),
+            None => {
+                state.recovery = Some(prompt);
+                Vec::new()
+            }
+        },
+        _ => {
+            state.recovery = Some(prompt);
+            Vec::new()
+        }
+    }
+}
+
+/// One explicit recovery action. Resume only reconciles; it never writes to
+/// the workspace and never repeats an effect.
+fn recovery_activate(
+    state: &mut AppState,
+    mut prompt: RecoveryPrompt,
+    action: ApprovalAction,
+) -> Vec<Effect> {
+    match action {
+        ApprovalAction::Inspect => {
+            prompt.details = true;
+            prompt.scroll = 0;
+            state.recovery = Some(prompt);
+            Vec::new()
+        }
+        ApprovalAction::Dismiss => {
+            if prompt.selected < prompt.entries.len() {
+                prompt.entries.remove(prompt.selected);
+            }
+            prompt.selected = prompt.selected.min(prompt.entries.len().saturating_sub(1));
+            prompt.details = false;
+            prompt.refresh_bar();
+            if prompt.entries.is_empty() {
+                state.recovery = None;
+                state.notify(NoticeKind::Info, "Recovery list dismissed.");
+            } else {
+                state.recovery = Some(prompt);
+            }
+            Vec::new()
+        }
+        ApprovalAction::Resume => {
+            let Some(entry) = prompt.selected_entry().cloned() else {
+                state.recovery = Some(prompt);
+                return Vec::new();
+            };
+            prompt.busy = true;
+            prompt.details = true;
+            prompt.refresh_bar();
+            state.recovery = Some(prompt);
+            vec![Effect::ReconcileRecovery {
+                run_id: entry.run_id,
+                workspace_root: state.project_dir.clone(),
+            }]
+        }
+        _ => {
+            state.recovery = Some(prompt);
+            Vec::new()
+        }
+    }
+}
+
+fn recovery_mouse(state: &mut AppState, column: u16, row: u16) -> Vec<Effect> {
+    let Some(mut prompt) = state.recovery.clone() else {
+        return Vec::new();
+    };
+    let rect = layout::recovery_rect(ratatui::layout::Rect::new(0, 0, state.width, state.height));
+    let bar = layout::recovery_bar_rect(rect);
+    if let Some(index) = crate::tui::actions::action_at(&prompt.bar.buttons, bar, column, row) {
+        prompt.bar.focus = index;
+        prompt.armed = true;
+        let action = prompt.bar.focused_action();
+        state.recovery = Some(prompt);
+        if let (Some(action), Some(current)) = (action, state.recovery.clone()) {
+            return recovery_activate(state, current, action);
+        }
+        return Vec::new();
+    }
+    if let Some(index) = layout::recovery_row_at(rect, prompt.entries.len(), column, row) {
+        prompt.selected = index;
+        prompt.details = false;
+        prompt.scroll = 0;
+        prompt.armed = true;
+        prompt.refresh_bar();
+        state.recovery = Some(prompt);
+    }
+    Vec::new()
 }
 
 fn approval_key(state: &mut AppState, key: Key) -> Vec<Effect> {
@@ -6320,6 +6641,9 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     }
     if state.approval.is_some() {
         return approval_key(state, key);
+    }
+    if state.recovery.is_some() {
+        return recovery_key(state, key);
     }
     if state.preferences_open {
         return preferences_key(state, key);
@@ -8402,6 +8726,104 @@ mod tests {
             stats: crate::agent::AgentStats::default(),
             partial_text: String::new(),
         }
+    }
+
+    fn recovery_entry(
+        run_id: &str,
+        status: crate::checkpoint::RecoveryStatus,
+    ) -> crate::checkpoint::RecoveryInspection {
+        crate::checkpoint::RecoveryInspection {
+            run_id: run_id.to_string(),
+            proposal_id: format!("proposal-{run_id}"),
+            phase: crate::checkpoint::CheckpointPhase::Applying,
+            status,
+            last_completed: String::from("write started; completion unknown"),
+            patches: Vec::new(),
+            receipts: Vec::new(),
+            note: String::from("every approved byte is already on disk"),
+        }
+    }
+
+    #[test]
+    fn recover_command_discovers_and_lists_checkpoints() {
+        use crate::checkpoint::RecoveryStatus;
+        let mut app = chat_state();
+        let effects = send_message(&mut app, "/recover");
+        assert!(
+            matches!(&effects[0], Effect::DiscoverRecoveries { workspace_id, .. } if !workspace_id.is_empty()),
+            "{effects:?}"
+        );
+        reduce(
+            &mut app,
+            AppEvent::RecoveriesLoaded {
+                entries: vec![
+                    recovery_entry("run-1", RecoveryStatus::NeedsReconciliation),
+                    recovery_entry("run-2", RecoveryStatus::AlreadyApplied),
+                ],
+                error: None,
+            },
+        );
+        let prompt = app.recovery.as_ref().expect("the prompt opened");
+        assert_eq!(prompt.entries.len(), 2);
+        assert_eq!(prompt.selected, 0);
+        assert!(!prompt.armed, "a new prompt starts unarmed");
+    }
+
+    #[test]
+    fn a_pasted_key_stream_cannot_resume_a_recovery() {
+        use crate::checkpoint::RecoveryStatus;
+        let mut app = chat_state();
+        app.recovery = Some(RecoveryPrompt::new(vec![recovery_entry(
+            "run-1",
+            RecoveryStatus::NeedsReconciliation,
+        )]));
+        // A split paste's text never reaches the composer through the modal.
+        reduce(&mut app, AppEvent::Paste(String::from("r")));
+        assert!(app.composer.is_empty());
+        // The shortcut and Enter do nothing before explicit navigation.
+        let effects = reduce(&mut app, AppEvent::Key(Key::Char('r')));
+        assert!(effects.is_empty(), "{effects:?}");
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(effects.is_empty(), "{effects:?}");
+        // Tab arms the bar and moves to Resume; Enter then requests it.
+        reduce(&mut app, AppEvent::Key(Key::Tab));
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(
+            matches!(&effects[0], Effect::ReconcileRecovery { run_id, .. } if run_id == "run-1"),
+            "{effects:?}"
+        );
+        assert!(app.recovery.as_ref().unwrap().busy);
+    }
+
+    #[test]
+    fn recovery_actions_inspect_dismiss_and_update() {
+        use crate::checkpoint::RecoveryStatus;
+        let mut app = chat_state();
+        app.recovery = Some(RecoveryPrompt::new(vec![
+            recovery_entry("run-1", RecoveryStatus::AlreadyApplied),
+            recovery_entry("run-2", RecoveryStatus::Cancelled),
+        ]));
+        // Inspect opens the details of the selected entry.
+        reduce(&mut app, AppEvent::Key(Key::Right));
+        reduce(&mut app, AppEvent::Key(Key::Left));
+        reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(app.recovery.as_ref().unwrap().details);
+        // Dismiss removes only the selected entry.
+        reduce(&mut app, AppEvent::Key(Key::Char('d')));
+        let prompt = app.recovery.as_ref().unwrap();
+        assert_eq!(prompt.entries.len(), 1);
+        assert_eq!(prompt.entries[0].run_id, "run-2");
+        // A reconcile result replaces the entry and clears the busy flag.
+        let mut updated = recovery_entry("run-2", RecoveryStatus::AlreadyApplied);
+        updated.receipts = vec![crate::checkpoint::PatchReceipt {
+            path: String::from("src/lib.rs"),
+            new_digest: String::from("digest"),
+        }];
+        reduce(&mut app, AppEvent::RecoveryUpdated(Box::new(updated)));
+        let prompt = app.recovery.as_ref().unwrap();
+        assert!(!prompt.busy);
+        assert_eq!(prompt.entries[0].status, RecoveryStatus::AlreadyApplied);
+        assert_eq!(prompt.entries[0].receipts.len(), 1);
     }
 
     #[test]

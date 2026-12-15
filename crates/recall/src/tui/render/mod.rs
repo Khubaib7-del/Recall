@@ -15,6 +15,7 @@ pub mod patch;
 pub mod picker;
 pub mod popup;
 pub mod preferences;
+pub mod recovery;
 pub mod sidebar;
 pub mod verify;
 
@@ -63,6 +64,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut chat
             approval::draw(frame, state, theme, area);
             patch::draw(frame, state, theme, area);
             verify::draw(frame, state, theme, area);
+            recovery::draw(frame, state, theme, area);
         }
     }
 }

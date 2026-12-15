@@ -22,6 +22,7 @@
 //! persists nothing.
 
 use serde::{Deserialize, Serialize};
+use std::path::{Component, Path, PathBuf};
 
 /// On-disk schema version. Older records are rejected rather than guessed at.
 pub const CHECKPOINT_SCHEMA: u32 = 1;
@@ -246,8 +247,180 @@ pub enum Recovery {
     },
 }
 
-/// A durable checkpoint store rooted in one directory.
-#[derive(Debug, Clone)]
+/// Current on-disk state of one patch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchState {
+    /// The file still holds the content the patch was prepared from.
+    AtBase,
+    /// The approved bytes are present.
+    AtNew,
+    /// The file does not exist (a create that did not run, or a deleted file).
+    Missing,
+    /// Neither the base nor the approved content: someone else changed it.
+    Other,
+}
+
+impl PatchState {
+    pub fn label(self) -> &'static str {
+        match self {
+            PatchState::AtBase => "unchanged (base)",
+            PatchState::AtNew => "written (approved bytes)",
+            PatchState::Missing => "missing",
+            PatchState::Other => "different content",
+        }
+    }
+}
+
+/// One patch checked against the live workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchInspection {
+    pub path: String,
+    pub state: PatchState,
+}
+
+/// The owner-facing disposition of one checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryStatus {
+    Disabled,
+    NothingToRecover,
+    Corrupt,
+    Stale,
+    /// The proposal survived; it must be reviewed again.
+    ResumeProposal,
+    /// Verification existed; evidence and approval must be renewed.
+    Reverify,
+    /// A write started and its outcome is not established.
+    NeedsReconciliation,
+    AlreadyApplied,
+    Cancelled,
+    Failed,
+}
+
+impl RecoveryStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            RecoveryStatus::Disabled => "history off",
+            RecoveryStatus::NothingToRecover => "nothing to recover",
+            RecoveryStatus::Corrupt => "corrupted record",
+            RecoveryStatus::Stale => "stale - approval invalid",
+            RecoveryStatus::ResumeProposal => "proposal - review again",
+            RecoveryStatus::Reverify => "re-verify before writing",
+            RecoveryStatus::NeedsReconciliation => "write uncertain - reconcile",
+            RecoveryStatus::AlreadyApplied => "write completed",
+            RecoveryStatus::Cancelled => "cancelled",
+            RecoveryStatus::Failed => "failed",
+        }
+    }
+}
+
+/// Everything the recovery prompt shows for one checkpoint. It is a report,
+/// never an action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryInspection {
+    pub run_id: String,
+    pub proposal_id: String,
+    pub phase: CheckpointPhase,
+    pub status: RecoveryStatus,
+    /// The last stage the record proves happened.
+    pub last_completed: String,
+    pub patches: Vec<PatchInspection>,
+    pub receipts: Vec<PatchReceipt>,
+    /// Plain-language next step and its limits.
+    pub note: String,
+}
+
+impl RecoveryInspection {
+    /// A listing entry for a run that could not be inspected at all.
+    pub fn error(run_id: &str, note: String) -> Self {
+        Self {
+            run_id: run_id.to_string(),
+            proposal_id: run_id.to_string(),
+            phase: CheckpointPhase::Failed,
+            status: RecoveryStatus::Corrupt,
+            last_completed: String::from("unknown"),
+            patches: Vec::new(),
+            receipts: Vec::new(),
+            note,
+        }
+    }
+
+    /// A short one-line identity for lists.
+    pub fn summary(&self) -> String {
+        format!("{} · {}", self.proposal_id, self.status.label())
+    }
+
+    /// Whether the Resume action has real work to do (reconcile or report).
+    pub fn can_resume(&self) -> bool {
+        matches!(
+            self.status,
+            RecoveryStatus::NeedsReconciliation | RecoveryStatus::AlreadyApplied
+        )
+    }
+}
+
+fn phase_stage(phase: CheckpointPhase) -> &'static str {
+    match phase {
+        CheckpointPhase::Proposed => "proposal prepared; nothing verified",
+        CheckpointPhase::Verified => "verification finished; write not approved",
+        CheckpointPhase::Applying => "write started; completion unknown",
+        CheckpointPhase::Applied => "write completed",
+        CheckpointPhase::Cancelled => "cancelled before completion",
+        CheckpointPhase::Failed => "run failed",
+    }
+}
+
+/// Only plain relative paths are read during recovery. The bytes on disk are
+/// untrusted input even though the original proposal validated them.
+fn safe_relative(path: &str) -> Option<PathBuf> {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            _ => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+fn inspect_patch(root: &Path, patch: &CheckpointPatch) -> PatchInspection {
+    let state = match safe_relative(&patch.path) {
+        None => PatchState::Other,
+        Some(relative) => {
+            let full = root.join(relative);
+            match std::fs::symlink_metadata(&full) {
+                Err(_) => PatchState::Missing,
+                Ok(metadata) if !metadata.is_file() || metadata.is_symlink() => PatchState::Other,
+                Ok(_) => match std::fs::read(&full) {
+                    Err(_) => PatchState::Other,
+                    Ok(bytes) => {
+                        let digest = crate::sha256::sha256_hex(&bytes);
+                        if digest == patch.new_digest {
+                            PatchState::AtNew
+                        } else if patch.base_digest.as_deref() == Some(digest.as_str()) {
+                            PatchState::AtBase
+                        } else {
+                            PatchState::Other
+                        }
+                    }
+                },
+            }
+        }
+    };
+    PatchInspection {
+        path: patch.path.clone(),
+        state,
+    }
+}
+
+/// One discovered run: its id and either its latest record or why it is
+/// unreadable.
+pub type DiscoveredRun = (String, Result<Checkpoint, String>);
+
+/// A durable checkpoint store rooted in one directory.#[derive(Debug, Clone)]
 pub struct CheckpointStore {
     root: std::path::PathBuf,
     enabled: bool,
@@ -502,6 +675,211 @@ impl CheckpointStore {
         }
         runs.sort();
         Ok(runs)
+    }
+
+    /// Latest record of every run that belongs to this workspace identity.
+    /// Unreadable runs are returned as errors instead of disappearing.
+    pub fn for_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<DiscoveredRun>, String> {
+        let mut out = Vec::new();
+        for run in self.runs()? {
+            match self.load_latest(&run) {
+                Ok(Some(checkpoint)) if checkpoint.workspace_id == workspace_id => {
+                    out.push((run, Ok(checkpoint)));
+                }
+                Ok(_) => {}
+                Err(error) => out.push((run, Err(error))),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Inspect one checkpoint against the live workspace: re-reads the patches
+    /// and reports the real state. Read-only; it never writes to the workspace.
+    pub fn inspect(
+        &self,
+        run_id: &str,
+        workspace_root: &Path,
+        expect: Option<&RecoveryExpectations>,
+    ) -> RecoveryInspection {
+        if !self.enabled {
+            return RecoveryInspection {
+                run_id: run_id.to_string(),
+                proposal_id: String::new(),
+                phase: CheckpointPhase::Proposed,
+                status: RecoveryStatus::Disabled,
+                last_completed: String::from("nothing (history is off)"),
+                patches: Vec::new(),
+                receipts: Vec::new(),
+                note: String::from("History is off; nothing was persisted or is recovered."),
+            };
+        }
+        let checkpoint = match self.load_latest(run_id) {
+            Ok(Some(checkpoint)) => checkpoint,
+            Ok(None) => {
+                return RecoveryInspection {
+                    run_id: run_id.to_string(),
+                    proposal_id: String::new(),
+                    phase: CheckpointPhase::Proposed,
+                    status: RecoveryStatus::NothingToRecover,
+                    last_completed: String::from("nothing"),
+                    patches: Vec::new(),
+                    receipts: Vec::new(),
+                    note: String::from("No checkpoint exists for this run."),
+                }
+            }
+            Err(reason) => {
+                return RecoveryInspection {
+                    run_id: run_id.to_string(),
+                    proposal_id: String::new(),
+                    phase: CheckpointPhase::Proposed,
+                    status: RecoveryStatus::Corrupt,
+                    last_completed: String::from("unknown"),
+                    patches: Vec::new(),
+                    receipts: Vec::new(),
+                    note: format!("Nothing is resumed from a damaged record: {reason}"),
+                }
+            }
+        };
+        let patches: Vec<PatchInspection> = checkpoint
+            .patches
+            .iter()
+            .map(|patch| inspect_patch(workspace_root, patch))
+            .collect();
+        let stale = expect.is_some_and(|expect| {
+            expect.workspace_id != checkpoint.workspace_id
+                || (matches!(
+                    checkpoint.phase,
+                    CheckpointPhase::Proposed | CheckpointPhase::Verified
+                ) && (expect.workspace_digest != checkpoint.workspace_digest
+                    || expect
+                        .candidate_digest
+                        .as_ref()
+                        .is_some_and(|digest| digest != &checkpoint.candidate_digest)))
+        });
+        let (status, note) = if stale {
+            (
+                RecoveryStatus::Stale,
+                String::from(
+                    "The workspace or candidate changed since this record; its approval is invalid. Dismiss it and re-run the request.",
+                ),
+            )
+        } else {
+            match checkpoint.phase {
+                CheckpointPhase::Proposed => (
+                    RecoveryStatus::ResumeProposal,
+                    String::from(
+                        "The proposal was never verified or approved. Its conversation is gone, so it cannot be resumed here; re-run the request.",
+                    ),
+                ),
+                CheckpointPhase::Verified => (
+                    RecoveryStatus::Reverify,
+                    String::from(
+                        "Verification evidence is only valid for the exact inputs it ran on. Re-run the request so it is verified and approved again.",
+                    ),
+                ),
+                CheckpointPhase::Applying => {
+                    let all_new = patches
+                        .iter()
+                        .all(|patch| patch.state == PatchState::AtNew);
+                    let none_written = patches.iter().all(|patch| {
+                        matches!(patch.state, PatchState::AtBase | PatchState::Missing)
+                    });
+                    let note = if all_new {
+                        String::from(
+                            "Every approved byte is already on disk. Resume records the existing receipts; it writes nothing.",
+                        )
+                    } else if none_written {
+                        String::from(
+                            "No approved byte was written. Resume records that the write never took effect; nothing is repeated.",
+                        )
+                    } else {
+                        String::from(
+                            "The workspace is neither fully written nor fully unchanged. Resume cannot decide this; reconcile the listed files by hand.",
+                        )
+                    };
+                    (RecoveryStatus::NeedsReconciliation, note)
+                }
+                CheckpointPhase::Applied => (
+                    RecoveryStatus::AlreadyApplied,
+                    String::from(
+                        "The write completed. Resume returns the recorded receipts; nothing is executed.",
+                    ),
+                ),
+                CheckpointPhase::Cancelled => (
+                    RecoveryStatus::Cancelled,
+                    String::from("The run was cancelled; there is nothing to resume."),
+                ),
+                CheckpointPhase::Failed => (
+                    RecoveryStatus::Failed,
+                    String::from("The run failed; there is nothing to resume."),
+                ),
+            }
+        };
+        RecoveryInspection {
+            run_id: run_id.to_string(),
+            proposal_id: checkpoint.proposal_id.clone(),
+            phase: checkpoint.phase,
+            status,
+            last_completed: phase_stage(checkpoint.phase).to_string(),
+            patches,
+            receipts: checkpoint.receipts.clone(),
+            note,
+        }
+    }
+
+    /// Establish the truth of an interrupted write from the files themselves
+    /// and record it. Never writes to the workspace and never repeats a patch:
+    /// only the checkpoint's own record changes.
+    pub fn reconcile(&self, run_id: &str, workspace_root: &Path) -> RecoveryInspection {
+        let inspection = self.inspect(run_id, workspace_root, None);
+        if inspection.phase != CheckpointPhase::Applying {
+            return inspection;
+        }
+        let all_new = !inspection.patches.is_empty()
+            && inspection
+                .patches
+                .iter()
+                .all(|patch| patch.state == PatchState::AtNew);
+        let none_written = inspection
+            .patches
+            .iter()
+            .all(|patch| matches!(patch.state, PatchState::AtBase | PatchState::Missing));
+        if all_new {
+            let receipts = inspection
+                .patches
+                .iter()
+                .map(|patch| PatchReceipt {
+                    path: patch.path.clone(),
+                    new_digest: {
+                        let latest = self.load_latest(run_id).ok().flatten();
+                        latest
+                            .and_then(|checkpoint| {
+                                checkpoint
+                                    .patches
+                                    .iter()
+                                    .find(|stored| stored.path == patch.path)
+                                    .map(|stored| stored.new_digest.clone())
+                            })
+                            .unwrap_or_default()
+                    },
+                })
+                .collect();
+            let _ = self.transition(run_id, CheckpointChange::Applied { receipts });
+        } else if none_written {
+            let _ = self.transition(
+                run_id,
+                CheckpointChange::Failed {
+                    detail: String::from(
+                        "reconciled after restart: no approved bytes were written; nothing was repeated",
+                    ),
+                },
+            );
+        }
+        // A mixed state records nothing: only the owner can decide it.
+        self.inspect(run_id, workspace_root, None)
     }
 
     /// Establish what may be resumed. Read-only: calling it twice returns the
@@ -876,6 +1254,133 @@ mod tests {
             store.recover("run-other", &expect()),
             Recovery::NothingToRecover
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    fn world(tag: &str) -> (PathBuf, PathBuf, CheckpointStore, CheckpointPatch) {
+        let root =
+            std::env::temp_dir().join(format!("recall-recovery-{}-{tag}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("lib.rs"), b"base").unwrap();
+        let store = CheckpointStore::open(root.join("store")).unwrap();
+        let patch = CheckpointPatch {
+            path: String::from("lib.rs"),
+            kind: String::from("update"),
+            base_digest: Some(crate::sha256::sha256_hex(b"base")),
+            new_digest: crate::sha256::sha256_hex(b"new"),
+            bytes: String::from("new"),
+        };
+        (root, workspace, store, patch)
+    }
+
+    fn begin_applying(store: &CheckpointStore, patch: &CheckpointPatch) {
+        store
+            .begin(CheckpointStart {
+                run_id: String::from("run-9"),
+                workspace_id: String::from("ws"),
+                workspace_digest: String::from("inputs"),
+                proposal_id: String::from("proposal-9"),
+                candidate_digest: String::from("candidate"),
+                patches: vec![patch.clone()],
+            })
+            .unwrap();
+        store
+            .transition(
+                "run-9",
+                CheckpointChange::Applying {
+                    operation_id: String::from("op-9"),
+                    patches: vec![patch.clone()],
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_write_is_reconciled_from_the_real_file_state() {
+        let (root, workspace, store, patch) = world("at-base");
+        begin_applying(&store, &patch);
+        let inspection = store.inspect("run-9", &workspace, None);
+        assert_eq!(inspection.status, RecoveryStatus::NeedsReconciliation);
+        assert_eq!(inspection.patches[0].state, PatchState::AtBase);
+        let reconciled = store.reconcile("run-9", &workspace);
+        assert_eq!(reconciled.status, RecoveryStatus::Failed);
+        assert_eq!(
+            std::fs::read(workspace.join("lib.rs")).unwrap(),
+            b"base",
+            "reconciliation never wrote"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_write_that_landed_reconciles_to_its_receipts_without_repeating() {
+        let (root, workspace, store, patch) = world("at-new");
+        begin_applying(&store, &patch);
+        std::fs::write(workspace.join("lib.rs"), b"new").unwrap();
+        let reconciled = store.reconcile("run-9", &workspace);
+        assert_eq!(reconciled.status, RecoveryStatus::AlreadyApplied);
+        assert_eq!(reconciled.receipts.len(), 1);
+        assert_eq!(reconciled.receipts[0].new_digest, patch.new_digest);
+        // Repeating the reconciliation returns the same receipts.
+        let again = store.reconcile("run-9", &workspace);
+        assert_eq!(again, reconciled);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_mixed_workspace_state_is_never_decided_automatically() {
+        let (root, workspace, store, patch) = world("mixed");
+        let second = CheckpointPatch {
+            path: String::from("other.rs"),
+            kind: String::from("create"),
+            base_digest: None,
+            new_digest: crate::sha256::sha256_hex(b"other"),
+            bytes: String::from("other"),
+        };
+        store
+            .begin(CheckpointStart {
+                run_id: String::from("run-9"),
+                workspace_id: String::from("ws"),
+                workspace_digest: String::from("inputs"),
+                proposal_id: String::from("proposal-9"),
+                candidate_digest: String::from("candidate"),
+                patches: vec![patch.clone(), second.clone()],
+            })
+            .unwrap();
+        store
+            .transition(
+                "run-9",
+                CheckpointChange::Applying {
+                    operation_id: String::from("op-9"),
+                    patches: vec![patch, second],
+                },
+            )
+            .unwrap();
+        std::fs::write(workspace.join("lib.rs"), b"new").unwrap();
+        let reconciled = store.reconcile("run-9", &workspace);
+        assert_eq!(reconciled.status, RecoveryStatus::NeedsReconciliation);
+        assert_eq!(
+            reconciled.phase,
+            CheckpointPhase::Applying,
+            "nothing was recorded for a state only the owner can decide"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn inspection_never_reads_outside_the_workspace() {
+        let (root, workspace, store, mut patch) = world("escape");
+        patch.path = String::from("../outside.txt");
+        begin_applying(&store, &patch);
+        let inspection = store.inspect("run-9", &workspace, None);
+        assert_eq!(inspection.patches[0].state, PatchState::Other);
         std::fs::remove_dir_all(&root).ok();
     }
 }

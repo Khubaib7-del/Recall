@@ -9,7 +9,7 @@ pub struct Command {
     pub description: &'static str,
 }
 
-pub const COMMANDS: [Command; 26] = [
+pub const COMMANDS: [Command; 27] = [
     Command {
         name: "/home",
         description: "Workspace home screen",
@@ -49,6 +49,10 @@ pub const COMMANDS: [Command; 26] = [
     Command {
         name: "/evidence",
         description: "Evidence from the last agent run",
+    },
+    Command {
+        name: "/recover",
+        description: "Inspect or reconcile interrupted tasks",
     },
     Command {
         name: "/legacy",
