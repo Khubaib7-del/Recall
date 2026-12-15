@@ -1246,7 +1246,10 @@ async fn a_changed_final_selection_is_reverified_before_writing() {
 
 // ---- Review time and preserved outcomes ----
 
-#[tokio::test]
+// Time is paused: the owner's review wait is virtual, so load on the machine
+// cannot shrink the run's budget or race the deadline. The deadline itself is
+// tokio time, the same clock the review wait is measured on.
+#[tokio::test(start_paused = true)]
 async fn owner_review_time_does_not_consume_the_run_deadline() {
     let dir = unique_dir("review-deadline");
     std::fs::write(dir.join("src/data.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
@@ -1321,7 +1324,7 @@ async fn owner_review_time_does_not_consume_the_run_deadline() {
     }
     let request = request.expect("the final review is reached");
     // The owner reads the diff for longer than the whole run deadline.
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    tokio::time::advance(std::time::Duration::from_millis(400)).await;
     let _ = final_tx.send(recall::agent::patch_review::FinalReviewAnswer {
         proposal_id: request.proposal_id().to_string(),
         binding: request.binding(),
@@ -1336,7 +1339,7 @@ async fn owner_review_time_does_not_consume_the_run_deadline() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_later_deadline_does_not_erase_an_owner_rejection() {
     let dir = unique_dir("rejection-preserved");
     std::fs::write(dir.join("src/data.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
@@ -1404,7 +1407,8 @@ async fn a_later_deadline_does_not_erase_an_owner_rejection() {
             break;
         }
     }
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Paused time: the 5 s provider delay and the 400 ms deadline are ordered
+    // deterministically; the run stays genuinely bounded.
     let outcome = run.await.unwrap();
     assert!(
         matches!(outcome.stop, AgentStopReason::BudgetExhausted(_)),

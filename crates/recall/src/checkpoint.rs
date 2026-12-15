@@ -254,10 +254,18 @@ pub enum PatchState {
     AtBase,
     /// The approved bytes are present.
     AtNew,
-    /// The file does not exist (a create that did not run, or a deleted file).
-    Missing,
+    /// Confirmed absent: a patch that expects to create a new file, and the
+    /// target does not exist. This is the only absence that proves nothing
+    /// was written.
+    Absent,
+    /// The file the patch expected to update no longer exists. A file that
+    /// existed before cannot prove that an approved write never happened.
+    MissingTarget,
     /// Neither the base nor the approved content: someone else changed it.
     Other,
+    /// The path could not be inspected (permission denied, I/O error): its
+    /// state is unknown.
+    Unreadable,
 }
 
 impl PatchState {
@@ -265,9 +273,18 @@ impl PatchState {
         match self {
             PatchState::AtBase => "unchanged (base)",
             PatchState::AtNew => "written (approved bytes)",
-            PatchState::Missing => "missing",
+            PatchState::Absent => "not created",
+            PatchState::MissingTarget => "update target missing - outcome unknown",
             PatchState::Other => "different content",
+            PatchState::Unreadable => "unreadable - outcome unknown",
         }
+    }
+
+    /// Whether this state is positive evidence that no approved byte was
+    /// written. Absence of an expected creation and unchanged base content
+    /// qualify; a vanished update target or an unreadable path do not.
+    pub fn proves_unwritten(self) -> bool {
+        matches!(self, PatchState::AtBase | PatchState::Absent)
     }
 }
 
@@ -392,10 +409,22 @@ fn inspect_patch(root: &Path, patch: &CheckpointPatch) -> PatchInspection {
         Some(relative) => {
             let full = root.join(relative);
             match std::fs::symlink_metadata(&full) {
-                Err(_) => PatchState::Missing,
+                // Only a confirmed NotFound for an expected creation is
+                // genuine absence. An update whose target vanished preserves
+                // uncertainty: the write may have happened and lost the file.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if patch.base_digest.is_none() {
+                        PatchState::Absent
+                    } else {
+                        PatchState::MissingTarget
+                    }
+                }
+                // Permission errors and every other metadata failure say
+                // nothing about the file's content.
+                Err(_) => PatchState::Unreadable,
                 Ok(metadata) if !metadata.is_file() || metadata.is_symlink() => PatchState::Other,
                 Ok(_) => match std::fs::read(&full) {
-                    Err(_) => PatchState::Other,
+                    Err(_) => PatchState::Unreadable,
                     Ok(bytes) => {
                         let digest = crate::sha256::sha256_hex(&bytes);
                         if digest == patch.new_digest {
@@ -778,12 +807,22 @@ impl CheckpointStore {
                     ),
                 ),
                 CheckpointPhase::Applying => {
-                    let all_new = patches
+                    let all_new = !patches.is_empty()
+                        && patches
+                            .iter()
+                            .all(|patch| patch.state == PatchState::AtNew);
+                    let none_written = !patches.is_empty()
+                        && patches.iter().all(|patch| patch.state.proves_unwritten());
+                    let uncertain: Vec<&str> = patches
                         .iter()
-                        .all(|patch| patch.state == PatchState::AtNew);
-                    let none_written = patches.iter().all(|patch| {
-                        matches!(patch.state, PatchState::AtBase | PatchState::Missing)
-                    });
+                        .filter(|patch| {
+                            matches!(
+                                patch.state,
+                                PatchState::MissingTarget | PatchState::Unreadable
+                            )
+                        })
+                        .map(|patch| patch.path.as_str())
+                        .collect();
                     let note = if all_new {
                         String::from(
                             "Every approved byte is already on disk. Resume records the existing receipts; it writes nothing.",
@@ -791,6 +830,11 @@ impl CheckpointStore {
                     } else if none_written {
                         String::from(
                             "No approved byte was written. Resume records that the write never took effect; nothing is repeated.",
+                        )
+                    } else if !uncertain.is_empty() {
+                        format!(
+                            "The outcome is unknown for {}: a file could not be read or an update target is gone. Resume records nothing and repeats nothing; reconcile the listed files by hand.",
+                            uncertain.join(", ")
                         )
                     } else {
                         String::from(
@@ -827,6 +871,36 @@ impl CheckpointStore {
         }
     }
 
+    /// The receipts for a write that is already fully on disk, taken from the
+    /// durable record itself. A stored patch without a digest is an error, not
+    /// an empty receipt.
+    fn existing_receipts(
+        &self,
+        run_id: &str,
+        inspection: &RecoveryInspection,
+    ) -> Result<Vec<PatchReceipt>, String> {
+        let checkpoint = self
+            .load_latest(run_id)?
+            .ok_or_else(|| format!("run {run_id} has no checkpoint"))?;
+        inspection
+            .patches
+            .iter()
+            .map(|patch| {
+                checkpoint
+                    .patches
+                    .iter()
+                    .find(|stored| stored.path == patch.path)
+                    .map(|stored| PatchReceipt {
+                        path: patch.path.clone(),
+                        new_digest: stored.new_digest.clone(),
+                    })
+                    .ok_or_else(|| {
+                        format!("the checkpoint has no recorded digest for {}", patch.path)
+                    })
+            })
+            .collect()
+    }
+
     /// Establish the truth of an interrupted write from the files themselves
     /// and record it. Never writes to the workspace and never repeats a patch:
     /// only the checkpoint's own record changes.
@@ -840,43 +914,44 @@ impl CheckpointStore {
                 .patches
                 .iter()
                 .all(|patch| patch.state == PatchState::AtNew);
-        let none_written = inspection
-            .patches
-            .iter()
-            .all(|patch| matches!(patch.state, PatchState::AtBase | PatchState::Missing));
-        if all_new {
-            let receipts = inspection
+        // Only positive evidence counts: a missing update target or an
+        // unreadable path cannot prove that the write never happened.
+        let none_written = !inspection.patches.is_empty()
+            && inspection
                 .patches
                 .iter()
-                .map(|patch| PatchReceipt {
-                    path: patch.path.clone(),
-                    new_digest: {
-                        let latest = self.load_latest(run_id).ok().flatten();
-                        latest
-                            .and_then(|checkpoint| {
-                                checkpoint
-                                    .patches
-                                    .iter()
-                                    .find(|stored| stored.path == patch.path)
-                                    .map(|stored| stored.new_digest.clone())
-                            })
-                            .unwrap_or_default()
-                    },
+                .all(|patch| patch.state.proves_unwritten());
+        let recorded = if all_new {
+            self.existing_receipts(run_id, &inspection)
+                .and_then(|receipts| {
+                    self.transition(run_id, CheckpointChange::Applied { receipts })
+                        .map(|_| ())
                 })
-                .collect();
-            let _ = self.transition(run_id, CheckpointChange::Applied { receipts });
         } else if none_written {
-            let _ = self.transition(
+            self.transition(
                 run_id,
                 CheckpointChange::Failed {
                     detail: String::from(
                         "reconciled after restart: no approved bytes were written; nothing was repeated",
                     ),
                 },
+            )
+            .map(|_| ())
+        } else {
+            // A mixed or unknown state records nothing: only the owner can
+            // decide it.
+            return inspection;
+        };
+        // Report what the durable record actually says now - never what the
+        // failed transition intended.
+        let mut after = self.inspect(run_id, workspace_root, None);
+        if let Err(error) = recorded {
+            after.note = format!(
+                "{} The checkpoint could not record this reconciliation: {error}. Nothing in the workspace was repeated; inspect it again before dismissing.",
+                after.note
             );
         }
-        // A mixed state records nothing: only the owner can decide it.
-        self.inspect(run_id, workspace_root, None)
+        after
     }
 
     /// Establish what may be resumed. Read-only: calling it twice returns the
@@ -1378,6 +1453,93 @@ mod recovery_tests {
         begin_applying(&store, &patch);
         let inspection = store.inspect("run-9", &workspace, None);
         assert_eq!(inspection.patches[0].state, PatchState::Other);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_missing_update_target_cannot_prove_the_write_never_happened() {
+        let (root, workspace, store, patch) = world("missing-target");
+        begin_applying(&store, &patch);
+        // The file the patch was prepared from disappears after the record.
+        std::fs::remove_file(workspace.join("lib.rs")).unwrap();
+        let inspection = store.inspect("run-9", &workspace, None);
+        assert_eq!(inspection.patches[0].state, PatchState::MissingTarget);
+        assert!(inspection.note.contains("unknown"), "{}", inspection.note);
+        let reconciled = store.reconcile("run-9", &workspace);
+        assert_eq!(reconciled.status, RecoveryStatus::NeedsReconciliation);
+        assert_eq!(
+            reconciled.phase,
+            CheckpointPhase::Applying,
+            "a vanished update target is not evidence that nothing was written"
+        );
+        assert!(
+            !workspace.join("lib.rs").exists(),
+            "reconciliation never wrote or recreated anything"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_absent_expected_creation_is_genuine_absence() {
+        let (root, workspace, store, _patch) = world("absent-create");
+        let create = CheckpointPatch {
+            path: String::from("new.rs"),
+            kind: String::from("create"),
+            base_digest: None,
+            new_digest: crate::sha256::sha256_hex(b"created"),
+            bytes: String::from("created"),
+        };
+        begin_applying(&store, &create);
+        let inspection = store.inspect("run-9", &workspace, None);
+        assert_eq!(inspection.patches[0].state, PatchState::Absent);
+        let reconciled = store.reconcile("run-9", &workspace);
+        assert_eq!(reconciled.status, RecoveryStatus::Failed);
+        assert!(!workspace.join("new.rs").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_metadata_error_is_not_absence() {
+        let (root, workspace, store, mut patch) = world("metadata-error");
+        // An interior NUL makes the OS reject the path on every platform:
+        // that is an inspection failure, not proof the file is gone.
+        patch.path = String::from("bad\u{0}name.rs");
+        begin_applying(&store, &patch);
+        let inspection = store.inspect("run-9", &workspace, None);
+        assert_eq!(inspection.patches[0].state, PatchState::Unreadable);
+        let reconciled = store.reconcile("run-9", &workspace);
+        assert_eq!(reconciled.status, RecoveryStatus::NeedsReconciliation);
+        assert_eq!(reconciled.phase, CheckpointPhase::Applying);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_reconciliation_that_cannot_be_persisted_says_so() {
+        let (root, workspace, store, patch) = world("persist-failure");
+        begin_applying(&store, &patch);
+        // A directory where the next version's temporary file belongs makes
+        // only the transition's write fail, deterministically on every
+        // platform; the chain itself still reads cleanly.
+        std::fs::create_dir(root.join("store").join("run-9").join("v3.json.tmp")).unwrap();
+        let reconciled = store.reconcile("run-9", &workspace);
+        assert!(
+            reconciled
+                .note
+                .contains("could not record this reconciliation"),
+            "{}",
+            reconciled.note
+        );
+        assert_eq!(
+            reconciled.status,
+            RecoveryStatus::NeedsReconciliation,
+            "an unrecorded reconciliation is never reported as recorded"
+        );
+        assert_eq!(reconciled.phase, CheckpointPhase::Applying);
+        assert_eq!(
+            std::fs::read(workspace.join("lib.rs")).unwrap(),
+            b"base",
+            "nothing was written to the workspace"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 }

@@ -2412,7 +2412,9 @@ async fn handle_edit_candidate(
     if *cancel.borrow() {
         return EditStep::Stop(AgentStopReason::Cancelled);
     }
-    let review_started = std::time::Instant::now();
+    // Measured on the same clock as the run deadline: the wait is added back
+    // to it exactly, and tests can control that clock deterministically.
+    let review_started = tokio::time::Instant::now();
     let answer = match wait_patch(patches, &proposal, cancel).await {
         PromptWait::Answered(answer) => answer,
         PromptWait::Cancelled => return EditStep::Stop(AgentStopReason::Cancelled),
@@ -2543,7 +2545,7 @@ async fn handle_edit_candidate(
         )
         .await;
         emit(events, AgentEvent::State(AgentState::AwaitingFinalReview)).await;
-        let final_started = std::time::Instant::now();
+        let final_started = tokio::time::Instant::now();
         let answer = match wait_final(final_gate, &request, cancel).await {
             PromptWait::Answered(answer) => answer,
             PromptWait::Cancelled => return EditStep::Stop(AgentStopReason::Cancelled),
