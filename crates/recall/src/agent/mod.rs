@@ -1202,6 +1202,14 @@ pub async fn run_agent<T: AgentTransport>(
                     .await;
             }
 
+            // Every tool execution inside a repair cycle is repair work,
+            // charged before it runs.
+            if let Err(stop) = repair.charge_tool_call() {
+                return progress
+                    .finish(events, repair_stop_reason(stop), None)
+                    .await;
+            }
+
             let operation_id =
                 new_operation_id(call.tool_kind().expect("control calls were handled above"));
             let Some(tool_request) = call.to_request(operation_id) else {
@@ -1544,7 +1552,9 @@ async fn decide_failure(
                 })),
             )
             .await;
-            if let Err(stop) = repair.charge_revision(report, proposal.patch_count()) {
+            // The bounded findings are what the next request carries: charge
+            // them before the note enters the observation.
+            if let Err(stop) = repair.charge_diagnostic_bytes(diagnostics.len() as u64) {
                 emit(
                     events,
                     AgentEvent::Verification(Box::new(VerificationUpdate::RepairStopped {
@@ -1835,6 +1845,21 @@ async fn handle_edit_candidate(
         }
     }
 
+    // The patches a revision prepared are repair work: charge them before
+    // they are reviewed or verified.
+    if baseline.is_some() {
+        if let Err(stop) = repair.charge_edits(proposal.patch_count()) {
+            emit(
+                events,
+                AgentEvent::Verification(Box::new(VerificationUpdate::RepairStopped {
+                    reason: stop.label(),
+                })),
+            )
+            .await;
+            return EditStep::Stop(repair_stop_reason(stop));
+        }
+    }
+
     // 1. Initial candidate selection: which patches should be verified.
     let request = PatchReviewRequest::new(workspace, proposal.clone());
     emit(
@@ -1903,6 +1928,7 @@ async fn handle_edit_candidate(
         &proposal,
         &selected,
         &effective,
+        repair,
         cancel.clone(),
         events,
     )
@@ -1910,6 +1936,11 @@ async fn handle_edit_candidate(
     *last_verification = Some(report.outcome);
     if *cancel.borrow() || report.outcome == VerificationOutcome::Cancelled {
         return EditStep::Stop(AgentStopReason::Cancelled);
+    }
+    // A launch budget exhausted during the run is the stop reason, not an
+    // unrepairable verification outcome.
+    if let Some(stop) = repair.take_stop() {
+        return EditStep::Stop(repair_stop_reason(stop));
     }
     let mut permitted = session.policy.permits_apply(report.outcome);
     if !permitted {
@@ -2010,6 +2041,7 @@ async fn handle_edit_candidate(
                 &proposal,
                 &verified_selection,
                 &effective,
+                repair,
                 cancel.clone(),
                 events,
             )
@@ -2017,6 +2049,9 @@ async fn handle_edit_candidate(
             *last_verification = Some(report.outcome);
             if *cancel.borrow() || report.outcome == VerificationOutcome::Cancelled {
                 return EditStep::Stop(AgentStopReason::Cancelled);
+            }
+            if let Some(stop) = repair.take_stop() {
+                return EditStep::Stop(repair_stop_reason(stop));
             }
             permitted = session.policy.permits_apply(report.outcome);
             if !permitted {
@@ -2104,6 +2139,9 @@ async fn handle_edit_candidate(
             }
         }
         *baseline = None;
+        // The repair cycle is over: later work (the closing answer) belongs
+        // to the task, not to the repair budget.
+        repair.end_cycle();
         let note = if report.is_verified() {
             format!("verified and applied ({})", report.outcome.label())
         } else {
@@ -2132,6 +2170,7 @@ async fn verify_proposal(
     proposal: &edit::EditProposal,
     selected: &[usize],
     requested: &[VerificationCapability],
+    repair: &mut RepairCoordinator,
     cancel: watch::Receiver<bool>,
     events: &mut Sender<AgentEvent>,
 ) -> VerificationReport {
@@ -2294,7 +2333,15 @@ async fn verify_proposal(
     let mut on_event = move |stage_event: VerificationStageEvent| {
         let _ = progress_tx.send(stage_event);
     };
-    let evidence = verifier.run(prepared, gate, cancel, &mut on_event).await;
+    let evidence = verifier
+        .run(
+            prepared,
+            gate,
+            cancel,
+            &mut on_event,
+            Some(repair as &mut dyn crate::verification::LaunchBudget),
+        )
+        .await;
     drop(on_event);
     forwarder.await.ok();
     let report = VerificationReport::from_evidence(evidence);

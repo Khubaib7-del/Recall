@@ -371,6 +371,21 @@ pub enum VerificationStageEvent {
     CleaningUp,
 }
 
+/// A launch budget the verification run consults *before* dispatching a
+/// program and reconciles when the reserved launch does not happen.
+///
+/// The engine does not know who counts the launches (the agent's repair
+/// coordinator today); it only guarantees that every reservation is either
+/// consumed by a dispatch or released by exactly one non-dispatch path.
+pub trait LaunchBudget: Send {
+    /// Reserve one program launch. `Err` is the exhausted bound's label; the
+    /// stage is not started and neither is any later stage.
+    fn reserve(&mut self, capability: VerificationCapability) -> Result<(), String>;
+    /// The reserved launch did not happen (skipped, denied or cancelled before
+    /// dispatch): return it to the budget.
+    fn release(&mut self, capability: VerificationCapability);
+}
+
 /// Everything the owner sees before approving one program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerificationApproval {
@@ -1055,6 +1070,7 @@ impl Verifier {
         gate: &mut VerificationGate,
         mut cancel: watch::Receiver<bool>,
         on_event: &mut (dyn FnMut(VerificationStageEvent) + Send),
+        mut budget: Option<&mut dyn LaunchBudget>,
     ) -> VerificationEvidence {
         let started = Instant::now();
         let PreparedVerification {
@@ -1145,6 +1161,15 @@ impl Verifier {
                 selected: selected.clone(),
                 request_fingerprint: request.fingerprint(),
             };
+            // Reserve the launch before the owner is asked: an exhausted
+            // budget never produces a pointless approval prompt.
+            if let Some(budget) = budget.as_mut() {
+                if let Err(reason) = budget.reserve(stage.capability) {
+                    notes.push(format!("{reason}; the remaining stages were not started"));
+                    skipped.extend(plan.stages[index..].iter().map(|stage| stage.capability));
+                    break;
+                }
+            }
             on_event(VerificationStageEvent::ApprovalNeeded(Box::new(
                 approval.clone(),
             )));
@@ -1152,18 +1177,27 @@ impl Verifier {
                 biased;
                 _ = cancel.changed() => {
                     cancelled = true;
+                    if let Some(budget) = budget.as_mut() {
+                        budget.release(stage.capability);
+                    }
                     skipped.extend(plan.stages[index..].iter().map(|stage| stage.capability));
                     break;
                 }
                 decision = gate.ask(&approval) => decision,
             };
             if decision == VerificationDecision::Skip {
+                if let Some(budget) = budget.as_mut() {
+                    budget.release(stage.capability);
+                }
                 skipped.extend(plan.stages[index..].iter().map(|stage| stage.capability));
                 break;
             }
             let execution = decision.execution().unwrap_or(ExecutionDecision::Deny);
             let mut grant = self.authority.decide(&request, execution);
             if grant.is_none() {
+                if let Some(budget) = budget.as_mut() {
+                    budget.release(stage.capability);
+                }
                 stages.push(StageResult {
                     capability: stage.capability,
                     outcome: VerificationOutcome::PermissionDenied,

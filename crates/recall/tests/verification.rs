@@ -120,7 +120,9 @@ async fn run_prepared(
     let mut on_event = |event: recall::verification::VerificationStageEvent| {
         events.push(format!("{event:?}").chars().take(120).collect());
     };
-    let evidence = verifier.run(prepared, gate, cancel_rx, &mut on_event).await;
+    let evidence = verifier
+        .run(prepared, gate, cancel_rx, &mut on_event, None)
+        .await;
     (evidence, events)
 }
 
@@ -581,7 +583,7 @@ async fn a_pre_cancelled_verification_runs_nothing_and_cleans_up() {
     let mut gate = scripted(vec![VerificationDecision::AllowOnce]);
     let mut on_event = |_event: recall::verification::VerificationStageEvent| {};
     let evidence = verifier
-        .run(prepared, &mut gate, cancel_rx, &mut on_event)
+        .run(prepared, &mut gate, cancel_rx, &mut on_event, None)
         .await;
     assert_eq!(evidence.outcome, VerificationOutcome::Cancelled);
     assert!(!evidence.is_verified());
