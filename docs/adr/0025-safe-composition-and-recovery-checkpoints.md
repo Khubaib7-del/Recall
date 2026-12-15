@@ -29,7 +29,11 @@ A continuation is another provider request, so it stays inside the request budge
 
 ### 4. Checkpoints are versioned evidence with explicit recovery
 
-`checkpoint.rs` stores, in the private application data directory only, one digest-chained record per proposal: workspace identity and inputs digest, candidate binding, verification snapshot and evidence digests, the exact approved patches, the write operation identity and the approval binding. Every transition appends an immutable version; a missing, reordered or edited version is detected and reported as corrupt, never partially trusted. Recovery is read-only and idempotent:
+`checkpoint.rs` stores, in the private application data directory only, one digest-chained record per proposal: workspace identity and inputs digest, candidate binding, verification snapshot and evidence digests, the exact approved patches, the write operation identity and the approval binding. Every transition appends an immutable version; a missing, reordered or edited version is detected and reported as corrupt, never partially trusted.
+
+Checkpoint availability is three distinct states, never collapsed into one: **history off** (an explicit owner choice that persists nothing), **storage available**, and **storage failed**. A failure to initialize storage or persist the write intent blocks the write with a note; it is never treated as history-off. Proposal and verification records are best-effort (nothing is written yet), but any persistence error is retained so the write path fails closed. After a write, a receipt that cannot be saved is reported as uncertainty: the record stays `applying`, so recovery shows it as needing reconciliation and never repeats it.
+
+Recovery is read-only and idempotent:
 
 | Recorded phase | Recovery |
 |---|---|
@@ -40,6 +44,8 @@ A continuation is another provider request, so it stays inside the request budge
 | applied | the same receipts on every call - a completed write is never repeated |
 | cancelled / failed | the recorded state |
 
+The terminal exposes this as `/recover`: workspace-scoped discovery of this workspace's checkpoints, a small prompt with the last recorded stage and status, and explicit Inspect, Resume safely and Dismiss actions (keyboard and mouse, unarmed until navigated). Resume never writes to the workspace: for an interrupted write it reads the files and either records the existing receipts (every approved byte is present), records that the write never took effect (every file is still at its base), or refuses a mixed state that only the owner can decide. It never resumes execution or repeats an effect.
+
 Checkpoints follow history mode (nothing is written when history is off), hold no provider payloads or credentials, and refuse a patch containing a secret-like pattern. The agent records the proposal, verification and write intent; a write whose intent cannot be persisted does not happen.
 
 ## Consequences
@@ -47,7 +53,7 @@ Checkpoints follow history mode (nothing is written when history is off), hold n
 - `Enter` sends only in the opt-in single-line mode; the README and hints state the real bindings.
 - The edit path gains one durable write between the final approval and the write itself; a store failure blocks the write with a note rather than proceeding unrecorded.
 - A truncated answer costs one or two extra requests within existing budgets, and its text is joined rather than dropped.
-- Recovery is an engine API today; surfacing a recovery inbox in the terminal remains follow-up work.
+- Recovery is reachable from the terminal (`/recover`) for this workspace; cross-workspace discovery and a recovery inbox on startup remain follow-up work.
 
 ## Alternatives rejected
 

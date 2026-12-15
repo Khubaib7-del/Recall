@@ -175,7 +175,7 @@ CLI:
 | `recall atlas stats\|symbols [query]\|inspect <symbol>\|dependencies <symbol>\|references <symbol>\|duplicates [--root DIR]` | Inspect the source graph (offline, read-only) |
 | `recall support` | Platform support matrix |
 
-Slash commands in the workspace: `/home` `/open` `/projects` `/explorer` `/account` `/project [trust|untrust|share ...]` `/files [path] [--depth N]` `/search-code <query> [--regex] [-i] [--glob G] [--path P] [--context N]` `/read <path> [start end]` `/evidence` `/new` `/clear` `/chats` `/resume` `/search` `/rename` `/history` `/settings` `/copy [n]` `/legacy` `/status` `/login` `/logout` `/demo` `/help` `/quit` (alias `/exit`).
+Slash commands in the workspace: `/home` `/open` `/projects` `/explorer` `/account` `/project [trust|untrust|share ...]` `/files [path] [--depth N]` `/search-code <query> [--regex] [-i] [--glob G] [--path P] [--context N]` `/read <path> [start end]` `/evidence` `/recover` `/new` `/clear` `/chats` `/resume` `/search` `/rename` `/history` `/settings` `/copy [n]` `/legacy` `/status` `/login` `/logout` `/demo` `/help` `/quit` (alias `/exit`).
 
 Keyboard:
 
@@ -184,6 +184,7 @@ Keyboard:
 - **Sidebar** - `Up/Down` (`k`/`j`), `Enter` open, `r`/`F2` rename, `d`/`Delete` delete, `n` new chat, `/` or `Ctrl+F` search, `Esc` close.
 - **Edit review** - `Up/Down` select a patch, `y` apply, `n` reject, `a`/`r` decide all, `Enter` confirm (undecided patches are rejected), `Esc` reject all, `PgUp/PgDn`/wheel scroll, `Ctrl+C` cancel the run.
 - **Approvals** - clicks work on every option; from the keyboard, `Tab`/arrows arm and move between choices and `Enter` activates only the focused one. `Esc` declines. A pasted key stream cannot decide an approval.
+- **Recovery** - `/recover` lists this workspace's checkpoints. `Up/Down` select, `Tab`/arrows reach `[Inspect] [Resume safely] [Dismiss]`, `Enter` activates. Resume never writes to the workspace: it records existing receipts for a completed write, records that an interrupted write never took effect, or refuses a mixed state that needs your decision.
 - **Mouse** - wheel routes by pointer position (sidebar, composer or transcript); clicks open sidebar rows, the New chat entry, palette rows and code headers; the composer supports click, drag and double-click, and the `[ Send ]` button is clickable.
 
 ## Architecture
