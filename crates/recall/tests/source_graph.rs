@@ -1320,3 +1320,65 @@ fn a_session_keeps_its_index_current_after_edits_and_never_crosses_workspaces() 
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&other_dir).ok();
 }
+
+#[test]
+fn a_session_follows_rename_restore_cancellation_and_stale_references() {
+    let dir = query_project("query-session-lifecycle");
+    let scope = scope(&dir);
+    let mut session = AtlasSession::new(scope.workspace_id());
+    session
+        .sync(&scope, &SourceIndexLimits::defaults(), &Cancellation::new())
+        .unwrap();
+
+    // A file renamed on disk: the old path disappears, the new one is indexed.
+    std::fs::rename(dir.join("src/other.rs"), dir.join("src/moved.rs")).unwrap();
+    let report = session
+        .sync(&scope, &SourceIndexLimits::defaults(), &Cancellation::new())
+        .unwrap();
+    assert!(report.renames.iter().any(|rename| rename.to == "src/moved.rs"));
+    assert!(session.index().file("src/other.rs").is_none());
+    assert!(session.index().file("src/moved.rs").is_some());
+
+    // Restored: the graph agrees with a fresh scan of the same tree.
+    std::fs::rename(dir.join("src/moved.rs"), dir.join("src/other.rs")).unwrap();
+    session
+        .sync(&scope, &SourceIndexLimits::defaults(), &Cancellation::new())
+        .unwrap();
+    let (fresh, _) = index(&dir);
+    let files = |source: &SourceIndex| -> Vec<(String, String)> {
+        source
+            .files()
+            .map(|record| (record.path.clone(), record.digest.clone()))
+            .collect()
+    };
+    assert_eq!(files(session.index()), files(&fresh));
+
+    // A cancelled operation stops honestly and the next one recovers.
+    let cancelled = Cancellation::new();
+    cancelled.cancel();
+    let report = session
+        .sync(&scope, &SourceIndexLimits::defaults(), &cancelled)
+        .unwrap();
+    assert_eq!(report.stop, Some(IndexStop::Cancelled));
+    session
+        .sync(&scope, &SourceIndexLimits::defaults(), &Cancellation::new())
+        .unwrap();
+
+    // A symbol removed outside Recall is gone from the next answer: the
+    // query syncs before it reads, so a stale reference is never reported.
+    write(&dir, "src/twin.rs", b"pub fn shared() {}\n");
+    let (result, _) = session
+        .query(
+            &scope,
+            &AtlasQuery::Symbols {
+                text: String::from("sum_pair"),
+                limit: 5,
+            },
+            &SourceIndexLimits::defaults(),
+            &AtlasQueryLimits::defaults(),
+            &Cancellation::new(),
+        )
+        .unwrap();
+    assert!(result.symbols.is_empty(), "{:?}", result.symbols);
+    std::fs::remove_dir_all(&dir).ok();
+}
