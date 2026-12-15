@@ -151,6 +151,9 @@ struct ObservationProvider {
     whole_file: Mutex<Vec<(String, String)>>,
     last_any: Mutex<Option<String>>,
     on_request: Mutex<Box<dyn FnMut(usize) + Send>>,
+    /// A deliberate provider delay for deadline tests: from a request index
+    /// on, the provider takes this long.
+    delay_ms: Mutex<Option<(usize, u64)>>,
 }
 
 impl ObservationProvider {
@@ -162,7 +165,12 @@ impl ObservationProvider {
             whole_file: Mutex::new(Vec::new()),
             last_any: Mutex::new(None),
             on_request: Mutex::new(Box::new(|_| {})),
+            delay_ms: Mutex::new(None),
         }
+    }
+
+    fn set_delay(&self, from_request: usize, delay_ms: u64) {
+        *self.delay_ms.lock().unwrap() = Some((from_request, delay_ms));
     }
 
     fn whole_file_digests(&self) -> Vec<(String, String)> {
@@ -228,6 +236,12 @@ impl AgentTransport for ObservationProvider {
             requests.len() - 1
         };
         (self.on_request.lock().unwrap())(index);
+        let delay = *self.delay_ms.lock().unwrap();
+        if let Some((from, delay)) = delay {
+            if index >= from {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+        }
         if let Some(content) = last_tool_result(request) {
             self.note_observation(&content);
         }
@@ -902,12 +916,35 @@ async fn calculator_acceptance_reads_repairs_verifies_and_applies() {
     assert_eq!(summary.failed, 0);
 
     // The approved application replaced the example implementation.
-    let written = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+    let written_bytes = std::fs::read(dir.join("src/lib.rs")).unwrap();
+    let written = String::from_utf8(written_bytes.clone()).unwrap();
     assert_eq!(written, FIXED_CALCULATOR);
     assert!(!written.contains("left - right"));
+    assert_eq!(
+        recall::sha256::sha256_hex(&written_bytes),
+        recall::sha256::sha256_hex(FIXED_CALCULATOR.as_bytes()),
+        "the applied bytes are exactly the verified ones"
+    );
     assert!(
         !dir.join("target").exists(),
         "verification ran in a disposable copy"
+    );
+    // Independent rerun: the resulting project's own tests, outside the engine.
+    let rerun = std::process::Command::new("cargo")
+        .args(["test", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .expect("cargo runs");
+    assert!(
+        rerun.status.success(),
+        "the applied project fails its own tests:\n{}\n{}",
+        String::from_utf8_lossy(&rerun.stdout),
+        String::from_utf8_lossy(&rerun.stderr)
+    );
+    let summary = String::from_utf8_lossy(&rerun.stdout);
+    assert!(
+        summary.contains("9 passed") || summary.contains("9 passed; 0 failed"),
+        "all nine tests ran: {summary}"
     );
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1194,4 +1231,601 @@ async fn a_changed_final_selection_is_reverified_before_writing() {
         "the rejected patch was never written"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- Review time and preserved outcomes ----
+
+#[tokio::test]
+async fn owner_review_time_does_not_consume_the_run_deadline() {
+    let dir = unique_dir("review-deadline");
+    std::fs::write(dir.join("src/data.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
+    let transport = ObservationProvider::new(
+        ProviderProfile::subq_savant_1_4(),
+        vec![
+            Turn::Read(read_call("src/data.rs")),
+            Turn::Edit {
+                contents: vec![(
+                    String::from("src/data.rs"),
+                    String::from("pub fn value() -> u8 { 2 }\n"),
+                )],
+                verification: Vec::new(),
+                any_digest: false,
+            },
+            Turn::Answer(String::from("Updated.")),
+        ],
+    );
+    let scope = scope_for(&dir);
+    let workspace = scope.workspace_id().to_string();
+    let consent = ProviderConsent::new();
+    consent.grant_session();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let _keep_cancel = cancel_tx;
+    let (mut events_tx, mut events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
+    let (final_tx, final_rx) = tokio::sync::oneshot::channel();
+    let config = AgentConfig {
+        run_id: String::from("run-review-deadline"),
+        question: String::from("Update the file."),
+        workspace: WorkspaceSummary {
+            id: workspace,
+            name: String::from("r2e"),
+            kind: String::from("directory"),
+        },
+        history: Vec::<HistoryMessage>::new(),
+        // Shorter than the review the owner will take below.
+        limits: AgentLimits {
+            deadline: Some(std::time::Duration::from_millis(250)),
+            ..AgentLimits::defaults()
+        },
+    };
+    let run = tokio::spawn(async move {
+        run_agent(
+            config,
+            &transport,
+            scope,
+            consent,
+            ApprovalGate::Scripted(VecDeque::new()),
+            PatchGate::Scripted(vec![vec![PatchDecision::Apply]].into()),
+            VerificationRun {
+                session: VerificationSession::disabled(),
+                gate: VerificationGate::Scripted(VecDeque::new()),
+                isolation: IsolationGate::Denied,
+                finals: FinalGate::Channel(final_rx),
+            },
+            cancel_rx,
+            &mut events_tx,
+        )
+        .await
+    });
+    let mut request = None;
+    while let Some(event) = events_rx.recv().await {
+        match event {
+            AgentEvent::FinalReviewNeeded { request: pending } => {
+                request = Some(*pending);
+                break;
+            }
+            AgentEvent::Finished(_) => break,
+            _ => {}
+        }
+    }
+    let request = request.expect("the final review is reached");
+    // The owner reads the diff for longer than the whole run deadline.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let _ = final_tx.send(recall::agent::patch_review::FinalReviewAnswer {
+        proposal_id: request.proposal_id().to_string(),
+        binding: request.binding(),
+        decisions: vec![PatchDecision::Apply],
+    });
+    let outcome = run.await.unwrap();
+    assert_eq!(outcome.stop, AgentStopReason::Completed, "{outcome:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/data.rs")).unwrap(),
+        "pub fn value() -> u8 { 2 }\n"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_later_deadline_does_not_erase_an_owner_rejection() {
+    let dir = unique_dir("rejection-preserved");
+    std::fs::write(dir.join("src/data.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
+    let transport = ObservationProvider::new(
+        ProviderProfile::subq_savant_1_4(),
+        vec![
+            Turn::Read(read_call("src/data.rs")),
+            Turn::Edit {
+                contents: vec![(
+                    String::from("src/data.rs"),
+                    String::from("pub fn value() -> u8 { 2 }\n"),
+                )],
+                verification: Vec::new(),
+                any_digest: false,
+            },
+            Turn::Answer(String::from("Updated.")),
+        ],
+    );
+    // The model's turn after the rejection outlasts the run deadline.
+    transport.set_delay(2, 5_000);
+    let scope = scope_for(&dir);
+    let workspace = scope.workspace_id().to_string();
+    let consent = ProviderConsent::new();
+    consent.grant_session();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let _keep_cancel = cancel_tx;
+    let (mut events_tx, mut events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
+    let config = AgentConfig {
+        run_id: String::from("run-rejection-preserved"),
+        question: String::from("Update the file."),
+        workspace: WorkspaceSummary {
+            id: workspace,
+            name: String::from("r2e"),
+            kind: String::from("directory"),
+        },
+        history: Vec::<HistoryMessage>::new(),
+        limits: AgentLimits {
+            deadline: Some(std::time::Duration::from_millis(400)),
+            ..AgentLimits::defaults()
+        },
+    };
+    let run = tokio::spawn(async move {
+        run_agent(
+            config,
+            &transport,
+            scope,
+            consent,
+            ApprovalGate::Scripted(VecDeque::new()),
+            PatchGate::Scripted(vec![vec![PatchDecision::Reject]].into()),
+            VerificationRun {
+                session: VerificationSession::disabled(),
+                gate: VerificationGate::Scripted(VecDeque::new()),
+                isolation: IsolationGate::Denied,
+                finals: FinalGate::Scripted(VecDeque::new()),
+            },
+            cancel_rx,
+            &mut events_tx,
+        )
+        .await
+    });
+    // Reject the proposal, then let the model's slow next turn hit the deadline.
+    while let Some(event) = events_rx.recv().await {
+        if let AgentEvent::PatchReviewNeeded { .. } = event {
+            break;
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let outcome = run.await.unwrap();
+    assert!(
+        matches!(outcome.stop, AgentStopReason::BudgetExhausted(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        outcome.task,
+        recall::agent::TaskOutcome::Blocked,
+        "the owner's rejection is preserved, not reported as a model failure"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/data.rs")).unwrap(),
+        "pub fn value() -> u8 { 1 }\n"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- PR #32 follow-up: every repair budget is charged in production ----
+
+/// The owner's working baseline: compiles and its one test passes.
+const BASELINE_TEST_LIB: &str = "\
+pub fn add(left: i64, right: i64) -> i64 { left + right }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn adds() { assert_eq!(super::add(2, 3), 5); }
+}
+";
+
+/// Compiles, but the unit test really fails - so the first verification runs
+/// both the build and the test stage.
+const FAILING_TEST_LIB: &str = "\
+pub fn add(left: i64, right: i64) -> i64 { left - right }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn adds() { assert_eq!(super::add(2, 3), 5); }
+}
+";
+
+const PASSING_TEST_LIB: &str = "\
+pub fn add(left: i64, right: i64) -> i64 { left + right }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn adds() { assert_eq!(super::add(2, 3), 5); }
+}
+";
+
+/// Proposes a fixed sequence of src/lib.rs contents after one read, then
+/// answers. Each proposal may name extra verification capabilities.
+struct BudgetRepairProvider {
+    profile: ProviderProfile,
+    proposals: Mutex<VecDeque<(String, Vec<&'static str>)>>,
+    phase: Mutex<usize>,
+    digest: Mutex<Option<String>>,
+    edit_turns: Mutex<usize>,
+}
+
+impl BudgetRepairProvider {
+    fn new(proposals: Vec<(&str, Vec<&'static str>)>) -> Self {
+        Self {
+            profile: ProviderProfile::subq_savant_1_4(),
+            proposals: Mutex::new(
+                proposals
+                    .into_iter()
+                    .map(|(content, verification)| (content.to_string(), verification))
+                    .collect(),
+            ),
+            phase: Mutex::new(0),
+            digest: Mutex::new(None),
+            edit_turns: Mutex::new(0),
+        }
+    }
+
+    fn edit_turns(&self) -> usize {
+        *self.edit_turns.lock().unwrap()
+    }
+}
+
+impl AgentTransport for BudgetRepairProvider {
+    fn profile(&self) -> &ProviderProfile {
+        &self.profile
+    }
+
+    async fn complete(
+        &self,
+        request: &AgentModelRequest,
+        _cancel: watch::Receiver<bool>,
+        _events: &mut tokio::sync::mpsc::Sender<AgentEvent>,
+    ) -> Result<AgentModelReply, ProviderError> {
+        if let Some(content) = last_tool_result(request) {
+            if let Some((_path, digest)) = whole_file_digest(&content) {
+                *self.digest.lock().unwrap() = Some(digest);
+            }
+        }
+        let mut phase = self.phase.lock().unwrap();
+        let calls = if *phase == 0 {
+            *phase += 1;
+            vec![read_call("src/lib.rs")]
+        } else {
+            let next = self.proposals.lock().unwrap().pop_front();
+            match next {
+                Some((content, verification)) => {
+                    *phase += 1;
+                    *self.edit_turns.lock().unwrap() += 1;
+                    let digest = self
+                        .digest
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .expect("a whole-file digest from the observation");
+                    vec![edit_call(
+                        &[(String::from("src/lib.rs"), content, digest)],
+                        &verification,
+                    )]
+                }
+                None => Vec::new(),
+            }
+        };
+        let content = if calls.is_empty() {
+            String::from("The requested change is done.")
+        } else {
+            String::new()
+        };
+        Ok(AgentModelReply {
+            content,
+            tool_calls: calls,
+            finish_reason: Some(String::from("stop")),
+            usage: Usage::default(),
+        })
+    }
+}
+
+/// What one scripted acceptance run produced.
+struct RepairBudgetRun {
+    outcome: AgentOutcome,
+    reports: Vec<recall::verification::VerificationReport>,
+    /// Edit calls the provider proposed (whether or not they executed).
+    edit_turns: usize,
+    /// Edit calls the engine actually executed.
+    edits_executed: usize,
+    written: String,
+    /// The resulting project's own test run, when requested: (success, output).
+    rerun: Option<(bool, String)>,
+}
+
+fn reports_of(events: &[AgentEvent]) -> Vec<recall::verification::VerificationReport> {
+    let mut reports = Vec::new();
+    for event in events {
+        if let AgentEvent::Verification(update) = event {
+            if let recall::agent::VerificationUpdate::Finished(report) = &**update {
+                reports.push((**report).clone());
+            }
+        }
+    }
+    reports
+}
+
+fn receipts(report: &recall::verification::VerificationReport) -> usize {
+    report
+        .evidence
+        .as_ref()
+        .map(|evidence| {
+            evidence
+                .stages
+                .iter()
+                .filter(|stage| stage.receipt.is_some())
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// One production-path repair cycle: a proposal that compiles but fails its
+/// test, then a corrected revision. Every bound of `repair` is exercised
+/// against real cargo launches.
+async fn run_repair_budget_case(
+    proposals: Vec<(&str, Vec<&'static str>)>,
+    repair: recall::agent::repair::RepairLimits,
+) -> RepairBudgetRun {
+    run_repair_budget_case_inner(proposals, repair, false).await
+}
+
+async fn run_repair_budget_case_inner(
+    proposals: Vec<(&str, Vec<&'static str>)>,
+    repair: recall::agent::repair::RepairLimits,
+    rerun: bool,
+) -> RepairBudgetRun {
+    use recall::process_runtime::{ExecutionAuthority, ExecutionGate};
+
+    let dir = unique_dir("repair-accounting");
+    rust_project(&dir, BASELINE_TEST_LIB);
+    let Ok(profile) = VerificationProfile::discover_rust(IsolationMode::TrustedHost) else {
+        panic!("cargo is unavailable through the process runtime");
+    };
+    let verifier = Verifier::new(profile, ExecutionAuthority::new(), ExecutionGate::new(1));
+    let patch_count = proposals.len();
+    let transport = BudgetRepairProvider::new(proposals);
+    let setup = RunSetup {
+        patches: vec![vec![PatchDecision::Apply]; patch_count],
+        finals: vec![vec![PatchDecision::Apply]; patch_count],
+        session: VerificationSession::enabled(verifier),
+        verification_gate: VerificationGate::Scripted(
+            vec![VerificationDecision::AllowOnce; 16].into(),
+        ),
+        isolation: IsolationGate::Denied,
+        limits: AgentLimits {
+            repair,
+            ..AgentLimits::defaults()
+        },
+    };
+    let (outcome, events) = drive(&dir, &transport, setup, None).await;
+    let written = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+    // Independent rerun of the resulting project, outside the engine.
+    let rerun = if rerun && outcome.stop == AgentStopReason::Completed {
+        let output = std::process::Command::new("cargo")
+            .args(["test", "--offline"])
+            .current_dir(&dir)
+            .output()
+            .expect("cargo runs");
+        Some((
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        ))
+    } else {
+        None
+    };
+    std::fs::remove_dir_all(&dir).ok();
+    let edits_executed = outcome
+        .observations
+        .iter()
+        .filter(|observation| observation.outcome.edit.is_some())
+        .count();
+    RepairBudgetRun {
+        outcome,
+        reports: reports_of(&events),
+        edit_turns: transport.edit_turns(),
+        edits_executed,
+        written,
+        rerun,
+    }
+}
+
+/// The separate acceptance scenario: the code compiles, a real unit-test
+/// assertion fails, the structured diagnostic drives one bounded revision,
+/// the revised candidate is re-verified, approved and applied - and the
+/// resulting project passes its own tests independently.
+#[tokio::test]
+async fn a_failing_unit_test_is_diagnosed_repaired_and_rerun() {
+    let run = run_repair_budget_case_inner(
+        vec![
+            (FAILING_TEST_LIB, vec!["build", "test"]),
+            (PASSING_TEST_LIB, vec!["build", "test"]),
+        ],
+        recall::agent::repair::RepairLimits::defaults(),
+        true,
+    )
+    .await;
+    assert_eq!(
+        run.outcome.stop,
+        AgentStopReason::Completed,
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.written, PASSING_TEST_LIB);
+    assert_eq!(run.reports.len(), 2, "the revision was verified again");
+    assert_eq!(
+        run.reports[0].failure,
+        Some(recall::verification::VerificationFailureKind::Test),
+        "a failing assertion is a test failure, not a compile error"
+    );
+    assert_eq!(
+        run.reports[1].outcome,
+        recall::verification::VerificationOutcome::Passed
+    );
+    let (success, output) = run.rerun.expect("the applied project was rerun");
+    assert!(
+        success,
+        "the applied project fails its own tests:\n{output}"
+    );
+    assert!(output.contains("1 passed"), "{output}");
+}
+
+#[tokio::test]
+async fn a_zero_repair_tool_budget_stops_before_the_revision_runs() {
+    let run = run_repair_budget_case(
+        vec![
+            (FAILING_TEST_LIB, vec!["build", "test"]),
+            (PASSING_TEST_LIB, vec!["build", "test"]),
+        ],
+        recall::agent::repair::RepairLimits {
+            max_tool_calls: 0,
+            ..recall::agent::repair::RepairLimits::defaults()
+        },
+    )
+    .await;
+    assert!(
+        matches!(run.outcome.stop, AgentStopReason::BudgetExhausted(_)),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.written, BASELINE_TEST_LIB, "the checkout is unchanged");
+    assert_eq!(run.reports.len(), 1, "no revised verification ran");
+    assert_eq!(run.edit_turns, 2, "the model proposed the revision");
+    assert_eq!(run.edits_executed, 1, "the revision tool never executed");
+}
+
+#[tokio::test]
+async fn a_zero_repair_edit_budget_stops_before_the_revision_is_reviewed() {
+    let run = run_repair_budget_case(
+        vec![
+            (FAILING_TEST_LIB, vec!["build", "test"]),
+            (PASSING_TEST_LIB, vec!["build", "test"]),
+        ],
+        recall::agent::repair::RepairLimits {
+            max_edits: 0,
+            ..recall::agent::repair::RepairLimits::defaults()
+        },
+    )
+    .await;
+    assert!(
+        matches!(run.outcome.stop, AgentStopReason::BudgetExhausted(_)),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.written, BASELINE_TEST_LIB, "the checkout is unchanged");
+    assert_eq!(run.reports.len(), 1, "the revision was never verified");
+}
+
+#[tokio::test]
+async fn a_zero_repair_diagnostic_budget_stops_before_the_diagnostics_are_sent() {
+    let run = run_repair_budget_case(
+        vec![
+            (FAILING_TEST_LIB, vec!["build", "test"]),
+            (PASSING_TEST_LIB, vec!["build", "test"]),
+        ],
+        recall::agent::repair::RepairLimits {
+            max_diagnostic_bytes: 0,
+            ..recall::agent::repair::RepairLimits::defaults()
+        },
+    )
+    .await;
+    assert!(
+        matches!(run.outcome.stop, AgentStopReason::BudgetExhausted(_)),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.written, BASELINE_TEST_LIB, "the checkout is unchanged");
+    assert_eq!(run.edit_turns, 1, "no revision request was made");
+}
+
+#[tokio::test]
+async fn the_repair_process_budget_counts_only_the_revision_launches() {
+    // The original candidate launched build and test before repair began;
+    // those two are not repair work. The revision may launch exactly one.
+    let run = run_repair_budget_case(
+        vec![
+            (FAILING_TEST_LIB, vec!["build", "test"]),
+            (PASSING_TEST_LIB, vec!["build", "test"]),
+        ],
+        recall::agent::repair::RepairLimits {
+            max_process_launches: 1,
+            ..recall::agent::repair::RepairLimits::defaults()
+        },
+    )
+    .await;
+    assert!(
+        matches!(run.outcome.stop, AgentStopReason::BudgetExhausted(_)),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.written, BASELINE_TEST_LIB, "the checkout is unchanged");
+    assert_eq!(run.reports.len(), 2, "the revision was attempted");
+    assert_eq!(receipts(&run.reports[1]), 1, "only the first stage ran");
+    assert_eq!(receipts(&run.reports[0]), 2, "the original ran both stages");
+}
+
+#[tokio::test]
+async fn the_exact_repair_process_budget_completes_the_revision() {
+    let run = run_repair_budget_case(
+        vec![
+            (FAILING_TEST_LIB, vec!["build", "test"]),
+            (PASSING_TEST_LIB, vec!["build", "test"]),
+        ],
+        recall::agent::repair::RepairLimits {
+            max_process_launches: 2,
+            ..recall::agent::repair::RepairLimits::defaults()
+        },
+    )
+    .await;
+    assert_eq!(
+        run.outcome.stop,
+        AgentStopReason::Completed,
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.written, PASSING_TEST_LIB);
+    assert_eq!(run.reports.len(), 2);
+    assert_eq!(receipts(&run.reports[1]), 2, "both revision stages ran");
+}
+
+#[tokio::test]
+async fn a_successful_revision_is_charged_for_every_launch() {
+    // The revision asks for an extra `check` stage: three launches against a
+    // budget of two. If the successful revision were not charged, all three
+    // would run and the edit would be applied.
+    let run = run_repair_budget_case(
+        vec![
+            (FAILING_TEST_LIB, vec!["build", "test"]),
+            (PASSING_TEST_LIB, vec!["check", "build", "test"]),
+        ],
+        recall::agent::repair::RepairLimits {
+            max_process_launches: 2,
+            ..recall::agent::repair::RepairLimits::defaults()
+        },
+    )
+    .await;
+    assert!(
+        matches!(run.outcome.stop, AgentStopReason::BudgetExhausted(_)),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.written, BASELINE_TEST_LIB, "the checkout is unchanged");
+    assert_eq!(run.reports.len(), 2);
+    assert_eq!(
+        receipts(&run.reports[1]),
+        2,
+        "exactly the reserved launches ran"
+    );
 }

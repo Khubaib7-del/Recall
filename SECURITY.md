@@ -92,14 +92,30 @@ patches, snapshot manifest, toolchain, plan and policy) and stops if anything
 changed.
 
 An actionable compiler or test failure may be returned to the model for a
-bounded revision (ADR 0023). The repair budget is separate from protocol
-retries and caps revisions, wall time, requests, tokens when reported,
-diagnostic bytes, tool calls, program launches and edits. A refusal, an
-unavailable toolchain, unsupported isolation, incomplete evidence, a timeout,
-a stale state or a cancellation never triggers repair. Revisions may not widen
-the file scope, add dependencies or weaken tests silently: the first two are
-refused, and reduced test evidence is shown before the final approval. The
-model receives only sanitized, workspace-relative structured findings.
+bounded revision (ADR 0023, refined by ADR 0024). The repair budget is separate
+from protocol retries and caps revisions, wall time, requests, tokens when
+reported, diagnostic bytes, tool calls, program launches and edits. It is
+repair-only: the original candidate is bounded by the run limits, every repair
+bound is charged exactly once before the operation it bounds (a program launch
+is reserved before dispatch), and a successful revision is charged like a
+failed one. A refusal, an unavailable toolchain, unsupported isolation,
+incomplete evidence, a timeout, a stale state or a cancellation never triggers
+repair. Revisions may not widen the file scope, add dependencies or weaken
+tests silently: the first two are refused, and reduced test evidence is shown
+before the final approval. The model receives only sanitized,
+workspace-relative structured findings.
+
+An invalid host invocation - cargo or the lint driver rejecting the exact
+command line Recall built - is classified as infrastructure, blocks the write
+and is never offered to the model as a source problem to repair. Cargo's own
+options always precede the `--` separator.
+
+Reviewing a diff is not agent work: every owner prompt has its own bounded
+allowance, the measured wait is added back to the run deadline, and an explicit
+rejection is preserved in the task outcome even if a later model turn times
+out. Approvals use one interface of labelled actions; Enter never implies a
+rejection, Escape is the explicit decline, and a new approval starts unarmed so
+a pasted key stream cannot decide it.
 
 Read observations give the model the complete whole-file SHA-256 (or state that
 the digest is partial). An edit may name an earlier whole-file observation

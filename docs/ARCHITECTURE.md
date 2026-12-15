@@ -299,12 +299,16 @@ It is independent of the TUI, any model provider and any desktop framework:
    differences become typed findings with workspace-relative paths, severities,
    codes, positions and notes. All text is sanitized (control sequences
    removed) and bounded; outside paths are withheld.
-7. **Repair and final approval** (ADR 0023) - an actionable compiler or test
-   failure may be returned to the model with bounded, structured diagnostics
-   under a separate, fully accounted repair budget (`agent::repair`). Each
-   revision is a new proposal; a passing one is then re-approved by the owner,
-   bound to the exact bytes and evidence, and its live inputs are recomputed
-   before the write. A changed subset is re-verified first.
+7. **Repair and final approval** (ADR 0023, ADR 0024) - an actionable compiler
+   or test failure may be returned to the model with bounded, structured
+   diagnostics under a separate, fully accounted repair budget
+   (`agent::repair`). The budget is repair-only: the original candidate stays
+   under the run limits, each bound is charged exactly once before the
+   operation it bounds (program launches through a `LaunchBudget` hook reserved
+   before dispatch), and successful revisions are charged like failed ones.
+   Each revision is a new proposal; a passing one is then re-approved by the
+   owner, bound to the exact bytes and evidence, and its live inputs are
+   recomputed before the write. A changed subset is re-verified first.
 
 The engine exposes `invalidate_after_application`, which re-indexes exactly
 the paths an approved application wrote in an Atlas index; the chat session
@@ -461,6 +465,9 @@ flowchart LR
 
 - `tui/app.rs` - application state and the pure `reduce` function; chat
   lifecycle phases keyed by request ID.
+- `tui/actions.rs` - the shared approval control: labelled actions, keyboard
+  focus, hover, disabled reasons and the geometry used by both drawing and
+  pointer hit-testing (ADR 0024).
 - `tui/input.rs` - the only module that knows crossterm event types.
 - `tui/layout.rs` - geometry shared by rendering and mouse hit-testing.
 - `tui/masked.rs` - credential buffer whose only rendering path is a mask.
@@ -470,8 +477,8 @@ flowchart LR
 - `tui/commands.rs` - the command registry used by slash autocomplete and
   the palette.
 - `tui/render/` - launch, welcome, auth, offline and chat screens plus
-  reusable popup, preferences and notification components; reads state,
-  never mutates it.
+  reusable popup, preferences, notification and action-bar components; reads
+  state, never mutates it.
 - `tui/terminal.rs` - alternate-screen lifecycle with restore-on-drop and a
   panic hook.
 - `tui/theme.rs` - the design tokens, including limited-color and monochrome
@@ -490,7 +497,11 @@ Conversations are stored per workspace identity in SQLite (ADR 0010, 0011),
 listed in a sidebar that is docked on wide terminals and an overlay drawer on
 narrow ones. `/new` runs one lifecycle transition that detaches the previous
 session; notifications are typed, dismissible and never enter the transcript or
-model context (ADR 0012).
+model context (ADR 0012). A bracketed paste is one draft insertion and never
+submits; deliberate multiline mode (Ctrl+E) makes Enter add a line and
+Alt+Enter send, so a paste split into key events cannot submit its first line.
+Approvals start unarmed and only honour shortcuts after explicit navigation
+(ADR 0024).
 
 ## SubQ roles
 

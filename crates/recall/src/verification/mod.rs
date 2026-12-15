@@ -371,6 +371,21 @@ pub enum VerificationStageEvent {
     CleaningUp,
 }
 
+/// A launch budget the verification run consults *before* dispatching a
+/// program and reconciles when the reserved launch does not happen.
+///
+/// The engine does not know who counts the launches (the agent's repair
+/// coordinator today); it only guarantees that every reservation is either
+/// consumed by a dispatch or released by exactly one non-dispatch path.
+pub trait LaunchBudget: Send {
+    /// Reserve one program launch. `Err` is the exhausted bound's label; the
+    /// stage is not started and neither is any later stage.
+    fn reserve(&mut self, capability: VerificationCapability) -> Result<(), String>;
+    /// The reserved launch did not happen (skipped, denied or cancelled before
+    /// dispatch): return it to the budget.
+    fn release(&mut self, capability: VerificationCapability);
+}
+
 /// Everything the owner sees before approving one program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerificationApproval {
@@ -669,6 +684,9 @@ pub struct VerificationEvidence {
     pub snapshot_files: usize,
     pub snapshot_bytes: u64,
     pub duration_ms: u64,
+    /// Time the owner spent deciding on the per-stage execution approvals.
+    /// Separate from active work: the agent extends its run deadline by it.
+    pub approval_ms: u64,
     pub cleanup: Option<CleanupReport>,
     pub isolation: IsolationCapabilities,
     pub toolchain: String,
@@ -1055,6 +1073,7 @@ impl Verifier {
         gate: &mut VerificationGate,
         mut cancel: watch::Receiver<bool>,
         on_event: &mut (dyn FnMut(VerificationStageEvent) + Send),
+        mut budget: Option<&mut dyn LaunchBudget>,
     ) -> VerificationEvidence {
         let started = Instant::now();
         let PreparedVerification {
@@ -1072,6 +1091,7 @@ impl Verifier {
         let mut request_fingerprints = Vec::new();
         let mut receipt_identities = Vec::new();
         let mut cancelled = false;
+        let mut approval_wait_ms = 0u64;
 
         on_event(VerificationStageEvent::Preparing);
         // The staged bytes must still be the approved ones before any program
@@ -1095,6 +1115,7 @@ impl Verifier {
                 snapshot_files: 0,
                 snapshot_bytes: 0,
                 duration_ms: started.elapsed().as_millis() as u64,
+                approval_ms: approval_wait_ms,
                 cleanup: Some(cleanup),
                 isolation: plan.isolation_capabilities,
                 toolchain: toolchain.describe(),
@@ -1145,25 +1166,45 @@ impl Verifier {
                 selected: selected.clone(),
                 request_fingerprint: request.fingerprint(),
             };
+            // Reserve the launch before the owner is asked: an exhausted
+            // budget never produces a pointless approval prompt.
+            if let Some(budget) = budget.as_mut() {
+                if let Err(reason) = budget.reserve(stage.capability) {
+                    notes.push(format!("{reason}; the remaining stages were not started"));
+                    skipped.extend(plan.stages[index..].iter().map(|stage| stage.capability));
+                    break;
+                }
+            }
             on_event(VerificationStageEvent::ApprovalNeeded(Box::new(
                 approval.clone(),
             )));
+            let approval_started = Instant::now();
             let decision = tokio::select! {
                 biased;
                 _ = cancel.changed() => {
                     cancelled = true;
+                    if let Some(budget) = budget.as_mut() {
+                        budget.release(stage.capability);
+                    }
                     skipped.extend(plan.stages[index..].iter().map(|stage| stage.capability));
                     break;
                 }
                 decision = gate.ask(&approval) => decision,
             };
+            approval_wait_ms += approval_started.elapsed().as_millis() as u64;
             if decision == VerificationDecision::Skip {
+                if let Some(budget) = budget.as_mut() {
+                    budget.release(stage.capability);
+                }
                 skipped.extend(plan.stages[index..].iter().map(|stage| stage.capability));
                 break;
             }
             let execution = decision.execution().unwrap_or(ExecutionDecision::Deny);
             let mut grant = self.authority.decide(&request, execution);
             if grant.is_none() {
+                if let Some(budget) = budget.as_mut() {
+                    budget.release(stage.capability);
+                }
                 stages.push(StageResult {
                     capability: stage.capability,
                     outcome: VerificationOutcome::PermissionDenied,
@@ -1303,6 +1344,7 @@ impl Verifier {
             snapshot_files,
             snapshot_bytes,
             duration_ms: started.elapsed().as_millis() as u64,
+            approval_ms: approval_wait_ms,
             cleanup: Some(cleanup),
             isolation: plan.isolation_capabilities,
             toolchain: toolchain.describe(),
@@ -1391,6 +1433,14 @@ fn evaluate(
             )
         }
         ProcessStatus::Failed => {
+            // A rejected command line is the host's defect, not the source's:
+            // it is never forwarded as something to repair.
+            if diagnostics.cargo_problem == Some(diagnostics::CargoProblem::Invocation) {
+                return (
+                    VerificationOutcome::Failed,
+                    Some(VerificationFailureKind::Infrastructure),
+                );
+            }
             let failure = if capability == VerificationCapability::Test
                 && diagnostics.test_summary.is_some()
                 && diagnostics
@@ -1855,6 +1905,7 @@ mod tests {
             snapshot_files: 1,
             snapshot_bytes: 1,
             duration_ms: 1,
+            approval_ms: 0,
             cleanup: None,
             isolation: crate::process_runtime::isolation_capabilities(),
             toolchain: String::new(),

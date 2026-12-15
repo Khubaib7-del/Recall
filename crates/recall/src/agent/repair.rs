@@ -9,7 +9,10 @@
 
 use crate::sha256::sha256_hex;
 use crate::tools::edit::EditProposal;
-use crate::verification::{VerificationFailureKind, VerificationOutcome, VerificationReport};
+use crate::verification::{
+    LaunchBudget, VerificationCapability, VerificationFailureKind, VerificationOutcome,
+    VerificationReport,
+};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -18,6 +21,13 @@ pub const DEFAULT_MAX_REVISIONS: usize = 2;
 
 /// Every bound of the repair budget. Counts are cumulative across turns and
 /// retries for the whole run, not per attempt.
+///
+/// These bounds cover *repair work only*: what happens after an actionable
+/// failure engaged a repair cycle - the revision requests, the tool calls,
+/// prepared edit patches, diagnostics sent back and the verification program
+/// launches of the revision (including a changed-subset re-verification).
+/// The original candidate's tool calls and verification are ordinary run work,
+/// bounded by [`crate::agent::AgentLimits`], and are never charged here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepairLimits {
     /// Revised proposals per original task. Zero disables repair entirely.
@@ -225,6 +235,8 @@ pub struct RepairCoordinator {
     seen_proposals: HashSet<String>,
     last_proposal: Option<String>,
     last_failure_digest: Option<String>,
+    /// The first bound that stopped the cycle during a reservation.
+    stopped: Option<RepairStop>,
 }
 
 impl RepairCoordinator {
@@ -237,6 +249,7 @@ impl RepairCoordinator {
             seen_proposals: HashSet::new(),
             last_proposal: None,
             last_failure_digest: None,
+            stopped: None,
         }
     }
 
@@ -305,6 +318,51 @@ impl RepairCoordinator {
             return Err(RepairStop::Edits);
         }
         Ok(())
+    }
+
+    /// Charge an operation only when a repair cycle is active, so ordinary run
+    /// work is never counted against the repair budget.
+    fn charge_if_active(&mut self, cost: RepairCost) -> Result<(), RepairStop> {
+        if !self.is_active() {
+            return Ok(());
+        }
+        self.charge(cost)
+    }
+
+    /// One tool execution inside the repair cycle (charged before it runs).
+    pub fn charge_tool_call(&mut self) -> Result<(), RepairStop> {
+        self.charge_if_active(RepairCost {
+            tool_calls: 1,
+            ..RepairCost::default()
+        })
+    }
+
+    /// The edit patches a revision prepared (charged before they are reviewed).
+    pub fn charge_edits(&mut self, patches: usize) -> Result<(), RepairStop> {
+        self.charge_if_active(RepairCost {
+            edits: patches,
+            ..RepairCost::default()
+        })
+    }
+
+    /// The structured diagnostics sent back with the repair note (charged
+    /// before the note enters the observation).
+    pub fn charge_diagnostic_bytes(&mut self, bytes: u64) -> Result<(), RepairStop> {
+        self.charge_if_active(RepairCost {
+            diagnostic_bytes: bytes,
+            ..RepairCost::default()
+        })
+    }
+
+    /// The first bound that stopped the cycle during a launch reservation.
+    pub fn take_stop(&mut self) -> Option<RepairStop> {
+        self.stopped.take()
+    }
+
+    /// The repair cycle ended (the revised candidate was applied): later work
+    /// belongs to the task, not to the repair budget.
+    pub fn end_cycle(&mut self) {
+        self.started = None;
     }
 
     /// Whether a failed verification is something the model may repair: only
@@ -404,30 +462,27 @@ impl RepairCoordinator {
             max_revisions: self.limits.max_revisions,
         }
     }
+}
 
-    /// Charge the verification programs that actually launched for a
-    /// revision, and the edit patches it prepared.
-    pub fn charge_revision(
-        &mut self,
-        report: &VerificationReport,
-        edits: usize,
-    ) -> Result<(), RepairStop> {
-        let launches = report
-            .evidence
-            .as_ref()
-            .map(|evidence| {
-                evidence
-                    .stages
-                    .iter()
-                    .filter(|stage| stage.receipt.is_some())
-                    .count()
-            })
-            .unwrap_or(0);
-        self.charge(RepairCost {
-            process_launches: launches,
-            edits,
+impl LaunchBudget for RepairCoordinator {
+    fn reserve(&mut self, _capability: VerificationCapability) -> Result<(), String> {
+        match self.charge_if_active(RepairCost {
+            process_launches: 1,
             ..RepairCost::default()
-        })
+        }) {
+            Ok(()) => Ok(()),
+            Err(stop) => {
+                let label = stop.label();
+                self.stopped.get_or_insert(stop);
+                Err(label)
+            }
+        }
+    }
+
+    fn release(&mut self, _capability: VerificationCapability) {
+        if self.is_active() {
+            self.spent.process_launches = self.spent.process_launches.saturating_sub(1);
+        }
     }
 }
 
@@ -605,6 +660,7 @@ mod tests {
             snapshot_files: 1,
             snapshot_bytes: 1,
             duration_ms: 1,
+            approval_ms: 0,
             cleanup: None,
             isolation: crate::process_runtime::isolation_capabilities(),
             toolchain: String::new(),
@@ -855,6 +911,91 @@ mod tests {
         );
     }
 
+    fn engaged_repair(limits: RepairLimits) -> RepairCoordinator {
+        let mut repair = RepairCoordinator::new(limits);
+        let (dir, scope) = scope_and_dir("engaged");
+        let proposal = proposal(&scope, "pub fn value() -> u8 { 2 }\n");
+        assert!(matches!(
+            repair.after_verification(&proposal, &failed_report("e"), "e"),
+            RepairDecision::Repair { .. }
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        repair
+    }
+
+    #[test]
+    fn repair_only_charges_apply_after_the_cycle_starts() {
+        let mut repair = RepairCoordinator::new(RepairLimits::defaults());
+        assert!(repair.charge_tool_call().is_ok());
+        assert!(repair.charge_edits(3).is_ok());
+        assert!(repair.charge_diagnostic_bytes(100).is_ok());
+        assert_eq!(
+            repair.spent(),
+            RepairCost::default(),
+            "nothing before repair"
+        );
+        let mut repair = engaged_repair(RepairLimits::defaults());
+        assert!(repair.charge_tool_call().is_ok());
+        assert_eq!(repair.spent().tool_calls, 1);
+    }
+
+    #[test]
+    fn each_repair_charge_stops_at_its_own_bound() {
+        let mut tool = engaged_repair(RepairLimits {
+            max_tool_calls: 1,
+            ..RepairLimits::defaults()
+        });
+        assert!(tool.charge_tool_call().is_ok());
+        assert_eq!(tool.charge_tool_call(), Err(RepairStop::ToolCalls));
+
+        let mut edits = engaged_repair(RepairLimits {
+            max_edits: 1,
+            ..RepairLimits::defaults()
+        });
+        assert!(edits.charge_edits(1).is_ok());
+        assert_eq!(edits.charge_edits(1), Err(RepairStop::Edits));
+
+        let mut diagnostics = engaged_repair(RepairLimits {
+            max_diagnostic_bytes: 4,
+            ..RepairLimits::defaults()
+        });
+        assert!(diagnostics.charge_diagnostic_bytes(4).is_ok());
+        assert_eq!(
+            diagnostics.charge_diagnostic_bytes(1),
+            Err(RepairStop::DiagnosticBytes)
+        );
+    }
+
+    #[test]
+    fn a_reserved_launch_is_kept_on_dispatch_and_released_otherwise() {
+        let mut repair = engaged_repair(RepairLimits {
+            max_process_launches: 1,
+            ..RepairLimits::defaults()
+        });
+        assert!(repair.reserve(VerificationCapability::Build).is_ok());
+        assert_eq!(
+            repair.reserve(VerificationCapability::Test),
+            Err(String::from(
+                "repair budget: verification program budget exhausted"
+            ))
+        );
+        assert_eq!(
+            repair.take_stop(),
+            Some(RepairStop::ProcessLaunches),
+            "the stop reason is preserved for the caller"
+        );
+        assert_eq!(repair.take_stop(), None);
+        repair.release(VerificationCapability::Test);
+        assert_eq!(
+            repair.spent().process_launches,
+            1,
+            "the release returned it"
+        );
+        // Ending the cycle stops further charging; history is preserved.
+        repair.end_cycle();
+        assert!(repair.charge_tool_call().is_ok());
+        assert_eq!(repair.attempts().len(), 1);
+    }
     #[test]
     fn a_revision_may_not_widen_scope_add_dependencies_or_weaken_tests() {
         let (dir, scope) = scope_and_dir("guard");

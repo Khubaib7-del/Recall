@@ -9,15 +9,14 @@ testable and useful.
 ## Where we are
 
 `v0.2.0-alpha.1` is the latest published preview. The main branch through
-PR #31 includes project tools, reviewed edits, process containment with typed
-execution approvals, offline Rust graph queries, local packaging preparation
-and agent-driven verification: selected patches are compiled and tested in a
-disposable project snapshot before application, with structured diagnostics
-and evidence bound to the exact change set (Windows isolation remains
-unavailable and is refused). PR #32 (open for owner review) adds bounded
-repair, a separate final write approval, complete read identity for the model
-and a responsive composer. Atlas queries in chat come with PR #35. Public live
-evidence is pending.
+PR #32 includes project tools, reviewed edits, process containment with typed
+execution approvals, offline Rust graph queries, local packaging preparation,
+agent-driven verification and bounded repair with a separate final write
+approval (Windows isolation remains unavailable and is refused). PR #33 (open
+for owner review) delivers the reproducible coding acceptance, fully accounted
+repair budgets, a valid lint invocation with honest failure classes, bounded
+owner review time and one mouse-driven approval interface. Atlas queries in
+chat come with PR #35. Public live evidence is pending.
 
 | # | Milestone | Status | Exit condition |
 |---|---|---|---|

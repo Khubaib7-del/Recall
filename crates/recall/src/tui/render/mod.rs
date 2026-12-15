@@ -1,6 +1,7 @@
 //! Frame rendering. Pure: reads [`AppState`], writes to the frame buffer.
 
 pub mod account;
+pub mod actions;
 pub mod approval;
 pub mod auth;
 pub mod chat;

@@ -416,6 +416,11 @@ pub enum ToolFailure {
         path: String,
         message: String,
     },
+    /// The change was refused by verification or policy. This is not an
+    /// authorization problem and not a file permission problem.
+    Refused {
+        reason: String,
+    },
     DeadlineExceeded,
     Cancelled,
     Io {
@@ -437,6 +442,7 @@ impl ToolFailure {
             ToolFailure::UnsupportedEncoding { .. } => "unsupported encoding",
             ToolFailure::TooLarge { .. } => "too large",
             ToolFailure::Conflict { .. } => "conflict",
+            ToolFailure::Refused { .. } => "refused",
             ToolFailure::DeadlineExceeded => "deadline exceeded",
             ToolFailure::Cancelled => "cancelled",
             ToolFailure::Io { .. } => "io error",
@@ -474,6 +480,7 @@ impl std::fmt::Display for ToolFailure {
             ToolFailure::Conflict { path, message } => {
                 write!(f, "conflict for {path:?}: {message}")
             }
+            ToolFailure::Refused { reason } => write!(f, "refused: {reason}"),
             ToolFailure::DeadlineExceeded => write!(f, "the operation ran out of time"),
             ToolFailure::Cancelled => write!(f, "the operation was cancelled"),
             ToolFailure::Io { path, message } => match path {

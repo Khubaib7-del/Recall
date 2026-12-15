@@ -588,34 +588,7 @@ impl VerificationProfile {
         capability: VerificationCapability,
         has_lockfile: bool,
     ) -> Result<ProcessSpec, crate::verification::VerificationError> {
-        let mut arguments: Vec<String> = match capability {
-            VerificationCapability::Check => {
-                vec![String::from("check"), String::from("--offline")]
-            }
-            VerificationCapability::Build => {
-                vec![String::from("build"), String::from("--offline")]
-            }
-            VerificationCapability::Test => vec![
-                String::from("test"),
-                String::from("--offline"),
-                String::from("--no-fail-fast"),
-            ],
-            VerificationCapability::Format => vec![String::from("fmt"), String::from("--check")],
-            VerificationCapability::Lint => vec![
-                String::from("clippy"),
-                String::from("--offline"),
-                String::from("--"),
-                String::from("-D"),
-                String::from("warnings"),
-            ],
-        };
-        if capability.emits_cargo_json() {
-            arguments.push(String::from("--message-format=json"));
-            arguments.push(String::from("--color=never"));
-        }
-        if has_lockfile && capability.emits_cargo_json() {
-            arguments.push(String::from("--locked"));
-        }
+        let arguments = stage_arguments(capability, has_lockfile);
         let mut spec = ProcessSpec::new(self.toolchain.cargo())
             .args(arguments)
             .limits(self.limits.clone())
@@ -624,5 +597,101 @@ impl VerificationProfile {
             spec = spec.env(name.clone(), value.clone());
         }
         Ok(spec.freeze_environment())
+    }
+}
+
+/// The exact cargo argument vector for one capability.
+///
+/// Cargo's own options (`--offline`, `--message-format`, `--color`, `--locked`)
+/// always precede the `--` separator: everything after it belongs to the lint
+/// driver, which rejects cargo's options as its own ("unexpected argument").
+/// A regression here turned a lint stage into an invalid invocation.
+pub fn stage_arguments(capability: VerificationCapability, has_lockfile: bool) -> Vec<String> {
+    let mut arguments: Vec<String> = match capability {
+        VerificationCapability::Check => vec![String::from("check"), String::from("--offline")],
+        VerificationCapability::Build => vec![String::from("build"), String::from("--offline")],
+        VerificationCapability::Test => vec![
+            String::from("test"),
+            String::from("--offline"),
+            String::from("--no-fail-fast"),
+        ],
+        VerificationCapability::Format => vec![String::from("fmt"), String::from("--check")],
+        VerificationCapability::Lint => vec![String::from("clippy"), String::from("--offline")],
+    };
+    if capability.emits_cargo_json() {
+        arguments.push(String::from("--message-format=json"));
+        arguments.push(String::from("--color=never"));
+    }
+    if has_lockfile && capability.emits_cargo_json() {
+        arguments.push(String::from("--locked"));
+    }
+    if capability == VerificationCapability::Lint {
+        arguments.push(String::from("--"));
+        arguments.push(String::from("-D"));
+        arguments.push(String::from("warnings"));
+    }
+    arguments
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cargo_options_always_precede_the_lint_separator() {
+        assert_eq!(
+            stage_arguments(VerificationCapability::Lint, true),
+            vec![
+                "clippy",
+                "--offline",
+                "--message-format=json",
+                "--color=never",
+                "--locked",
+                "--",
+                "-D",
+                "warnings"
+            ]
+        );
+        assert_eq!(
+            stage_arguments(VerificationCapability::Lint, false),
+            vec![
+                "clippy",
+                "--offline",
+                "--message-format=json",
+                "--color=never",
+                "--",
+                "-D",
+                "warnings"
+            ]
+        );
+        // Every other stage has no separator at all.
+        for capability in [
+            VerificationCapability::Check,
+            VerificationCapability::Build,
+            VerificationCapability::Test,
+            VerificationCapability::Format,
+        ] {
+            let arguments = stage_arguments(capability, true);
+            assert!(
+                !arguments.iter().any(|argument| argument == "--"),
+                "{capability:?}: {arguments:?}"
+            );
+        }
+        assert_eq!(
+            stage_arguments(VerificationCapability::Test, true),
+            vec![
+                "test",
+                "--offline",
+                "--no-fail-fast",
+                "--message-format=json",
+                "--color=never",
+                "--locked"
+            ]
+        );
+        assert_eq!(
+            stage_arguments(VerificationCapability::Format, true),
+            vec!["fmt", "--check"],
+            "formatting is not a cargo JSON stage and takes no cargo options"
+        );
     }
 }

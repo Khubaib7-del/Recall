@@ -363,6 +363,18 @@ fn derive_task_outcome(
         AgentStopReason::Failed(_)
         | AgentStopReason::BudgetExhausted(_)
         | AgentStopReason::NoProgress(_) => {
+            // An explicit owner rejection is not erased by a later timeout:
+            // the task was declined, not failed by the model.
+            if observations
+                .iter()
+                .rev()
+                .find(|observation| observation.outcome.edit.is_some())
+                .and_then(|observation| observation.outcome.edit.as_ref())
+                .and_then(|edit| edit.apply.as_ref())
+                .is_some_and(|apply| apply.applied.is_empty() && !apply.rejected.is_empty())
+            {
+                return TaskOutcome::Blocked;
+            }
             if last_verification.is_some_and(|outcome| {
                 !outcome.is_verified() && outcome != VerificationOutcome::NotRequested
             }) {
@@ -681,6 +693,12 @@ impl Progress {
     fn deadline_exceeded(&self) -> bool {
         self.deadline
             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    }
+
+    /// Human review time is not active work: the run deadline is extended by
+    /// exactly the time the owner spent deciding.
+    fn extend_deadline(&mut self, waited: std::time::Duration) {
+        self.deadline = self.deadline.map(|deadline| deadline + waited);
     }
 
     fn merge_usage(&mut self, usage: &Usage) {
@@ -1151,14 +1169,28 @@ pub async fn run_agent<T: AgentTransport>(
                 emit(events, AgentEvent::State(AgentState::AwaitingAuthorization)).await;
                 let mut cancel_wait = cancel.clone();
                 let approval_started = std::time::Instant::now();
+                let consent_deadline = tokio::time::Instant::now() + REVIEW_ALLOWANCE;
                 let decision = tokio::select! {
                     biased;
                     _ = cancel_wait.changed() => {
                         return progress.finish(events, AgentStopReason::Cancelled, None).await;
                     }
+                    _ = tokio::time::sleep_until(consent_deadline) => {
+                        return progress
+                            .finish(
+                                events,
+                                AgentStopReason::BudgetExhausted(String::from(
+                                    "the consent prompt waited too long",
+                                )),
+                                None,
+                            )
+                            .await;
+                    }
                     decision = approvals.ask(&request) => decision,
                 };
-                progress.stats.approval_ms += approval_started.elapsed().as_millis() as u64;
+                let approval_waited = approval_started.elapsed();
+                progress.stats.approval_ms += approval_waited.as_millis() as u64;
+                progress.extend_deadline(approval_waited);
                 match decision {
                     ApprovalDecision::AllowOnce => run_consent.grant_once(),
                     ApprovalDecision::AllowSession => run_consent.grant_session(),
@@ -1199,6 +1231,14 @@ pub async fn run_agent<T: AgentTransport>(
                         )),
                         None,
                     )
+                    .await;
+            }
+
+            // Every tool execution inside a repair cycle is repair work,
+            // charged before it runs.
+            if let Err(stop) = repair.charge_tool_call() {
+                return progress
+                    .finish(events, repair_stop_reason(stop), None)
                     .await;
             }
 
@@ -1273,7 +1313,7 @@ pub async fn run_agent<T: AgentTransport>(
                 &mut progress.stats,
                 &mut progress.last_verification,
                 &cancel,
-                progress.deadline,
+                &mut progress.deadline,
                 events,
             )
             .await;
@@ -1471,17 +1511,21 @@ fn repair_stop_reason(stop: RepairStop) -> AgentStopReason {
     }
 }
 
+/// How long one owner decision may take. It is bounded, but it is not
+/// active-work time: the run deadline is extended by the actual wait.
+pub const REVIEW_ALLOWANCE: Duration = Duration::from_secs(600);
+
 async fn wait_patch(
     patches: &mut PatchGate,
     proposal: &edit::EditProposal,
     cancel: &watch::Receiver<bool>,
-    deadline: Option<tokio::time::Instant>,
 ) -> PromptWait<PatchReviewAnswer> {
     let mut cancel_wait = cancel.clone();
+    let review_deadline = tokio::time::Instant::now() + REVIEW_ALLOWANCE;
     tokio::select! {
         biased;
         _ = cancel_wait.changed() => PromptWait::Cancelled,
-        _ = until_deadline(deadline) => PromptWait::Deadline,
+        _ = tokio::time::sleep_until(review_deadline) => PromptWait::Deadline,
         answer = patches.ask(proposal) => PromptWait::Answered(answer),
     }
 }
@@ -1490,13 +1534,13 @@ async fn wait_final(
     finals: &mut FinalGate,
     request: &FinalReviewRequest,
     cancel: &watch::Receiver<bool>,
-    deadline: Option<tokio::time::Instant>,
 ) -> PromptWait<FinalReviewAnswer> {
     let mut cancel_wait = cancel.clone();
+    let review_deadline = tokio::time::Instant::now() + REVIEW_ALLOWANCE;
     tokio::select! {
         biased;
         _ = cancel_wait.changed() => PromptWait::Cancelled,
-        _ = until_deadline(deadline) => PromptWait::Deadline,
+        _ = tokio::time::sleep_until(review_deadline) => PromptWait::Deadline,
         answer = finals.ask(request) => PromptWait::Answered(answer),
     }
 }
@@ -1544,7 +1588,9 @@ async fn decide_failure(
                 })),
             )
             .await;
-            if let Err(stop) = repair.charge_revision(report, proposal.patch_count()) {
+            // The bounded findings are what the next request carries: charge
+            // them before the note enters the observation.
+            if let Err(stop) = repair.charge_diagnostic_bytes(diagnostics.len() as u64) {
                 emit(
                     events,
                     AgentEvent::Verification(Box::new(VerificationUpdate::RepairStopped {
@@ -1658,7 +1704,7 @@ fn block_outcome(
     report: &VerificationReport,
 ) {
     outcome.status = ToolStatus::Failed;
-    let failure = ToolFailure::Unauthorized {
+    let failure = ToolFailure::Refused {
         reason: format!(
             "the changes were not applied: verification did not pass ({})",
             report.outcome.label()
@@ -1781,7 +1827,7 @@ async fn handle_edit_candidate(
     stats: &mut AgentStats,
     last_verification: &mut Option<VerificationOutcome>,
     cancel: &watch::Receiver<bool>,
-    deadline: Option<tokio::time::Instant>,
+    deadline: &mut Option<tokio::time::Instant>,
     events: &mut Sender<AgentEvent>,
 ) -> EditStep {
     const MAX_FINAL_ROUNDS: usize = 3;
@@ -1805,7 +1851,7 @@ async fn handle_edit_candidate(
         let guard = check_revision(previous, &proposal);
         if let Some(refusal) = guard.refusal {
             outcome.status = ToolStatus::Failed;
-            let failure = ToolFailure::Unauthorized {
+            let failure = ToolFailure::Refused {
                 reason: format!("the revision was refused: {refusal}"),
             };
             outcome.failure = Some(failure.clone());
@@ -1835,6 +1881,21 @@ async fn handle_edit_candidate(
         }
     }
 
+    // The patches a revision prepared are repair work: charge them before
+    // they are reviewed or verified.
+    if baseline.is_some() {
+        if let Err(stop) = repair.charge_edits(proposal.patch_count()) {
+            emit(
+                events,
+                AgentEvent::Verification(Box::new(VerificationUpdate::RepairStopped {
+                    reason: stop.label(),
+                })),
+            )
+            .await;
+            return EditStep::Stop(repair_stop_reason(stop));
+        }
+    }
+
     // 1. Initial candidate selection: which patches should be verified.
     let request = PatchReviewRequest::new(workspace, proposal.clone());
     emit(
@@ -1849,16 +1910,18 @@ async fn handle_edit_candidate(
         return EditStep::Stop(AgentStopReason::Cancelled);
     }
     let review_started = std::time::Instant::now();
-    let answer = match wait_patch(patches, &proposal, cancel, deadline).await {
+    let answer = match wait_patch(patches, &proposal, cancel).await {
         PromptWait::Answered(answer) => answer,
         PromptWait::Cancelled => return EditStep::Stop(AgentStopReason::Cancelled),
         PromptWait::Deadline => {
             return EditStep::Stop(AgentStopReason::BudgetExhausted(String::from(
-                "run deadline reached",
+                "the review waited too long",
             )))
         }
     };
-    stats.review_ms += review_started.elapsed().as_millis() as u64;
+    let review_waited = review_started.elapsed();
+    stats.review_ms += review_waited.as_millis() as u64;
+    *deadline = (*deadline).map(|deadline| deadline + review_waited);
     if *cancel.borrow() {
         return EditStep::Stop(AgentStopReason::Cancelled);
     }
@@ -1903,13 +1966,24 @@ async fn handle_edit_candidate(
         &proposal,
         &selected,
         &effective,
+        repair,
         cancel.clone(),
         events,
     )
     .await;
     *last_verification = Some(report.outcome);
+    // Owner time spent approving stages is not active work.
+    if let Some(evidence) = report.evidence.as_ref() {
+        let waited = std::time::Duration::from_millis(evidence.approval_ms);
+        *deadline = (*deadline).map(|deadline| deadline + waited);
+    }
     if *cancel.borrow() || report.outcome == VerificationOutcome::Cancelled {
         return EditStep::Stop(AgentStopReason::Cancelled);
+    }
+    // A launch budget exhausted during the run is the stop reason, not an
+    // unrepairable verification outcome.
+    if let Some(stop) = repair.take_stop() {
+        return EditStep::Stop(repair_stop_reason(stop));
     }
     let mut permitted = session.policy.permits_apply(report.outcome);
     if !permitted {
@@ -1965,15 +2039,18 @@ async fn handle_edit_candidate(
         )
         .await;
         emit(events, AgentEvent::State(AgentState::AwaitingFinalReview)).await;
-        let answer = match wait_final(final_gate, &request, cancel, deadline).await {
+        let final_started = std::time::Instant::now();
+        let answer = match wait_final(final_gate, &request, cancel).await {
             PromptWait::Answered(answer) => answer,
             PromptWait::Cancelled => return EditStep::Stop(AgentStopReason::Cancelled),
             PromptWait::Deadline => {
                 return EditStep::Stop(AgentStopReason::BudgetExhausted(String::from(
-                    "run deadline reached",
+                    "the review waited too long",
                 )))
             }
         };
+        let final_waited = final_started.elapsed();
+        *deadline = (*deadline).map(|deadline| deadline + final_waited);
         // The answer must be bound to exactly what was shown.
         if answer.proposal_id != proposal.proposal_id
             || answer.binding != binding
@@ -2010,6 +2087,7 @@ async fn handle_edit_candidate(
                 &proposal,
                 &verified_selection,
                 &effective,
+                repair,
                 cancel.clone(),
                 events,
             )
@@ -2017,6 +2095,9 @@ async fn handle_edit_candidate(
             *last_verification = Some(report.outcome);
             if *cancel.borrow() || report.outcome == VerificationOutcome::Cancelled {
                 return EditStep::Stop(AgentStopReason::Cancelled);
+            }
+            if let Some(stop) = repair.take_stop() {
+                return EditStep::Stop(repair_stop_reason(stop));
             }
             permitted = session.policy.permits_apply(report.outcome);
             if !permitted {
@@ -2085,7 +2166,7 @@ async fn handle_edit_candidate(
                 })
                 .collect(),
         };
-        match apply_approved(scope, &proposal, &apply_answer, cancel, deadline).await {
+        match apply_approved(scope, &proposal, &apply_answer, cancel, *deadline).await {
             ApplyStep::Report(apply_report) => {
                 let apply_report = *apply_report;
                 if !apply_report.is_success() {
@@ -2104,6 +2185,9 @@ async fn handle_edit_candidate(
             }
         }
         *baseline = None;
+        // The repair cycle is over: later work (the closing answer) belongs
+        // to the task, not to the repair budget.
+        repair.end_cycle();
         let note = if report.is_verified() {
             format!("verified and applied ({})", report.outcome.label())
         } else {
@@ -2132,6 +2216,7 @@ async fn verify_proposal(
     proposal: &edit::EditProposal,
     selected: &[usize],
     requested: &[VerificationCapability],
+    repair: &mut RepairCoordinator,
     cancel: watch::Receiver<bool>,
     events: &mut Sender<AgentEvent>,
 ) -> VerificationReport {
@@ -2294,7 +2379,15 @@ async fn verify_proposal(
     let mut on_event = move |stage_event: VerificationStageEvent| {
         let _ = progress_tx.send(stage_event);
     };
-    let evidence = verifier.run(prepared, gate, cancel, &mut on_event).await;
+    let evidence = verifier
+        .run(
+            prepared,
+            gate,
+            cancel,
+            &mut on_event,
+            Some(repair as &mut dyn crate::verification::LaunchBudget),
+        )
+        .await;
     drop(on_event);
     forwarder.await.ok();
     let report = VerificationReport::from_evidence(evidence);
