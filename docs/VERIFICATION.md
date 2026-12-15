@@ -210,6 +210,20 @@ unavailable and a confined policy is refused (never silently downgraded); the
 successful Windows fixtures are explicitly trusted-host runs. CI runs the same
 command uncaptured so the outcome is visible in the log.
 
+Measured on 2026-12-15 (GitHub `ubuntu-latest`, PR #33): the run reported
+`filesystem: landlock · network: unavailable` and skipped in 0.03 s. Filesystem
+confinement (Landlock) exists there, but network denial needs a network
+namespace (`unshare`), which the hosted runner does not permit. This is why an
+earlier "confined build" appeared to finish instantly: it skipped, and the
+message was captured. No confined-build evidence exists yet.
+
+To obtain it: run on a Linux host that allows user/network namespaces (a
+privileged container or a self-hosted runner), or implement a network denial
+that does not need one (for example a seccomp filter denying `socket`/
+`connect`), or introduce an explicitly labeled filesystem-only confinement
+policy - a distinct guarantee the owner would have to accept, never a silent
+substitute for the full one.
+
 ## Owner-run live Savant acceptance
 
 Recall cannot use your key. To check the real provider path yourself:
