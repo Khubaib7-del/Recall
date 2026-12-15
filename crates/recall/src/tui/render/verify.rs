@@ -4,7 +4,7 @@
 //! program is host-selected, and the engine runs nothing until the answer
 //! reaches the verification gate.
 
-use crate::tui::app::{AppState, VerificationPrompt};
+use crate::tui::app::AppState;
 use crate::tui::layout;
 use crate::tui::theme::Theme;
 use ratatui::layout::Rect;
@@ -61,8 +61,8 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
-    let options = VerificationPrompt::OPTIONS.len();
-    let rows = inner.height.saturating_sub(options as u16 + 2) as usize;
+    let bar_height = crate::tui::actions::row_count(&prompt.bar.buttons, inner.width);
+    let rows = inner.height.saturating_sub(bar_height + 1) as usize;
     let all = wrap(&prompt.display_lines(), inner.width);
     let max_scroll = all.len().saturating_sub(rows);
     let scroll = prompt.scroll.min(max_scroll);
@@ -75,23 +75,9 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
     while lines.len() < rows {
         lines.push(Line::from(""));
     }
-    for (index, (label, _)) in VerificationPrompt::OPTIONS.iter().enumerate() {
-        let selected = index == prompt.selected;
-        lines.push(Line::from(Span::styled(
-            format!(" [{}] {label}", index + 1),
-            if selected {
-                Style::default()
-                    .fg(theme.ink)
-                    .bg(theme.peach)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.muted)
-            },
-        )));
-    }
     lines.push(Line::from(Span::styled(
         format!(
-            " y allow once · a session · s skip · n deny · Enter confirm · PgUp/PgDn scroll · {}/{} ",
+            " Choose an action with Tab or the arrows · Enter activates · Esc denies · PgUp/PgDn scroll · {}/{} ",
             scroll + 1,
             max_scroll + 1
         ),
@@ -101,6 +87,13 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
         Paragraph::new(lines).style(Style::default().bg(theme.slate)),
         inner,
     );
+    let bar = Rect {
+        x: inner.x,
+        y: inner.y + inner.height.saturating_sub(bar_height),
+        width: inner.width,
+        height: bar_height,
+    };
+    crate::tui::render::actions::draw(frame, bar, &prompt.bar, theme);
 }
 
 /// The separate informed opt-in for unconfined execution.
@@ -121,8 +114,8 @@ fn draw_isolation(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
-    let options = crate::tui::app::IsolationPrompt::OPTIONS.len();
-    let rows = inner.height.saturating_sub(options as u16 + 2) as usize;
+    let bar_height = crate::tui::actions::row_count(&prompt.bar.buttons, inner.width);
+    let rows = inner.height.saturating_sub(bar_height + 1) as usize;
     let all = wrap(&prompt.display_lines(), inner.width);
     let max_scroll = all.len().saturating_sub(rows);
     let scroll = prompt.scroll.min(max_scroll);
@@ -135,23 +128,9 @@ fn draw_isolation(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect
     while lines.len() < rows {
         lines.push(Line::from(""));
     }
-    for (index, (label, _)) in crate::tui::app::IsolationPrompt::OPTIONS.iter().enumerate() {
-        let selected = index == prompt.selected;
-        lines.push(Line::from(Span::styled(
-            format!(" [{}] {label}", index + 1),
-            if selected {
-                Style::default()
-                    .fg(theme.ink)
-                    .bg(theme.peach)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.muted)
-            },
-        )));
-    }
     lines.push(Line::from(Span::styled(
         format!(
-            " y allow unconfined · n keep confined · Enter confirm · PgUp/PgDn scroll · {}/{} ",
+            " Choose an action with Tab or the arrows · Enter activates · Esc keeps confinement · {}/{} ",
             scroll + 1,
             max_scroll + 1
         ),
@@ -161,6 +140,13 @@ fn draw_isolation(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect
         Paragraph::new(lines).style(Style::default().bg(theme.slate)),
         inner,
     );
+    let bar = Rect {
+        x: inner.x,
+        y: inner.y + inner.height.saturating_sub(bar_height),
+        width: inner.width,
+        height: bar_height,
+    };
+    crate::tui::render::actions::draw(frame, bar, &prompt.bar, theme);
 }
 
 #[cfg(test)]
@@ -169,6 +155,7 @@ mod tests {
     use crate::process_runtime::{
         EnvironmentPolicy, ExecutionOperation, ExecutionRequest, IsolationPolicy, ProcessLimits,
     };
+    use crate::tui::app::VerificationPrompt;
     use crate::verification::{VerificationApproval, VerificationCapability};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;

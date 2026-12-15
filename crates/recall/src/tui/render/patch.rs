@@ -59,7 +59,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
-    let rows = inner.height.saturating_sub(2) as usize;
+    let rows = prompt.body_rows(area.width, area.height);
     // Wrapped to the panel width: a long line occupies several rows instead of
     // being clipped, so scrolling reaches every character.
     let all = prompt.wrapped_lines(inner.width);
@@ -68,64 +68,78 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
     for line in all.iter().skip(scroll).take(rows) {
         let selected = line.patch == prompt.selected && line.kind == PatchDisplayKind::Section;
-        lines.push(Line::from(Span::styled(
-            line.text.clone(),
-            line_style(line.kind, selected, theme),
-        )));
+        let hovered = prompt.hover_patch == Some(line.patch)
+            && line.kind == PatchDisplayKind::Section
+            && line.patch != usize::MAX;
+        let mut style = line_style(line.kind, selected, theme);
+        if hovered && !selected {
+            style = style.bg(theme.user_bg);
+        }
+        lines.push(Line::from(Span::styled(line.text.clone(), style)));
     }
     while lines.len() < rows {
         lines.push(Line::from(""));
     }
-
-    let current = prompt
-        .proposal()
-        .patches
-        .get(prompt.selected)
-        .map(|patch| patch.path.clone())
-        .unwrap_or_default();
-    lines.push(Line::from(vec![
-        Span::styled(
-            format!(
-                " [{}/{}] {} · {} ",
-                prompt.selected + 1,
-                prompt.patch_count().max(1),
-                current,
-                prompt.decision_label(prompt.selected)
-            ),
-            Style::default().fg(theme.text),
-        ),
-        Span::styled(
-            " y apply · n reject · a all · r none ",
-            Style::default().fg(theme.muted),
-        ),
-    ]));
+    // One readable status row: file position, live counts, the reason a
+    // focused action is disabled and any risk warning.
+    let mut parts = vec![format!(
+        "{}/{}",
+        prompt.selected + 1,
+        prompt.patch_count().max(1)
+    )];
+    if prompt.patch_count() > 1 {
+        parts.push(format!("{} included", prompt.included_count()));
+        parts.push(format!("{} pending", prompt.pending_count()));
+    } else {
+        parts.push(prompt.decision_label(0).to_lowercase());
+    }
+    if let Some(reason) = prompt.bar.focused_disabled_reason() {
+        parts.push(format!(
+            "{} unavailable: {reason}",
+            prompt
+                .bar
+                .focused()
+                .map(|button| button.action.label())
+                .unwrap_or_default()
+        ));
+    } else if prompt.patch_count() > 1 && prompt.pending_count() > 0 {
+        parts.push(String::from("Enter needs a choice for every file"));
+    }
+    if prompt.bar.hover.is_some() {
+        if let Some(reason) = prompt
+            .bar
+            .hovered()
+            .and_then(|button| button.disabled.as_deref())
+        {
+            parts.push(format!("hovered unavailable: {reason}"));
+        }
+    }
+    if let Some(warning) = prompt
+        .final_request
+        .as_ref()
+        .and_then(|request| request.context.warnings.first())
+    {
+        parts.push(format!("WARNING: {warning}"));
+    }
+    parts.push(format!("scroll {}/{}", scroll + 1, max_scroll + 1));
     lines.push(Line::from(Span::styled(
-        if prompt.can_approve(prompt.selected) {
-            format!(
-                " {} · Esc reject all · PgUp/PgDn scroll · {}/{} ",
-                if prompt.is_final() {
-                    "Enter submit final decision"
-                } else {
-                    "Enter confirm"
-                },
-                scroll + 1,
-                max_scroll + 1
-            )
-        } else {
-            format!(
-                " preview truncated · approval refused · PgUp/PgDn scroll · {}/{} ",
-                scroll + 1,
-                max_scroll + 1
-            )
-        },
+        format!(" {} ", parts.join(" · ")),
         Style::default().fg(theme.muted),
     )));
     frame.render_widget(
         Paragraph::new(lines).style(Style::default().bg(theme.slate)),
         inner,
     );
-}
 
+    let bar_height = crate::tui::actions::row_count(&prompt.bar.buttons, inner.width);
+    let bar = Rect {
+        x: inner.x,
+        y: inner.y + inner.height.saturating_sub(bar_height),
+        width: inner.width,
+        height: bar_height,
+    };
+    crate::tui::render::actions::draw(frame, bar, &prompt.bar, theme);
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,7 +184,11 @@ mod tests {
         assert!(text.contains("-old a"));
         assert!(text.contains("+new a"));
         assert!(text.contains("pending"));
-        assert!(text.contains("y apply"));
+        // Two files: inclusion controls, bulk actions and a live count.
+        assert!(text.contains("Include all eligible"), "{text}");
+        assert!(text.contains("Reject all"), "{text}");
+        assert!(text.contains("Continue"), "{text}");
+        assert!(text.contains("2 pending"), "{text}");
     }
 
     #[test]
@@ -178,7 +196,8 @@ mod tests {
         for (width, height) in [(61, 19), (80, 24), (100, 30), (140, 40)] {
             let text = screen(prompt(), width, height);
             assert!(text.contains("a.txt"), "{width}x{height}");
-            assert!(text.contains("Enter confirm"), "{width}x{height}");
+            assert!(text.contains("Reject all"), "{width}x{height}");
+            assert!(text.contains("Continue"), "{width}x{height}");
         }
     }
 
@@ -243,8 +262,12 @@ mod tests {
         );
         assert!(!prompt.can_approve(0), "the truncated patch");
         assert!(prompt.can_approve(1), "the complete patch");
-        let text = screen_with(prompt, 100, 30);
-        assert!(text.contains("approval refused"), "{text}");
+        // The disabled action exists and explains itself when focused.
+        let mut focused = prompt.clone();
+        focused.bar.focus = focused.bar.len() - 1;
+        let text = screen_with(focused, 100, 30);
+        assert!(text.contains("unavailable"), "{text}");
+        assert!(text.contains("truncated"), "{text}");
     }
 
     #[test]

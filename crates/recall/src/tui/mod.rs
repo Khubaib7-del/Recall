@@ -7,6 +7,7 @@
 //! bounded async channel. Cancellation is per request generation, so a
 //! cancelled request can never block or corrupt the next one.
 
+pub mod actions;
 pub mod app;
 pub mod clipboard;
 pub mod commands;

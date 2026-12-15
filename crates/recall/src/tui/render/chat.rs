@@ -427,8 +427,10 @@ fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         "type to filter · ↑/↓ choose · Enter run · Esc close"
     } else if state.chat_phase.is_active() {
         "Esc cancel · PgUp/PgDn scroll · End jump to latest"
+    } else if state.multiline_draft {
+        "multiline · Enter newline · Alt+Enter send · Ctrl+E single-line"
     } else {
-        "Enter send · Alt+Enter newline · / commands · Ctrl+K palette"
+        "Enter send · Alt+Enter newline · Ctrl+E multiline · / commands · Ctrl+K palette"
     };
     Line::from(Span::styled(
         format!(" {hint}"),

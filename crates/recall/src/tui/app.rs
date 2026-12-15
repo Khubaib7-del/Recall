@@ -15,6 +15,7 @@ use crate::tools::edit::{DiffLineKind, PatchDecision, PatchReviewAnswer};
 use crate::tools::{
     ListArgs, ReadArgs, SearchArgs, ToolKind, ToolOutcome, ToolRequest, ToolStatus,
 };
+use crate::tui::actions::{ActionBar, ActionButton, ApprovalAction};
 use crate::tui::commands::{self, Command};
 use crate::tui::layout;
 use crate::tui::masked::MaskedInput;
@@ -91,6 +92,7 @@ pub enum Key {
     CtrlL,
     CtrlB,
     CtrlF,
+    CtrlE,
     CtrlN,
     CtrlO,
     CtrlA,
@@ -271,6 +273,15 @@ pub struct PatchReviewPrompt {
     pub selected: usize,
     /// First visible display row.
     pub scroll: usize,
+    /// The shared, clickable action bar.
+    pub bar: ActionBar,
+    /// Letter shortcuts and row toggles only act after explicit navigation:
+    /// a pasted key stream can never approve or reject anything by itself.
+    pub armed: bool,
+    /// Whether the diff region (rather than the action bar) owns the arrows.
+    pub details_focus: bool,
+    /// The patch row under the pointer.
+    pub hover_patch: Option<usize>,
 }
 
 /// One line of the patch review surface.
@@ -295,14 +306,20 @@ pub enum PatchDisplayKind {
 impl PatchReviewPrompt {
     pub fn new(request_id: u64, request: PatchReviewRequest) -> Self {
         let count = request.proposal.patch_count();
-        Self {
+        let mut prompt = Self {
             request_id,
             request,
             final_request: None,
             decisions: vec![None; count],
             selected: 0,
             scroll: 0,
-        }
+            bar: ActionBar::default(),
+            armed: false,
+            details_focus: true,
+            hover_patch: None,
+        };
+        prompt.refresh_bar();
+        prompt
     }
 
     /// The post-verification approval: same diff surface, bound to evidence.
@@ -311,7 +328,7 @@ impl PatchReviewPrompt {
         request: crate::agent::patch_review::FinalReviewRequest,
     ) -> Self {
         let count = request.proposal.patch_count();
-        Self {
+        let mut prompt = Self {
             request_id,
             request: PatchReviewRequest {
                 workspace: request.workspace.clone(),
@@ -322,6 +339,114 @@ impl PatchReviewPrompt {
             decisions: vec![None; count],
             selected: 0,
             scroll: 0,
+            bar: ActionBar::default(),
+            armed: false,
+            details_focus: true,
+            hover_patch: None,
+        };
+        prompt.refresh_bar();
+        prompt
+    }
+
+    /// How many patches still have no decision.
+    pub fn pending_count(&self) -> usize {
+        self.decisions
+            .iter()
+            .filter(|decision| decision.is_none())
+            .count()
+    }
+
+    /// How many patches would currently be included.
+    pub fn included_count(&self) -> usize {
+        self.decisions
+            .iter()
+            .filter(|decision| **decision == Some(PatchDecision::Apply))
+            .count()
+    }
+
+    /// The buttons this dialog offers. One file stays a two-action flow;
+    /// several files get per-file choices plus explicit bulk actions.
+    pub fn review_actions(&self) -> Vec<ActionButton> {
+        let count = self.patch_count();
+        if count > 1 {
+            let pending = self.pending_count();
+            let included = self.included_count();
+            let continue_button = if pending > 0 {
+                ActionButton::disabled(
+                    ApprovalAction::Continue,
+                    format!("{pending} file(s) still pending"),
+                )
+            } else if included == 0 {
+                ActionButton::disabled(
+                    ApprovalAction::Continue,
+                    String::from("include at least one file"),
+                )
+            } else {
+                ActionButton::enabled(ApprovalAction::Continue)
+            };
+            return vec![
+                ActionButton::enabled(ApprovalAction::IncludeAll),
+                ActionButton::enabled(ApprovalAction::ExcludeAll),
+                ActionButton::enabled(ApprovalAction::RejectAll),
+                continue_button,
+            ];
+        }
+        let approvable = self.can_approve(0);
+        let reason =
+            String::from("the diff preview is truncated, so this change cannot be verified");
+        if self.is_final() {
+            vec![
+                ActionButton::enabled(ApprovalAction::Discard),
+                if approvable {
+                    ActionButton::enabled(ApprovalAction::ApplyVerified)
+                } else {
+                    ActionButton::disabled(ApprovalAction::ApplyVerified, reason)
+                },
+            ]
+        } else {
+            vec![
+                ActionButton::enabled(ApprovalAction::Reject),
+                if approvable {
+                    ActionButton::enabled(ApprovalAction::VerifyChange)
+                } else {
+                    ActionButton::disabled(ApprovalAction::VerifyChange, reason)
+                },
+            ]
+        }
+    }
+
+    /// Rebuild the bar after the decisions changed, keeping focus valid.
+    pub fn refresh_bar(&mut self) {
+        let buttons = self.review_actions();
+        self.bar.refresh(buttons);
+    }
+
+    /// Include every patch whose preview is complete.
+    pub fn include_all(&mut self) {
+        for index in 0..self.decisions.len() {
+            if self.can_approve(index) {
+                self.decisions[index] = Some(PatchDecision::Apply);
+            }
+        }
+    }
+
+    /// Give every patch an explicit exclusion.
+    pub fn exclude_all(&mut self) {
+        self.decisions.fill(Some(PatchDecision::Reject));
+    }
+
+    /// Toggle one patch between included and excluded (no decision counts as
+    /// excluded-input: the first toggle includes an eligible patch).
+    pub fn toggle_included(&mut self, index: usize) {
+        if index >= self.decisions.len() {
+            return;
+        }
+        if self.decisions[index] == Some(PatchDecision::Apply) {
+            self.decisions[index] = Some(PatchDecision::Reject);
+        } else if self.can_approve(index) {
+            self.decisions[index] = Some(PatchDecision::Apply);
+        } else {
+            self.decisions[index] = Some(PatchDecision::Reject);
         }
     }
 
@@ -473,10 +598,78 @@ impl PatchReviewPrompt {
             .is_some_and(|patch| !patch.diff_truncated)
     }
 
+    /// Footer rows: one status line plus the wrapped action bar.
+    pub fn footer_rows(&self, width: u16) -> u16 {
+        1 + crate::tui::actions::row_count(
+            &self.bar.buttons,
+            layout::patch_content_width(width) as u16,
+        )
+    }
+
+    /// Visible diff rows for a terminal size (borders and footer excluded).
+    pub fn body_rows(&self, width: u16, height: u16) -> usize {
+        let inner = layout::patch_rect(ratatui::layout::Rect::new(0, 0, width, height))
+            .height
+            .saturating_sub(2);
+        inner.saturating_sub(self.footer_rows(width)) as usize
+    }
+
     /// Largest useful scroll offset for a terminal size.
     pub fn max_scroll(&self, width: u16, height: u16) -> usize {
-        let rows = layout::patch_visible_rows(width, height);
-        self.wrapped_lines(width).len().saturating_sub(rows)
+        self.wrapped_lines(width)
+            .len()
+            .saturating_sub(self.body_rows(width, height))
+    }
+
+    /// The inner area of the review panel.
+    fn inner_rect(width: u16, height: u16) -> ratatui::layout::Rect {
+        let rect = layout::patch_rect(ratatui::layout::Rect::new(0, 0, width, height));
+        ratatui::layout::Rect {
+            x: rect.x + 1,
+            y: rect.y + 1,
+            width: rect.width.saturating_sub(2),
+            height: rect.height.saturating_sub(2),
+        }
+    }
+
+    fn contains(rect: ratatui::layout::Rect, column: u16, row: u16) -> bool {
+        column >= rect.x
+            && column < rect.x + rect.width
+            && row >= rect.y
+            && row < rect.y + rect.height
+    }
+
+    /// The patch whose wrapped row is at a terminal position in the diff
+    /// region, if any.
+    pub fn patch_at(&self, width: u16, height: u16, column: u16, row: u16) -> Option<usize> {
+        let inner = Self::inner_rect(width, height);
+        if !Self::contains(inner, column, row) {
+            return None;
+        }
+        let local = (row - inner.y) as usize;
+        if local >= self.body_rows(width, height) {
+            return None;
+        }
+        self.wrapped_lines(width)
+            .get(self.scroll + local)
+            .map(|line| line.patch)
+            .filter(|patch| *patch != usize::MAX)
+    }
+
+    /// The action-bar button at a terminal position.
+    pub fn action_at(&self, width: u16, height: u16, column: u16, row: u16) -> Option<usize> {
+        let inner = Self::inner_rect(width, height);
+        let bar_height = crate::tui::actions::row_count(
+            &self.bar.buttons,
+            layout::patch_content_width(width) as u16,
+        );
+        let bar = ratatui::layout::Rect {
+            x: inner.x,
+            y: inner.y + inner.height.saturating_sub(bar_height),
+            width: inner.width,
+            height: bar_height,
+        };
+        crate::tui::actions::action_at(&self.bar.buttons, bar, column, row)
     }
 }
 
@@ -736,7 +929,11 @@ pub use crate::verification::VerificationDecision as VerificationChoice;
 pub struct VerificationPrompt {
     pub request_id: u64,
     pub approval: VerificationApproval,
-    pub selected: usize,
+    /// The shared action bar: buttons, keyboard focus and hover.
+    pub bar: ActionBar,
+    /// Letter shortcuts only act after explicit navigation, never from a
+    /// pasted key stream.
+    pub armed: bool,
     pub scroll: usize,
 }
 
@@ -746,7 +943,8 @@ pub struct VerificationPrompt {
 pub struct IsolationPrompt {
     pub request_id: u64,
     pub request: crate::verification::UnconfinedOptIn,
-    pub selected: usize,
+    pub bar: ActionBar,
+    pub armed: bool,
     pub scroll: usize,
 }
 
@@ -764,16 +962,17 @@ impl IsolationPrompt {
         Self {
             request_id,
             request,
-            selected: 0,
+            bar: ActionBar::new(vec![
+                ActionButton::enabled(ApprovalAction::Deny),
+                ActionButton::enabled(ApprovalAction::AllowOnce),
+            ]),
+            armed: false,
             scroll: 0,
         }
     }
 
     pub fn selected_choice(&self) -> bool {
-        Self::OPTIONS
-            .get(self.selected)
-            .map(|(_, allow)| *allow)
-            .unwrap_or(false)
+        self.bar.focused_action() == Some(ApprovalAction::AllowOnce)
     }
 
     pub fn display_lines(&self) -> Vec<String> {
@@ -781,27 +980,54 @@ impl IsolationPrompt {
     }
 }
 
+/// The shared action for a verification decision.
+fn verification_action(choice: VerificationChoice) -> ApprovalAction {
+    match choice {
+        VerificationChoice::AllowOnce => ApprovalAction::AllowOnce,
+        VerificationChoice::AllowSession => ApprovalAction::AllowSession,
+        VerificationChoice::Skip => ApprovalAction::Skip,
+        VerificationChoice::Deny => ApprovalAction::Deny,
+    }
+}
+
+fn verification_choice(action: ApprovalAction) -> Option<VerificationChoice> {
+    match action {
+        ApprovalAction::AllowOnce => Some(VerificationChoice::AllowOnce),
+        ApprovalAction::AllowSession => Some(VerificationChoice::AllowSession),
+        ApprovalAction::Skip => Some(VerificationChoice::Skip),
+        ApprovalAction::Deny => Some(VerificationChoice::Deny),
+        _ => None,
+    }
+}
+
 impl VerificationPrompt {
+    /// The safe decline is first: Enter never allows execution by accident.
     pub const OPTIONS: [(&'static str, VerificationChoice); 4] = [
+        ("Deny", VerificationChoice::Deny),
         ("Allow once", VerificationChoice::AllowOnce),
         ("Allow for session", VerificationChoice::AllowSession),
         ("Skip verification", VerificationChoice::Skip),
-        ("Deny", VerificationChoice::Deny),
     ];
 
     pub fn new(request_id: u64, approval: VerificationApproval) -> Self {
         Self {
             request_id,
             approval,
-            selected: 0,
+            bar: ActionBar::new(
+                Self::OPTIONS
+                    .iter()
+                    .map(|(_, choice)| ActionButton::enabled(verification_action(*choice)))
+                    .collect(),
+            ),
+            armed: false,
             scroll: 0,
         }
     }
 
     pub fn selected_choice(&self) -> VerificationChoice {
-        Self::OPTIONS
-            .get(self.selected)
-            .map(|(_, choice)| *choice)
+        self.bar
+            .focused_action()
+            .and_then(verification_choice)
             .unwrap_or(VerificationChoice::Deny)
     }
 
@@ -1141,6 +1367,9 @@ pub struct AppState {
     /// Keyboard focus: the sidebar captures keys while it is open unless the
     /// user clicked back into the composer.
     pub composer_focused: bool,
+    /// Deliberate multiline draft mode: Enter adds a line, Alt+Enter sends.
+    /// A split paste can never submit the first line while it is on.
+    pub multiline_draft: bool,
     pub active_session: Option<crate::session_store::StoredSession>,
     /// Draft text set aside when switching conversations.
     pub parked_draft: Option<String>,
@@ -1520,6 +1749,7 @@ impl AppState {
             sidebar_mode: SidebarMode::Browse,
             sidebar_rename_id: None,
             composer_focused: true,
+            multiline_draft: false,
             active_session: None,
             parked_draft: None,
             conversation_generation: 0,
@@ -1865,7 +2095,18 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     );
                 }
                 Screen::Chat => {
-                    if state.preferences_open {
+                    let (width, height) = (state.width, state.height);
+                    if let Some(prompt) = &mut state.patch_review {
+                        let hover = prompt.action_at(width, height, column, row);
+                        prompt.bar.set_hover(hover);
+                        prompt.hover_patch = prompt.patch_at(width, height, column, row);
+                    } else if let Some(prompt) = &mut state.verification {
+                        let hover = modal_action_at(&prompt.bar, width, height, column, row);
+                        prompt.bar.set_hover(hover);
+                    } else if let Some(prompt) = &mut state.isolation {
+                        let hover = modal_action_at(&prompt.bar, width, height, column, row);
+                        prompt.bar.set_hover(hover);
+                    } else if state.preferences_open {
                         let rects = state.workspace_rects();
                         state.preferences_hover = layout::preferences_row_at(
                             rects.conversation,
@@ -1970,10 +2211,11 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     Vec::new()
                 }
                 Screen::Chat => {
-                    if state.patch_review.is_some() || state.verification.is_some() {
-                        // The review and execution prompts are modal for the
-                        // keyboard; clicks never reach the conversation below.
-                        return Vec::new();
+                    if state.patch_review.is_some() {
+                        return patch_review_mouse(state, column, row);
+                    }
+                    if state.verification.is_some() {
+                        return verification_mouse(state, column, row);
                     }
                     if state.approval.is_some() {
                         // The consent prompt is modal: only its options react.
@@ -4723,8 +4965,13 @@ fn patch_review_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     };
     let last = prompt.patch_count().saturating_sub(1);
     match key {
+        // Esc is the explicit, safe decline - worded as such, never silent.
         Key::Esc => {
             prompt.reject_all();
+            state.notify(
+                NoticeKind::Warning,
+                "Escape declined every file; nothing will be written.",
+            );
             state.patch_review = Some(prompt);
             resolve_patch_review(state)
         }
@@ -4733,71 +4980,109 @@ fn patch_review_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             cancel_active(state, CancelReason::CtrlC)
         }
         Key::Enter => {
-            // Undecided patches are rejected; a truncated preview is always
-            // rejected, whatever the state says. Only explicit approval of
-            // fully reviewable content applies.
-            let approvable: Vec<bool> = (0..prompt.patch_count())
-                .map(|i| prompt.can_approve(i))
-                .collect();
-            for (index, decision) in prompt.decisions.iter_mut().enumerate() {
-                if decision.is_none() || !approvable[index] {
-                    *decision = Some(PatchDecision::Reject);
+            // In the diff region Enter toggles the selected file (reversible,
+            // resolves nothing) - but only after explicit navigation, so a
+            // split paste ending in Enter cannot decide anything. On the
+            // action bar it activates the focused enabled action.
+            if prompt.details_focus {
+                if prompt.armed {
+                    prompt.toggle_included(prompt.selected);
+                    prompt.refresh_bar();
+                } else {
+                    state.notify(
+                        NoticeKind::Info,
+                        "Use Tab or the arrows first: a pasted key stream cannot decide a review.",
+                    );
+                }
+                state.patch_review = Some(prompt);
+                return Vec::new();
+            }
+            match prompt.bar.focused_action() {
+                Some(action) => activate_review_action(state, prompt, action),
+                None => {
+                    state.notice = Some(Notice::new(
+                        NoticeKind::Warning,
+                        "Choose an action: Tab reaches the buttons, Enter activates one.",
+                        state.elapsed_ms,
+                    ));
+                    state.patch_review = Some(prompt);
+                    Vec::new()
                 }
             }
-            state.patch_review = Some(prompt);
-            resolve_patch_review(state)
         }
-        Key::Up | Key::BackTab => {
-            prompt.selected = prompt.selected.saturating_sub(1);
+        Key::Tab | Key::BackTab | Key::Left | Key::Right => {
+            prompt.armed = true;
+            if matches!(key, Key::Tab | Key::BackTab) {
+                prompt.details_focus = !prompt.details_focus;
+                state.patch_review = Some(prompt);
+                return Vec::new();
+            }
+            prompt.details_focus = false;
+            prompt.bar.move_by(if key == Key::Left { -1 } else { 1 });
             state.patch_review = Some(prompt);
             Vec::new()
         }
-        Key::Down | Key::Tab => {
-            prompt.selected = (prompt.selected + 1).min(last);
+        Key::Up | Key::Down => {
+            prompt.armed = true;
+            if prompt.details_focus {
+                prompt.selected = if key == Key::Up {
+                    prompt.selected.saturating_sub(1)
+                } else {
+                    (prompt.selected + 1).min(last)
+                };
+            } else {
+                prompt.bar.move_by(if key == Key::Up { -1 } else { 1 });
+            }
+            state.patch_review = Some(prompt);
+            Vec::new()
+        }
+        Key::Char(' ') => {
+            prompt.armed = true;
+            prompt.toggle_included(prompt.selected);
+            prompt.refresh_bar();
             state.patch_review = Some(prompt);
             Vec::new()
         }
         Key::Char('y') => {
-            if prompt.can_approve(prompt.selected) {
-                if let Some(decision) = prompt.decisions.get_mut(prompt.selected) {
-                    *decision = Some(PatchDecision::Apply);
+            if prompt.armed {
+                prompt.toggle_included(prompt.selected);
+                if prompt.decisions.get(prompt.selected) == Some(&Some(PatchDecision::Apply)) {
+                    prompt.selected = (prompt.selected + 1).min(last);
                 }
-                prompt.selected = (prompt.selected + 1).min(last);
+                prompt.refresh_bar();
             } else {
                 state.notify(
-                    NoticeKind::Warning,
-                    "This diff preview is truncated, so the complete change cannot be reviewed and approval is refused. Press n to reject it.",
+                    NoticeKind::Info,
+                    "Use Tab or the arrows first: a pasted key stream cannot decide a review.",
                 );
             }
             state.patch_review = Some(prompt);
             Vec::new()
         }
         Key::Char('n') => {
-            if let Some(decision) = prompt.decisions.get_mut(prompt.selected) {
-                *decision = Some(PatchDecision::Reject);
+            if prompt.armed {
+                if let Some(decision) = prompt.decisions.get_mut(prompt.selected) {
+                    *decision = Some(PatchDecision::Reject);
+                }
+                prompt.selected = (prompt.selected + 1).min(last);
+                prompt.refresh_bar();
             }
-            prompt.selected = (prompt.selected + 1).min(last);
             state.patch_review = Some(prompt);
             Vec::new()
         }
         Key::Char('a') => {
-            let refused = (0..prompt.patch_count())
-                .filter(|index| !prompt.can_approve(*index))
-                .count();
-            prompt.approve_all();
-            if refused > 0 {
-                state.notify(
-                    NoticeKind::Warning,
-                    format!(
-                        "{refused} patch(es) have a truncated preview and stay unapproved; reject them explicitly or press Enter."
-                    ),
-                );
+            if prompt.armed {
+                prompt.include_all();
+                prompt.refresh_bar();
             }
             state.patch_review = Some(prompt);
             Vec::new()
         }
         Key::Char('r') => {
-            prompt.reject_all();
+            if prompt.armed {
+                prompt.exclude_all();
+                prompt.refresh_bar();
+            }
             state.patch_review = Some(prompt);
             Vec::new()
         }
@@ -4826,14 +5111,182 @@ fn patch_review_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     }
 }
 
+/// Run one action of the review's action bar. Every action is explicit; none
+/// is implied by opening or closing the dialog.
+fn activate_review_action(
+    state: &mut AppState,
+    mut prompt: PatchReviewPrompt,
+    action: ApprovalAction,
+) -> Vec<Effect> {
+    match action {
+        ApprovalAction::Reject | ApprovalAction::Discard => {
+            prompt.exclude_all();
+            state.patch_review = Some(prompt);
+            resolve_patch_review(state)
+        }
+        ApprovalAction::VerifyChange | ApprovalAction::ApplyVerified => {
+            prompt.include_all();
+            state.patch_review = Some(prompt);
+            resolve_patch_review(state)
+        }
+        ApprovalAction::IncludeAll => {
+            prompt.include_all();
+            prompt.refresh_bar();
+            state.patch_review = Some(prompt);
+            Vec::new()
+        }
+        ApprovalAction::ExcludeAll => {
+            prompt.exclude_all();
+            prompt.refresh_bar();
+            state.patch_review = Some(prompt);
+            Vec::new()
+        }
+        ApprovalAction::RejectAll => {
+            prompt.exclude_all();
+            state.notify(
+                NoticeKind::Warning,
+                "Every file was rejected; nothing will be written.",
+            );
+            state.patch_review = Some(prompt);
+            resolve_patch_review(state)
+        }
+        ApprovalAction::Continue => {
+            if prompt.pending_count() > 0 || prompt.included_count() == 0 {
+                // The disabled reason is already on the button; keep the
+                // dialog open rather than resolving anything.
+                state.patch_review = Some(prompt);
+                Vec::new()
+            } else {
+                state.patch_review = Some(prompt);
+                resolve_patch_review(state)
+            }
+        }
+        _ => {
+            state.patch_review = Some(prompt);
+            Vec::new()
+        }
+    }
+}
+
+/// Inner area of a modal panel drawn by `layout::patch_rect`.
+fn modal_inner(width: u16, height: u16) -> ratatui::layout::Rect {
+    let rect = layout::patch_rect(ratatui::layout::Rect::new(0, 0, width, height));
+    ratatui::layout::Rect {
+        x: rect.x + 1,
+        y: rect.y + 1,
+        width: rect.width.saturating_sub(2),
+        height: rect.height.saturating_sub(2),
+    }
+}
+
+/// The action-bar button at a terminal position inside a modal.
+fn modal_action_at(
+    bar: &ActionBar,
+    width: u16,
+    height: u16,
+    column: u16,
+    row: u16,
+) -> Option<usize> {
+    let inner = modal_inner(width, height);
+    let bar_height = crate::tui::actions::row_count(&bar.buttons, inner.width);
+    let bar_area = ratatui::layout::Rect {
+        x: inner.x,
+        y: inner.y + inner.height.saturating_sub(bar_height),
+        width: inner.width,
+        height: bar_height,
+    };
+    crate::tui::actions::action_at(&bar.buttons, bar_area, column, row)
+}
+
+/// Pointer interaction with the execution and isolation approvals.
+fn verification_mouse(state: &mut AppState, column: u16, row: u16) -> Vec<Effect> {
+    let (width, height) = (state.width, state.height);
+    if state.isolation.is_some() {
+        let Some(mut prompt) = state.isolation.clone() else {
+            return Vec::new();
+        };
+        prompt.armed = true;
+        if let Some(index) = modal_action_at(&prompt.bar, width, height, column, row) {
+            prompt.bar.focus = index;
+            let allow = prompt.selected_choice();
+            state.isolation = Some(prompt);
+            return resolve_isolation(state, allow);
+        }
+        state.isolation = Some(prompt);
+        return Vec::new();
+    }
+    let Some(mut prompt) = state.verification.clone() else {
+        return Vec::new();
+    };
+    prompt.armed = true;
+    if let Some(index) = modal_action_at(&prompt.bar, width, height, column, row) {
+        prompt.bar.focus = index;
+        let choice = prompt.selected_choice();
+        state.verification = Some(prompt);
+        return resolve_verification(state, choice);
+    }
+    state.verification = Some(prompt);
+    Vec::new()
+}
+
+/// Pointer interaction with the review: rows select a file, buttons decide.
+fn patch_review_mouse(state: &mut AppState, column: u16, row: u16) -> Vec<Effect> {
+    let Some(mut prompt) = state.patch_review.clone() else {
+        return Vec::new();
+    };
+    prompt.armed = true;
+    if let Some(index) = prompt.action_at(state.width, state.height, column, row) {
+        prompt.bar.focus = index;
+        prompt.bar.focus = index;
+        if let Some(button) = prompt.bar.buttons.get(index).cloned() {
+            if button.is_enabled() {
+                return activate_review_action(state, prompt, button.action);
+            }
+            state.notify(
+                NoticeKind::Warning,
+                button
+                    .disabled
+                    .clone()
+                    .unwrap_or_else(|| String::from("this action is unavailable")),
+            );
+            state.patch_review = Some(prompt);
+            return Vec::new();
+        }
+        state.patch_review = Some(prompt);
+        return Vec::new();
+    }
+    if let Some(patch) = prompt.patch_at(state.width, state.height, column, row) {
+        prompt.selected = patch;
+        prompt.details_focus = true;
+        state.patch_review = Some(prompt);
+        return Vec::new();
+    }
+    state.patch_review = Some(prompt);
+    Vec::new()
+}
+
 fn verification_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     let Some(mut prompt) = state.verification.clone() else {
         return Vec::new();
     };
-    let options = VerificationPrompt::OPTIONS.len();
+    // Letter shortcuts only act after explicit navigation: a split paste that
+    // arrives as key events can never allow execution by itself.
+    if let Key::Char(character) = key {
+        if !prompt.armed && matches!(character, 'y' | 'a' | 's' | 'n' | '1' | '2' | '3') {
+            state.notify(
+                NoticeKind::Info,
+                "Use Tab or the arrows to choose an action first; Enter activates the focused one.",
+            );
+            state.verification = Some(prompt);
+            return Vec::new();
+        }
+    }
     match key {
-        Key::Esc | Key::Char('n') | Key::Char('N') => {
-            resolve_verification(state, VerificationChoice::Deny)
+        // Esc is the explicit safe decline.
+        Key::Esc => resolve_verification(state, VerificationChoice::Deny),
+        Key::Enter => {
+            let choice = prompt.selected_choice();
+            resolve_verification(state, choice)
         }
         Key::Char('y') | Key::Char('1') => {
             resolve_verification(state, VerificationChoice::AllowOnce)
@@ -4842,17 +5295,16 @@ fn verification_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             resolve_verification(state, VerificationChoice::AllowSession)
         }
         Key::Char('s') | Key::Char('3') => resolve_verification(state, VerificationChoice::Skip),
-        Key::Enter => {
-            let choice = prompt.selected_choice();
-            resolve_verification(state, choice)
-        }
+        Key::Char('n') | Key::Char('N') => resolve_verification(state, VerificationChoice::Deny),
         Key::Up | Key::Left | Key::BackTab => {
-            prompt.selected = prompt.selected.saturating_sub(1);
+            prompt.armed = true;
+            prompt.bar.move_by(-1);
             state.verification = Some(prompt);
             Vec::new()
         }
         Key::Down | Key::Right | Key::Tab => {
-            prompt.selected = (prompt.selected + 1).min(options.saturating_sub(1));
+            prompt.armed = true;
+            prompt.bar.move_by(1);
             state.verification = Some(prompt);
             Vec::new()
         }
@@ -4969,18 +5421,32 @@ fn isolation_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     let Some(mut prompt) = state.isolation.clone() else {
         return Vec::new();
     };
-    let last = IsolationPrompt::OPTIONS.len() - 1;
+    // Opting out of confinement is never one pasted keystroke away.
+    if let Key::Char(character) = key {
+        if !prompt.armed && matches!(character, 'y' | 'Y' | 'n' | 'N') {
+            state.notify(
+                NoticeKind::Info,
+                "Use Tab or the arrows to choose an action first; Enter activates the focused one.",
+            );
+            state.isolation = Some(prompt);
+            return Vec::new();
+        }
+    }
     match key {
-        Key::Esc | Key::Char('n') | Key::Char('N') => resolve_isolation(state, false),
+        // Esc keeps confinement: the safe answer.
+        Key::Esc => resolve_isolation(state, false),
+        Key::Char('n') | Key::Char('N') => resolve_isolation(state, false),
         Key::Char('y') | Key::Char('Y') => resolve_isolation(state, true),
         Key::Enter => resolve_isolation(state, prompt.selected_choice()),
         Key::Up | Key::Left | Key::BackTab => {
-            prompt.selected = prompt.selected.saturating_sub(1);
+            prompt.armed = true;
+            prompt.bar.move_by(-1);
             state.isolation = Some(prompt);
             Vec::new()
         }
         Key::Down | Key::Right | Key::Tab => {
-            prompt.selected = (prompt.selected + 1).min(last);
+            prompt.armed = true;
+            prompt.bar.move_by(1);
             state.isolation = Some(prompt);
             Vec::new()
         }
@@ -5807,7 +6273,25 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
                 complete_slash(state);
                 return Vec::new();
             }
+            if state.multiline_draft {
+                // Deliberate multiline mode: a pasted block that arrives as
+                // characters and Enter can never send the first line.
+                state.composer.newline();
+                return Vec::new();
+            }
             chat_send(state)
+        }
+        Key::CtrlE => {
+            state.multiline_draft = !state.multiline_draft;
+            state.notify(
+                NoticeKind::Info,
+                if state.multiline_draft {
+                    "Multiline draft: Enter adds a line, Alt+Enter sends."
+                } else {
+                    "Single-line draft: Enter sends, Alt+Enter adds a line."
+                },
+            );
+            Vec::new()
         }
         Key::Tab if !suggestions.is_empty() && !state.suggestions_dismissed => {
             state.slash_selected = (state.slash_selected + 1) % suggestions.len();
@@ -5968,8 +6452,13 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             Vec::new()
         }
         Key::AltEnter | Key::ShiftEnter => {
-            state.composer.newline();
-            Vec::new()
+            if state.multiline_draft {
+                // In multiline mode the two bindings swap: Alt+Enter sends.
+                chat_send(state)
+            } else {
+                state.composer.newline();
+                Vec::new()
+            }
         }
         Key::Char(character) => {
             state.composer.insert(&character.to_string());
@@ -6491,6 +6980,37 @@ mod tests {
         assert_eq!(app.composer.lines().len(), 2);
         reduce(&mut app, AppEvent::Key(Key::AltEnter));
         assert_eq!(app.composer.lines().len(), 3);
+    }
+
+    #[test]
+    fn multiline_mode_keeps_a_split_paste_in_the_draft() {
+        let mut app = chat_state();
+        reduce(&mut app, AppEvent::Key(Key::CtrlE));
+        assert!(app.multiline_draft, "Ctrl+E enters multiline mode");
+        // A terminal without bracketed paste delivers the block as characters
+        // with a trailing Enter per line.
+        for character in "first line".chars() {
+            reduce(&mut app, AppEvent::Key(Key::Char(character)));
+        }
+        reduce(&mut app, AppEvent::Key(Key::Enter));
+        for character in "second line".chars() {
+            reduce(&mut app, AppEvent::Key(Key::Char(character)));
+        }
+        assert!(
+            app.transcript.is_empty(),
+            "Enter never sends while multiline mode is on"
+        );
+        assert_eq!(app.chat_phase, ChatPhase::Idle);
+        assert_eq!(app.composer.text(), "first line\nsecond line");
+        // Alt+Enter is the explicit send in this mode.
+        let effects = reduce(&mut app, AppEvent::Key(Key::AltEnter));
+        assert!(
+            matches!(&effects[0], Effect::SendChat { .. }),
+            "{effects:?}"
+        );
+        // Ctrl+E returns to the single-line binding.
+        reduce(&mut app, AppEvent::Key(Key::CtrlE));
+        assert!(!app.multiline_draft);
     }
 
     #[test]
@@ -7679,6 +8199,9 @@ mod tests {
         reduce(&mut app, AppEvent::Key(Key::Char('x')));
         assert_eq!(app.composer.text(), before);
         // y applies the first patch and moves to the second; n rejects it.
+        // A letter only acts after explicit navigation (a pasted stream must
+        // not decide anything), so focus the bar first.
+        reduce(&mut app, AppEvent::Key(Key::Tab));
         reduce(&mut app, AppEvent::Key(Key::Char('y')));
         assert_eq!(app.patch_review.as_ref().unwrap().selected, 1);
         assert_eq!(
@@ -7686,6 +8209,10 @@ mod tests {
             "APPLY"
         );
         reduce(&mut app, AppEvent::Key(Key::Char('n')));
+        // Both decisions are explicit: the Continue action resolves.
+        for _ in 0..3 {
+            reduce(&mut app, AppEvent::Key(Key::Right));
+        }
         let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
         match &effects[0] {
             Effect::ResolvePatchReview { request_id, answer } => {
@@ -7732,7 +8259,11 @@ mod tests {
             },
         );
         assert!(app.patch_review.as_ref().unwrap().is_final());
+        reduce(&mut app, AppEvent::Key(Key::Tab));
         reduce(&mut app, AppEvent::Key(Key::Char('a')));
+        for _ in 0..3 {
+            reduce(&mut app, AppEvent::Key(Key::Right));
+        }
         let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
         match &effects[0] {
             Effect::ResolveFinalReview { request_id, answer } => {
@@ -7782,6 +8313,11 @@ mod tests {
                 crate::agent::VerificationUpdate::UnconfinedOptInNeeded(Box::new(request)),
             )),
         );
+        // A letter alone does not opt in; navigation then 'y' does.
+        let effects = reduce(&mut app, AppEvent::Key(Key::Char('y')));
+        assert!(effects.is_empty(), "an unarmed key stream cannot opt in");
+        assert!(app.isolation.is_some());
+        reduce(&mut app, AppEvent::Key(Key::Right));
         let effects = reduce(&mut app, AppEvent::Key(Key::Char('y')));
         assert_eq!(
             effects,
@@ -7825,7 +8361,7 @@ mod tests {
     }
 
     #[test]
-    fn undecided_patches_are_rejected_on_confirm_and_escape_rejects_all() {
+    fn a_pending_review_stays_open_on_enter_and_escape_declines() {
         let mut app = agent_state(12);
         feed_agent(
             &mut app,
@@ -7837,32 +8373,20 @@ mod tests {
                 )),
             },
         );
+        // Enter never implies a rejection: the dialog stays open.
         let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
-        match &effects[0] {
-            Effect::ResolvePatchReview { answer, .. } => {
-                assert_eq!(
-                    answer.decisions,
-                    vec![PatchDecision::Reject, PatchDecision::Reject]
-                );
-            }
-            other => panic!("expected a review resolution, got {other:?}"),
-        }
-
-        feed_agent(
-            &mut app,
-            12,
-            AgentEvent::PatchReviewNeeded {
-                request: Box::new(PatchReviewRequest::new(
-                    "demo",
-                    crate::tools::edit::sample_proposal("app-escape"),
-                )),
-            },
-        );
-        reduce(&mut app, AppEvent::Key(Key::Char('a')));
+        assert!(effects.is_empty());
+        assert!(app.patch_review.is_some());
+        assert!(app.patch_review.as_ref().unwrap().pending_count() > 0);
+        // An explicit bulk action fills the decisions.
+        reduce(&mut app, AppEvent::Key(Key::Tab));
+        let effects = reduce(&mut app, AppEvent::Key(Key::Char('a')));
+        assert!(effects.is_empty());
         assert_eq!(
             app.patch_review.as_ref().unwrap().decision_label(0),
             "APPLY"
         );
+        // Esc is the explicit safe decline.
         let effects = reduce(&mut app, AppEvent::Key(Key::Esc));
         match &effects[0] {
             Effect::ResolvePatchReview { answer, .. } => {
@@ -7888,18 +8412,26 @@ mod tests {
                 )),
             },
         );
-        // y on the truncated patch decides nothing.
+        // y alone decides nothing: no navigation happened yet.
         reduce(&mut app, AppEvent::Key(Key::Char('y')));
         assert_eq!(
             app.patch_review.as_ref().unwrap().decision_label(0),
             "pending"
         );
-        // a approves only the fully reviewable patch.
+        // Arming and including all eligible leaves the truncated patch pending.
+        reduce(&mut app, AppEvent::Key(Key::Tab));
         reduce(&mut app, AppEvent::Key(Key::Char('a')));
         let prompt = app.patch_review.as_ref().unwrap();
         assert_eq!(prompt.decision_label(0), "pending");
         assert_eq!(prompt.decision_label(1), "APPLY");
-        // Enter rejects the truncated one and applies the complete one.
+        // Enter does not resolve while a file is pending.
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(effects.is_empty());
+        // Explicitly excluding it completes the set; Continue resolves.
+        reduce(&mut app, AppEvent::Key(Key::Char('n')));
+        for _ in 0..3 {
+            reduce(&mut app, AppEvent::Key(Key::Right));
+        }
         let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
         match &effects[0] {
             Effect::ResolvePatchReview { answer, .. } => assert_eq!(
@@ -7908,6 +8440,152 @@ mod tests {
             ),
             other => panic!("expected a review resolution, got {other:?}"),
         }
+    }
+    /// Click one button of the open review's action bar.
+    fn click_review_action(app: &mut AppState, index: usize) -> Vec<Effect> {
+        let prompt = app.patch_review.as_ref().unwrap().clone();
+        let inner = modal_inner(app.width, app.height);
+        let bar_height = crate::tui::actions::row_count(&prompt.bar.buttons, inner.width);
+        let area = crate::tui::actions::layout(&prompt.bar.buttons, inner.width)
+            .into_iter()
+            .find(|area| area.index == index)
+            .expect("the button exists");
+        reduce(
+            app,
+            AppEvent::Mouse {
+                column: inner.x + area.x + 1,
+                row: inner.y + inner.height - bar_height + area.y,
+                pressed: true,
+            },
+        )
+    }
+
+    fn single_patch_proposal(tag: &str) -> crate::tools::edit::EditProposal {
+        let mut proposal = crate::tools::edit::sample_proposal(tag);
+        proposal.patches.truncate(1);
+        proposal
+    }
+
+    #[test]
+    fn the_review_is_completable_with_the_mouse_only() {
+        let mut app = agent_state(31);
+        feed_agent(
+            &mut app,
+            31,
+            AgentEvent::PatchReviewNeeded {
+                request: Box::new(PatchReviewRequest::new(
+                    "demo",
+                    single_patch_proposal("mouse-review"),
+                )),
+            },
+        );
+        // A click on a diff row selects the file.
+        let inner = modal_inner(app.width, app.height);
+        reduce(
+            &mut app,
+            AppEvent::Mouse {
+                column: inner.x + 1,
+                row: inner.y,
+                pressed: true,
+            },
+        );
+        assert_eq!(app.patch_review.as_ref().unwrap().selected, 0);
+        // A click on [Verify this change] stages the decision.
+        let effects = click_review_action(&mut app, 1);
+        match &effects[0] {
+            Effect::ResolvePatchReview { answer, .. } => {
+                assert_eq!(answer.decisions, vec![PatchDecision::Apply]);
+            }
+            other => panic!("expected a review resolution, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_final_review_is_completable_with_the_mouse_only() {
+        let proposal = single_patch_proposal("mouse-final");
+        let proposal_id = proposal.proposal_id.clone();
+        let request = crate::agent::patch_review::FinalReviewRequest {
+            workspace: String::from("demo"),
+            proposal,
+            context: crate::agent::patch_review::FinalReviewContext {
+                outcome: crate::verification::VerificationOutcome::Passed,
+                failure: None,
+                verified: true,
+                unverified: false,
+                evidence_digest: String::from("evidence"),
+                verified_selection: vec![0],
+                stage_lines: vec![String::from("build: passed")],
+                diagnostic_lines: Vec::new(),
+                attempt_lines: Vec::new(),
+                warnings: Vec::new(),
+            },
+        };
+        let mut app = agent_state(32);
+        feed_agent(
+            &mut app,
+            32,
+            AgentEvent::FinalReviewNeeded {
+                request: Box::new(request),
+            },
+        );
+        let effects = click_review_action(&mut app, 1);
+        match &effects[0] {
+            Effect::ResolveFinalReview { answer, .. } => {
+                assert_eq!(answer.proposal_id, proposal_id);
+                assert_eq!(answer.decisions, vec![PatchDecision::Apply]);
+            }
+            other => panic!("expected a final review resolution, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_click_that_hits_no_control_changes_nothing() {
+        let mut app = agent_state(33);
+        feed_agent(
+            &mut app,
+            33,
+            AgentEvent::PatchReviewNeeded {
+                request: Box::new(PatchReviewRequest::new(
+                    "demo",
+                    single_patch_proposal("mouse-miss"),
+                )),
+            },
+        );
+        let inner = modal_inner(app.width, app.height);
+        let effects = reduce(
+            &mut app,
+            AppEvent::Mouse {
+                column: inner.x + inner.width - 1,
+                row: inner.y + inner.height - 1,
+                pressed: true,
+            },
+        );
+        assert!(effects.is_empty(), "no decision from a stray click");
+        assert!(app.patch_review.is_some(), "the review stays open");
+    }
+
+    #[test]
+    fn a_pasted_key_stream_cannot_decide_a_review() {
+        let mut app = agent_state(34);
+        feed_agent(
+            &mut app,
+            34,
+            AgentEvent::PatchReviewNeeded {
+                request: Box::new(PatchReviewRequest::new(
+                    "demo",
+                    single_patch_proposal("paste-stream"),
+                )),
+            },
+        );
+        // A split paste arrives as characters and a trailing Enter.
+        for character in ['y', 'e', 's'] {
+            reduce(&mut app, AppEvent::Key(Key::Char(character)));
+        }
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(effects.is_empty(), "the review does not resolve");
+        let prompt = app.patch_review.as_ref().unwrap();
+        assert_eq!(prompt.decision_label(0), "pending");
+        assert!(!prompt.is_complete());
     }
 
     #[test]
@@ -8900,7 +9578,15 @@ mod tests {
         let before = app.composer.text();
         reduce(&mut app, AppEvent::Key(Key::Char('x')));
         assert_eq!(app.composer.text(), before);
-        // y approves once, a approves the exact request for the session.
+        // The safe decline is focused first; y approves once only after
+        // explicit navigation, a approves the exact request for the session.
+        let effects = reduce(&mut app, AppEvent::Key(Key::Char('y')));
+        assert!(
+            effects.is_empty(),
+            "an unarmed key stream cannot allow execution"
+        );
+        assert!(app.verification.is_some());
+        reduce(&mut app, AppEvent::Key(Key::Down));
         let effects = reduce(&mut app, AppEvent::Key(Key::Char('y')));
         assert_eq!(
             effects,
@@ -8917,9 +9603,11 @@ mod tests {
                 Box::new(verification_approval()),
             ))),
         );
-        // Arrow navigation reaches Skip, and Enter sends it.
-        reduce(&mut app, AppEvent::Key(Key::Down));
-        reduce(&mut app, AppEvent::Key(Key::Down));
+        // Arrow navigation reaches Skip (Deny, Allow once, Allow session,
+        // Skip), and Enter sends it.
+        for _ in 0..3 {
+            reduce(&mut app, AppEvent::Key(Key::Down));
+        }
         let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
         assert_eq!(
             effects,
