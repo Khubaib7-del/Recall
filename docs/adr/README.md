@@ -28,3 +28,4 @@ not rewritten later: a superseding decision gets a new number.
 | [0020](0020-verified-coding-loop-integration.md) | Verified coding loop: binding verification to a proposal | Accepted (implemented by PR #31) |
 | [0021](0021-distribution-channels-and-native-packaging.md) | Distribution channels and native packaging | Proposed |
 | [0022](0022-execution-containment-and-permissions.md) | Execution containment, permissions and platform guarantees | Accepted |
+| [0023](0023-bounded-repair-and-final-write-approval.md) | Bounded repair, final write approval and live read identity | Accepted |

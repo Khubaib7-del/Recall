@@ -84,7 +84,7 @@ pub fn tool_catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: PROPOSE_EDIT_TOOL,
-            description: "Propose creating or editing project files. Nothing is written until the user reviews the exact diff and approves each patch. Content is the complete new file text. For an existing file, expected_sha256 must be the whole-file digest from a prior read; for a new file it must be null.",
+            description: "Propose creating or editing project files. Nothing is written until the user reviews the exact diff and approves each patch. Content is the complete new file text. For an existing file, give either expected_observation (the evidence id of an earlier whole-file read, e.g. \"E2\") or expected_sha256 (the complete 64-character whole-file digest the read observation printed); for a new file both are null.",
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -96,7 +96,8 @@ pub fn tool_catalog() -> Vec<ToolSpec> {
                             "properties": {
                                 "path": { "type": "string", "description": "Workspace-relative file path." },
                                 "content": { "type": "string", "description": "Complete new file content." },
-                                "expected_sha256": { "type": ["string", "null"], "description": "Whole-file SHA-256 observed earlier, or null for a new file." }
+                                "expected_sha256": { "type": ["string", "null"], "description": "Complete 64-character whole-file SHA-256 from a prior read observation, or null for a new file." },
+                                "expected_observation": { "type": ["string", "null"], "description": "Evidence id (e.g. \"E2\") of an earlier whole-file read of this path; the host resolves it to the recorded digest. Use instead of expected_sha256." }
                             },
                             "required": ["path", "content", "expected_sha256"],
                             "additionalProperties": false
@@ -395,6 +396,10 @@ struct EditPatchCall {
     path: String,
     content: String,
     expected_sha256: Option<String>,
+    /// Reference to an earlier whole-file read observation (`E2`), resolved by
+    /// the engine to the complete digest it already recorded.
+    #[serde(default)]
+    expected_observation: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -559,10 +564,27 @@ fn validate_one(call: &RawToolCall) -> Result<AgentToolCall, DecisionError> {
                         });
                     }
                 }
+                if let Some(reference) = &patch.expected_observation {
+                    let valid = reference.len() >= 2
+                        && reference.starts_with('E')
+                        && reference[1..]
+                            .chars()
+                            .all(|character| character.is_ascii_digit());
+                    if !valid {
+                        return Err(DecisionError::InvalidArguments {
+                            tool: name.to_string(),
+                            message: format!(
+                                "expected_observation for {:?} is not an evidence id like \"E2\"",
+                                patch.path
+                            ),
+                        });
+                    }
+                }
                 patches.push(crate::tools::edit::PatchArgs {
                     path: patch.path,
                     content: patch.content,
                     expected_sha256: patch.expected_sha256,
+                    expected_observation: patch.expected_observation,
                 });
             }
             let mut verification = Vec::new();

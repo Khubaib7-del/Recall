@@ -6,6 +6,7 @@ use super::consent::{ApprovalDecision, ApprovalGate, ProviderConsent, RunConsent
 use super::context::AgentMessage;
 use super::decision::RawToolCall;
 use super::patch_review::PatchGate;
+use super::patch_review::{FinalGate, FinalReviewAnswer, ScriptedFinalAnswer};
 use super::*;
 use crate::project::{ProjectAccess, ProjectWorkspace};
 use crate::provider::ProviderError;
@@ -326,6 +327,32 @@ impl Harness {
         patches: Vec<Vec<PatchDecision>>,
         limits: AgentLimits,
     ) -> (AgentOutcome, Vec<AgentEvent>) {
+        // Each candidate review is followed by a final approval with the same
+        // decisions: the tests exercise the two-stage flow, and a test that
+        // wants a different final answer uses its own harness.
+        let finals: VecDeque<ScriptedFinalAnswer> = patches
+            .iter()
+            .map(|decisions| ScriptedFinalAnswer::decisions(decisions.clone()))
+            .collect();
+        let verification = VerificationRun {
+            session: VerificationSession::disabled(),
+            gate: VerificationGate::Scripted(VecDeque::new()),
+            isolation: crate::verification::IsolationGate::Denied,
+            finals: FinalGate::Scripted(finals),
+        };
+        self.run_with_verification(transport, consent, approvals, patches, verification, limits)
+            .await
+    }
+
+    async fn run_with_verification(
+        &self,
+        transport: &ScriptedTransport,
+        consent: ProviderConsent,
+        approvals: Vec<ApprovalDecision>,
+        patches: Vec<Vec<PatchDecision>>,
+        verification: VerificationRun,
+        limits: AgentLimits,
+    ) -> (AgentOutcome, Vec<AgentEvent>) {
         let (mut events_tx, mut events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(2048);
         let collector = tokio::spawn(async move {
             let mut events = Vec::new();
@@ -344,7 +371,7 @@ impl Harness {
                 consent,
                 ApprovalGate::Scripted(approvals.into()),
                 PatchGate::Scripted(patches.into()),
-                VerificationRun::disabled(),
+                verification,
                 self.cancel_rx.clone(),
                 &mut events_tx,
             ),
@@ -1142,6 +1169,7 @@ const LOGIN_PAGE: &str = r#"<!doctype html>
 /// the approval reaches the engine.
 #[tokio::test]
 async fn acceptance_a_login_page_is_created_only_after_owner_approval() {
+    use crate::verification::{VerificationGate, VerificationSession};
     let harness = Harness::new("acceptance-login");
     let target = harness.dir.join("index.html");
     assert!(!target.exists(), "empty project before the run");
@@ -1150,6 +1178,7 @@ async fn acceptance_a_login_page_is_created_only_after_owner_approval() {
         ScriptedReply::Answer(String::from("Created index.html [E1].")),
     ]);
     let (patch_tx, patch_rx) = tokio::sync::oneshot::channel();
+    let (final_tx, final_rx) = tokio::sync::oneshot::channel();
     let (approval_tx, approval_rx) = tokio::sync::oneshot::channel();
     let _keep_alive = approval_tx;
     let (mut events_tx, mut events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
@@ -1164,7 +1193,12 @@ async fn acceptance_a_login_page_is_created_only_after_owner_approval() {
             session_consent(),
             ApprovalGate::Channel(approval_rx),
             PatchGate::Channel(patch_rx),
-            VerificationRun::disabled(),
+            VerificationRun {
+                session: VerificationSession::disabled(),
+                gate: VerificationGate::Scripted(VecDeque::new()),
+                isolation: crate::verification::IsolationGate::Denied,
+                finals: FinalGate::Channel(final_rx),
+            },
             cancel_rx,
             &mut events_tx,
         )
@@ -1184,6 +1218,24 @@ async fn acceptance_a_login_page_is_created_only_after_owner_approval() {
     patch_tx
         .send(PatchReviewAnswer {
             proposal_id,
+            decisions: vec![PatchDecision::Apply],
+        })
+        .unwrap();
+    let final_request = loop {
+        match events_rx.recv().await {
+            Some(AgentEvent::FinalReviewNeeded { request }) => break request,
+            Some(_) => {}
+            None => panic!("the run ended before the final review"),
+        }
+    };
+    assert!(
+        !target.exists(),
+        "nothing is written before the final write approval"
+    );
+    final_tx
+        .send(FinalReviewAnswer {
+            proposal_id: final_request.proposal_id().to_string(),
+            binding: final_request.binding(),
             decisions: vec![PatchDecision::Apply],
         })
         .unwrap();
@@ -1433,6 +1485,8 @@ mod tests {
     let (approval_tx, approval_rx) = tokio::sync::oneshot::channel();
     let _keep_alive = approval_tx;
     let (verification_tx, verification_rx) = tokio::sync::mpsc::channel(8);
+    let (final_tx, final_rx) = tokio::sync::oneshot::channel();
+    let mut final_tx = Some(final_tx);
     let (mut events_tx, mut events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(256);
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let _keep_cancel = cancel_tx;
@@ -1458,6 +1512,8 @@ mod tests {
             VerificationRun {
                 session,
                 gate: VerificationGate::Channel(verification_rx),
+                isolation: crate::verification::IsolationGate::Denied,
+                finals: FinalGate::Channel(final_rx),
             },
             cancel_rx,
             &mut events_tx,
@@ -1466,6 +1522,7 @@ mod tests {
     });
 
     let mut patch_answered = false;
+    let mut final_answered = false;
     let mut execution_approvals = 0usize;
     let mut verification_finished = None;
     while let Some(event) = events_rx.recv().await {
@@ -1485,6 +1542,23 @@ mod tests {
                     })
                     .unwrap();
                 patch_answered = true;
+            }
+            AgentEvent::FinalReviewNeeded { request } => {
+                // Nothing is written before the final approval either.
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+                    original
+                );
+                final_tx
+                    .take()
+                    .expect("one final review")
+                    .send(FinalReviewAnswer {
+                        proposal_id: request.proposal_id().to_string(),
+                        binding: request.binding(),
+                        decisions: vec![PatchDecision::Apply],
+                    })
+                    .unwrap();
+                final_answered = true;
             }
             AgentEvent::Verification(update) => match *update {
                 VerificationUpdate::ApprovalNeeded(approval) => {
@@ -1515,6 +1589,7 @@ mod tests {
     let outcome = run.await.unwrap();
 
     assert!(patch_answered, "the owner reviewed the proposal");
+    assert!(final_answered, "the owner approved the final write");
     let report = verification_finished.expect("verification reported");
     assert_eq!(
         report.outcome,
@@ -1626,6 +1701,10 @@ mod tests {
             VerificationRun {
                 session,
                 gate: VerificationGate::Channel(verification_rx),
+                isolation: crate::verification::IsolationGate::Scripted(
+                    std::collections::VecDeque::new(),
+                ),
+                finals: FinalGate::Scripted(std::collections::VecDeque::new()),
             },
             cancel_rx,
             &mut events_tx,
@@ -1671,4 +1750,407 @@ mod tests {
         "a failed verification never authorizes a write"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- Final write approval and repair stops (PR #32) ----
+
+/// Answering the first review is not enough: the post-verification approval is
+/// a separate decision, and rejecting it leaves the checkout unchanged.
+#[tokio::test]
+async fn a_rejected_final_approval_writes_nothing() {
+    let harness = Harness::new("final-rejected");
+    let target = harness.dir.join("notes.md");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![edit_call("notes.md", "content\n", None)]),
+        ScriptedReply::Answer(String::from("The owner declined the final write.")),
+    ]);
+    let verification = VerificationRun {
+        session: VerificationSession::disabled(),
+        gate: VerificationGate::Scripted(VecDeque::new()),
+        isolation: crate::verification::IsolationGate::Denied,
+        finals: FinalGate::Scripted(
+            vec![ScriptedFinalAnswer::decisions(vec![PatchDecision::Reject])].into(),
+        ),
+    };
+    let (outcome, _events) = harness
+        .run_with_verification(
+            &transport,
+            session_consent(),
+            Vec::new(),
+            vec![vec![PatchDecision::Apply]],
+            verification,
+            limits(),
+        )
+        .await;
+    assert!(!target.exists(), "nothing was written");
+    assert_eq!(outcome.task, TaskOutcome::Blocked);
+}
+
+/// A final answer bound to different bytes than the ones shown is refused.
+#[tokio::test]
+async fn an_unbound_final_approval_writes_nothing() {
+    let harness = Harness::new("final-unbound");
+    let target = harness.dir.join("notes.md");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![edit_call("notes.md", "content\n", None)]),
+        ScriptedReply::Answer(String::from("Nothing was applied.")),
+    ]);
+    let verification = VerificationRun {
+        session: VerificationSession::disabled(),
+        gate: VerificationGate::Scripted(VecDeque::new()),
+        isolation: crate::verification::IsolationGate::Denied,
+        finals: FinalGate::Scripted(
+            vec![ScriptedFinalAnswer::unbound(vec![PatchDecision::Apply])].into(),
+        ),
+    };
+    let (outcome, _events) = harness
+        .run_with_verification(
+            &transport,
+            session_consent(),
+            Vec::new(),
+            vec![vec![PatchDecision::Apply]],
+            verification,
+            limits(),
+        )
+        .await;
+    assert!(!target.exists(), "an unbound approval cannot write");
+    assert_eq!(outcome.task, TaskOutcome::Blocked);
+}
+
+/// A denied execution is a refusal: no repair is ever requested for it.
+#[tokio::test]
+async fn a_denied_verification_is_never_repaired() {
+    use crate::process_runtime::{ExecutionAuthority, ExecutionGate};
+    use crate::verification::{
+        IsolationMode, VerificationDecision, VerificationGate, VerificationProfile,
+        VerificationSession, Verifier,
+    };
+
+    let harness = Harness::new("verify-denied");
+    std::fs::write(
+        harness.dir.join("Cargo.toml"),
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let original = std::fs::read(harness.dir.join("src/session_store.rs")).unwrap();
+    let digest = crate::sha256::sha256_hex(&original);
+    let transport =
+        ScriptedTransport::native(vec![ScriptedReply::Calls(vec![verified_edit_call(
+            "src/session_store.rs",
+            "// changed\npub fn save() {}\n",
+            Some(&digest),
+            &["build"],
+        )])]);
+    let Ok(profile) = VerificationProfile::discover_rust(IsolationMode::TrustedHost) else {
+        eprintln!("cargo is unavailable through the process runtime; skipping");
+        return;
+    };
+    let verifier = Verifier::new(profile, ExecutionAuthority::new(), ExecutionGate::new(1));
+    let verification = VerificationRun {
+        session: VerificationSession::enabled(verifier),
+        gate: VerificationGate::Scripted(vec![VerificationDecision::Deny].into()),
+        isolation: crate::verification::IsolationGate::Denied,
+        finals: FinalGate::Scripted(VecDeque::new()),
+    };
+    let (outcome, events) = harness
+        .run_with_verification(
+            &transport,
+            session_consent(),
+            Vec::new(),
+            vec![vec![PatchDecision::Apply]],
+            verification,
+            limits(),
+        )
+        .await;
+    assert_eq!(
+        std::fs::read(harness.dir.join("src/session_store.rs")).unwrap(),
+        original,
+        "nothing was written"
+    );
+    assert!(
+        matches!(outcome.stop, AgentStopReason::NoProgress(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        events.iter().all(|event| !matches!(
+            event,
+            AgentEvent::Verification(update) if matches!(**update, VerificationUpdate::Repairing { .. })
+        )),
+        "a refusal never becomes another execution request"
+    );
+}
+
+// ---- Read-to-edit information boundary (PR #32) ----
+
+/// The model-facing read observation carries the complete whole-file digest,
+/// and only a whole-file read claims that it is usable for an edit.
+#[tokio::test]
+async fn a_whole_file_read_exposes_the_complete_digest_to_the_model() {
+    let harness = Harness::new("full-digest");
+    let path = "src/session_store.rs";
+    let expected = crate::sha256::sha256_hex(&std::fs::read(harness.dir.join(path)).unwrap());
+    assert_eq!(expected.len(), 64);
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![read_call(path)]),
+        ScriptedReply::Answer(String::from("Read [E1].")),
+    ]);
+    let (_outcome, _events) = harness
+        .run_with(&transport, session_consent(), Vec::new(), limits())
+        .await;
+    let requests = transport.requests();
+    let observation = requests[1]
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            AgentMessage::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("the read result reached the model");
+    assert!(observation.contains(&expected), "{observation}");
+    assert!(
+        observation.contains("whole-file digest usable as expected_sha256"),
+        "{observation}"
+    );
+}
+
+/// A bounded range read has no whole-file digest and says so: it can never
+/// authorize an update.
+#[tokio::test]
+async fn a_partial_read_never_claims_a_whole_file_digest() {
+    let harness = Harness::new("partial-digest");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![call(
+            super::decision::READ_TOOL,
+            serde_json::json!({ "path": "src/session_store.rs", "start_line": 1, "end_line": 1 }),
+        )]),
+        ScriptedReply::Answer(String::from("Read one line [E1].")),
+    ]);
+    let (_outcome, _events) = harness
+        .run_with(&transport, session_consent(), Vec::new(), limits())
+        .await;
+    let requests = transport.requests();
+    let observation = requests[1]
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            AgentMessage::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("the read result reached the model");
+    assert!(observation.contains("partial digest only"), "{observation}");
+    assert!(
+        !observation.contains("usable as expected_sha256"),
+        "{observation}"
+    );
+}
+
+fn edit_call_with_reference(path: &str, content: &str, reference: &str) -> RawToolCall {
+    call(
+        super::decision::PROPOSE_EDIT_TOOL,
+        serde_json::json!({
+            "patches": [{
+                "path": path,
+                "content": content,
+                "expected_sha256": null,
+                "expected_observation": reference,
+            }],
+            "verification": [],
+        }),
+    )
+}
+
+/// The model references its own read observation instead of copying a digest;
+/// the engine resolves and revalidates it.
+#[tokio::test]
+async fn an_observation_reference_resolves_inside_the_engine() {
+    let harness = Harness::new("resolve-reference");
+    let path = "src/session_store.rs";
+    let replacement = "// stores conversation history\npub fn save() { let _ = 1; }\n";
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![read_call(path)]),
+        ScriptedReply::Calls(vec![edit_call_with_reference(path, replacement, "E1")]),
+        ScriptedReply::Answer(String::from("Updated the file [E2].")),
+    ]);
+    let (outcome, _events) = harness
+        .run_with_patches(
+            &transport,
+            session_consent(),
+            Vec::new(),
+            vec![vec![PatchDecision::Apply]],
+            limits(),
+        )
+        .await;
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    assert_eq!(
+        std::fs::read_to_string(harness.dir.join(path)).unwrap(),
+        replacement
+    );
+}
+
+/// A reference to a file that changed after the read is refused, and nothing
+/// is written.
+#[tokio::test]
+async fn a_stale_observation_reference_is_refused() {
+    let harness = Harness::new("stale-reference");
+    let path = "src/session_store.rs";
+    // The scripted provider changes the file between the read and the edit,
+    // standing in for a concurrent owner edit.
+    let dir = harness.dir.clone();
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![read_call(path)]),
+        ScriptedReply::Calls(vec![edit_call_with_reference(
+            path,
+            "pub fn save() {}\n",
+            "E1",
+        )]),
+        ScriptedReply::Answer(String::from("The edit was refused.")),
+    ]);
+    transport.set_hook(move |request| {
+        if request == 1 {
+            std::fs::write(
+                dir.join(path),
+                b"// concurrently changed\npub fn save() {}\n",
+            )
+            .unwrap();
+        }
+    });
+    let (outcome, _events) = harness
+        .run_with_patches(
+            &transport,
+            session_consent(),
+            Vec::new(),
+            vec![vec![PatchDecision::Apply]],
+            limits(),
+        )
+        .await;
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    assert_eq!(
+        std::fs::read_to_string(harness.dir.join(path)).unwrap(),
+        "// concurrently changed\npub fn save() {}\n",
+        "the concurrent edit is never clobbered"
+    );
+    let requests = transport.requests();
+    let refusal = requests[2]
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            AgentMessage::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("the refusal reached the model");
+    assert!(refusal.contains("changed since E1"), "{refusal}");
+}
+
+/// A fabricated evidence id is refused.
+#[tokio::test]
+async fn a_fabricated_observation_reference_is_refused() {
+    let harness = Harness::new("fabricated-reference");
+    let path = "src/session_store.rs";
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![read_call(path)]),
+        ScriptedReply::Calls(vec![edit_call_with_reference(
+            path,
+            "pub fn save() {}\n",
+            "E9",
+        )]),
+        ScriptedReply::Answer(String::from("The edit was refused.")),
+    ]);
+    let (outcome, _events) = harness
+        .run_with_patches(
+            &transport,
+            session_consent(),
+            Vec::new(),
+            vec![vec![PatchDecision::Apply]],
+            limits(),
+        )
+        .await;
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    assert!(std::fs::read_to_string(harness.dir.join(path))
+        .unwrap()
+        .contains("stores conversation history"));
+    let requests = transport.requests();
+    let refusal = requests[2]
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            AgentMessage::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("the refusal reached the model");
+    assert!(refusal.contains("not an observation"), "{refusal}");
+}
+
+/// A partial read cannot be referenced as a whole-file observation.
+#[tokio::test]
+async fn a_partial_read_reference_is_refused() {
+    let harness = Harness::new("partial-reference");
+    let path = "src/session_store.rs";
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![call(
+            super::decision::READ_TOOL,
+            serde_json::json!({ "path": path, "start_line": 1, "end_line": 1 }),
+        )]),
+        ScriptedReply::Calls(vec![edit_call_with_reference(
+            path,
+            "pub fn save() {}\n",
+            "E1",
+        )]),
+        ScriptedReply::Answer(String::from("The edit was refused.")),
+    ]);
+    let (outcome, _events) = harness
+        .run_with_patches(
+            &transport,
+            session_consent(),
+            Vec::new(),
+            vec![vec![PatchDecision::Apply]],
+            limits(),
+        )
+        .await;
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    let requests = transport.requests();
+    let refusal = requests[2]
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            AgentMessage::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("the refusal reached the model");
+    assert!(refusal.contains("partial or truncated"), "{refusal}");
+}
+
+/// An observation from another workspace can never authorize this one.
+#[tokio::test]
+async fn a_cross_workspace_observation_reference_is_refused() {
+    let harness = Harness::new("cross-workspace");
+    let other = Harness::new("cross-workspace-other");
+    let request = crate::tools::ToolRequest::read(
+        crate::tools::new_operation_id(crate::tools::ToolKind::Read),
+        crate::tools::ReadArgs {
+            path: String::from("src/session_store.rs"),
+            start_line: None,
+            end_line: None,
+        },
+        crate::tools::ToolLimits::reading(),
+    );
+    let executed = request.execute(&other.scope, &crate::tools::Cancellation::new());
+    let observation = Observation::new("E1", None, request, executed);
+    assert!(observation.outcome.read.is_some());
+    let mut edit_call = super::decision::AgentToolCall::ProposeEdits {
+        args: crate::tools::edit::EditArgs {
+            patches: vec![crate::tools::edit::PatchArgs {
+                path: String::from("src/session_store.rs"),
+                content: String::from("// replaced\n"),
+                expected_sha256: None,
+                expected_observation: Some(String::from("E1")),
+            }],
+        },
+        verification: Vec::new(),
+    };
+    let error =
+        resolve_edit_references(&mut edit_call, &[observation], &harness.scope).unwrap_err();
+    assert!(error.contains("another workspace"), "{error}");
 }

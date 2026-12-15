@@ -218,13 +218,17 @@ impl TextBuffer {
     }
 
     /// Insert text at the cursor (typing or paste), replacing any selection.
-    /// `\r\n` and `\r` are normalized to `\n`; other control characters are
-    /// dropped.
+    /// `\r\n` and `\r` are normalized to `\n`; ordinary control characters are
+    /// dropped, but tabs and newlines are kept exactly (pasted indentation is
+    /// the user's text).
     pub fn insert(&mut self, text: &str) {
         self.snapshot(EditKind::Insert);
         self.delete_selection();
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        for character in normalized.chars().filter(|c| !c.is_control() || *c == '\n') {
+        for character in normalized
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        {
             self.chars.insert(self.cursor, character);
             self.cursor += 1;
         }
@@ -568,11 +572,322 @@ impl TextBuffer {
         let column = before.iter().rev().take_while(|c| **c != '\n').count();
         (line, column)
     }
+
+    /// First char index of a logical line.
+    pub fn line_base(&self, line: usize) -> usize {
+        let mut base = 0;
+        for (index, text) in self.lines().iter().enumerate() {
+            if index == line {
+                return base;
+            }
+            base += text.chars().count() + 1;
+        }
+        self.chars.len()
+    }
+
+    /// The one visual layout of the composer: soft-wrapped rows at the real
+    /// inner width, the cursor's row and display column, and the scroll offset
+    /// that keeps the cursor visible. Rendering, cursor placement, selection,
+    /// scrolling and mouse hit-testing all use this.
+    pub fn visual_layout(&self, width: u16, max_rows: u16) -> ComposerLayout {
+        let width = width.max(1) as usize;
+        let lines = self.lines();
+        let mut rows: Vec<ComposerRow> = Vec::new();
+        for (line, text) in lines.iter().enumerate() {
+            let chars: Vec<char> = text.chars().collect();
+            for (start, count) in wrap_line(&chars, width) {
+                rows.push(ComposerRow {
+                    text: chars[start..start + count].iter().collect(),
+                    line,
+                    start,
+                    chars: count,
+                });
+            }
+        }
+        let (cursor_line, cursor_column) = self.cursor_position();
+        let mut cursor_row = 0usize;
+        let mut cursor_cells = 0usize;
+        if let Some(first) = rows.iter().position(|row| row.line == cursor_line) {
+            cursor_row = first;
+            for (index, row) in rows.iter().enumerate().skip(first) {
+                if row.line != cursor_line {
+                    break;
+                }
+                cursor_row = index;
+                if cursor_column >= row.start && cursor_column < row.start + row.chars {
+                    break;
+                }
+            }
+            let chars: Vec<char> = lines[cursor_line].chars().collect();
+            let row = &rows[cursor_row];
+            let end = cursor_column.min(chars.len());
+            let mut column = 0usize;
+            for character in &chars[row.start.min(end)..end] {
+                column += char_cells(*character, column);
+            }
+            cursor_cells = column;
+        }
+        let visible_rows = rows.len().clamp(1, max_rows.max(1) as usize);
+        let start_row = view_start(cursor_row, visible_rows);
+        ComposerLayout {
+            rows,
+            cursor_row,
+            cursor_column: cursor_cells.min(u16::MAX as usize) as u16,
+            start_row,
+            visible_rows,
+        }
+    }
+
+    /// The char index at a visual position (row offset from the first visible
+    /// row, display column). Used by mouse click and drag.
+    pub fn index_at_visual(&self, layout: &ComposerLayout, row: usize, column: usize) -> usize {
+        let visual = layout.start_row + row;
+        let Some(entry) = layout.rows.get(visual) else {
+            return self.chars.len();
+        };
+        self.index_in_row(entry, column)
+    }
+
+    /// The char index at a display column inside one visual row.
+    pub fn index_in_row(&self, row: &ComposerRow, column: usize) -> usize {
+        let base = self.line_base(row.line) + row.start;
+        let chars: Vec<char> = self.lines()[row.line].chars().collect();
+        let mut cells = 0usize;
+        for offset in 0..row.chars {
+            let cells_here = char_cells(chars[row.start + offset], cells);
+            if cells + cells_here > column {
+                return base + offset;
+            }
+            cells += cells_here;
+        }
+        base + row.chars
+    }
+
+    /// Move the cursor one visual row up (`delta < 0`) or down, keeping the
+    /// display column. Used by the arrow keys so a soft-wrapped line behaves
+    /// like the rows the user sees.
+    pub fn move_vertical(&mut self, layout: &ComposerLayout, delta: isize, extend: bool) {
+        if layout.rows.is_empty() {
+            return;
+        }
+        let target = if delta < 0 {
+            layout.cursor_row.checked_sub(delta.unsigned_abs())
+        } else {
+            let wanted = layout.cursor_row.saturating_add(delta as usize);
+            (wanted < layout.rows.len()).then_some(wanted)
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let index = self.index_in_row(&layout.rows[target], layout.cursor_column as usize);
+        self.set_cursor(index, extend);
+    }
+}
+
+/// First visual row shown so the cursor stays visible. The single
+/// implementation shared by the layout, the composer and hit-testing.
+pub fn view_start(cursor_row: usize, visible_rows: usize) -> usize {
+    cursor_row.saturating_sub(visible_rows.saturating_sub(1))
+}
+
+/// One visual row of the composer after soft wrapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerRow {
+    /// Exact characters shown on this row.
+    pub text: String,
+    /// Logical line this row belongs to.
+    pub line: usize,
+    /// First char index within the logical line.
+    pub start: usize,
+    /// Number of chars on this row.
+    pub chars: usize,
+}
+
+/// The shared composer layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerLayout {
+    pub rows: Vec<ComposerRow>,
+    /// Row index of the cursor in `rows`.
+    pub cursor_row: usize,
+    /// Display column of the cursor within its row.
+    pub cursor_column: u16,
+    /// First visible row.
+    pub start_row: usize,
+    /// Number of visible rows (1..=max).
+    pub visible_rows: usize,
+}
+
+impl ComposerLayout {
+    pub fn max_scroll(&self, visible: usize) -> usize {
+        self.rows.len().saturating_sub(visible.max(1))
+    }
+
+    /// The rows currently on screen, in order.
+    pub fn visible(&self) -> impl Iterator<Item = &ComposerRow> {
+        self.rows
+            .iter()
+            .skip(self.start_row)
+            .take(self.visible_rows)
+    }
+}
+
+/// Display cells of one character at a given column (tabs expand to the next
+/// multiple of four, combining marks take none, wide characters take two).
+pub fn char_cells(character: char, column: usize) -> usize {
+    use unicode_width::UnicodeWidthChar;
+    match character {
+        '\t' => 4 - (column % 4),
+        _ => character.width().unwrap_or(1),
+    }
+}
+
+/// Split one logical line into visual rows at `width` cells, preferring word
+/// boundaries. Every character appears exactly once, in order: the rows are a
+/// partition of the line, never an edit of it.
+fn wrap_line(chars: &[char], width: usize) -> Vec<(usize, usize)> {
+    let mut rows = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let mut used = 0usize;
+        let mut end = start;
+        let mut last_space: Option<usize> = None;
+        while end < chars.len() {
+            let cells = char_cells(chars[end], used);
+            if used + cells > width && end > start {
+                break;
+            }
+            if chars[end] == ' ' {
+                last_space = Some(end);
+            }
+            used += cells;
+            end += 1;
+        }
+        if end < chars.len() {
+            // Prefer the word boundary nearest the end. The overflowing
+            // character itself may be the space: break before it, so the next
+            // row starts with it and no character is lost or duplicated.
+            let break_at = if chars[end] == ' ' {
+                Some(end)
+            } else {
+                last_space
+                    .filter(|space| *space > start)
+                    .map(|space| space + 1)
+            };
+            if let Some(at) = break_at {
+                if at > start {
+                    end = at;
+                }
+            }
+        }
+        rows.push((start, end - start));
+        start = end;
+    }
+    if rows.is_empty() {
+        rows.push((0, 0));
+    }
+    rows
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_rows_preserve(layout: &ComposerLayout, buffer: &TextBuffer) {
+        let lines = buffer.lines();
+        for (line, text) in lines.iter().enumerate() {
+            let joined: String = layout
+                .rows
+                .iter()
+                .filter(|row| row.line == line)
+                .map(|row| row.text.as_str())
+                .collect();
+            assert_eq!(&joined, text, "line {line} is preserved exactly");
+        }
+    }
+
+    #[test]
+    fn soft_wrap_partitions_every_line_without_inserting_newlines() {
+        let cases = [
+            "alpha beta gamma delta epsilon",
+            "supercalifragilisticexpialidocious",
+            "  indented\n\nempty lines\n\ttabbed\ttext",
+            "日本語のテキストと😀emojiとe\u{301}combining",
+        ];
+        for text in cases {
+            let buffer = TextBuffer::with_text(text);
+            for width in [1, 2, 3, 5, 8, 13, 40, 80] {
+                let layout = buffer.visual_layout(width, 8);
+                assert_rows_preserve(&layout, &buffer);
+                // The buffer itself never gained a newline from wrapping.
+                assert_eq!(buffer.text(), text, "width {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_maps_across_wrapped_rows_and_stays_visible() {
+        let mut buffer = TextBuffer::with_text("one two three four five six");
+        // Move to the very start and step forward through every char.
+        buffer.draft_start();
+        for expected in 0..=buffer.len() {
+            let layout = buffer.visual_layout(7, 2);
+            assert!(layout.cursor_row >= layout.start_row, "{layout:?}");
+            assert!(
+                layout.cursor_row < layout.start_row + layout.visible_rows,
+                "the cursor row is visible: {layout:?}"
+            );
+            if expected < buffer.len() {
+                buffer.move_right();
+            }
+        }
+        // The end of the text is on a later row than the start.
+        buffer.draft_end();
+        let end = buffer.visual_layout(7, 8);
+        buffer.draft_start();
+        let start = buffer.visual_layout(7, 8);
+        assert!(end.cursor_row > start.cursor_row);
+    }
+
+    #[test]
+    fn visual_height_is_bounded_and_scrolls_to_the_cursor() {
+        let text = (0..30)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let buffer = TextBuffer::with_text(&text);
+        let layout = buffer.visual_layout(40, 8);
+        assert_eq!(layout.visible_rows, 8);
+        assert_eq!(layout.rows.len(), 30);
+        assert_eq!(layout.start_row, 22, "the last row is visible");
+        assert_eq!(layout.cursor_row, 29);
+    }
+
+    #[test]
+    fn mouse_columns_round_trip_through_the_shared_layout() {
+        let buffer = TextBuffer::with_text("日本語 text and 😀 emoji");
+        let layout = buffer.visual_layout(8, 8);
+        for (row_index, row) in layout.rows.iter().enumerate() {
+            let mut column = 0usize;
+            for offset in 0..row.chars {
+                let index = buffer.index_at_visual(&layout, row_index, column);
+                let expected = buffer.line_base(row.line) + row.start + offset;
+                assert_eq!(index, expected, "row {row_index} offset {offset}");
+                let character = row.text.chars().nth(offset).unwrap();
+                column += char_cells(character, column);
+            }
+        }
+    }
+
+    #[test]
+    fn tabs_expand_to_the_next_stop_for_layout_but_stay_one_char() {
+        let buffer = TextBuffer::with_text("a\tb");
+        let layout = buffer.visual_layout(8, 8);
+        assert_eq!(buffer.text(), "a\tb");
+        assert_eq!(layout.rows[0].text, "a\tb");
+        // 'a' is one cell, the tab fills to column 4, 'b' follows.
+        assert_eq!(layout.rows.len(), 1);
+        assert_eq!(layout.cursor_column, 5);
+    }
 
     #[test]
     fn insert_and_cursor_movement() {

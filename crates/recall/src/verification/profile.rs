@@ -476,15 +476,26 @@ impl VerificationProfile {
         }
     }
 
-    /// The mode this host can honestly offer: confined when both guarantees
-    /// are enforceable, the trusted-host default otherwise.
-    pub fn host_isolation_mode() -> IsolationMode {
+    /// The mode agent-generated code runs in unless the owner makes a separate,
+    /// informed decision: enforced confinement, always. A host that cannot
+    /// enforce it surfaces `Unsupported`; it is never silently downgraded.
+    pub fn default_isolation_mode() -> IsolationMode {
+        IsolationMode::Confined
+    }
+
+    /// Whether this host can really enforce both confinement guarantees.
+    pub fn host_supports_confined() -> bool {
         let capabilities = crate::process_runtime::isolation_capabilities();
-        if capabilities.filesystem.is_available() && capabilities.network.is_available() {
-            IsolationMode::Confined
-        } else {
-            IsolationMode::TrustedHost
-        }
+        capabilities.filesystem.is_available() && capabilities.network.is_available()
+    }
+
+    /// Rebuild this profile with a different isolation mode, keeping the same
+    /// toolchain, limits and name. Only an explicit owner opt-in may ask for
+    /// [`IsolationMode::TrustedHost`].
+    pub fn with_isolation_mode(&self, mode: IsolationMode) -> Self {
+        let mut next = Self::rust(self.toolchain.clone(), mode).with_limits(self.limits.clone());
+        next.name = self.name.clone();
+        next
     }
 
     /// Discover the toolchain and build the Rust profile for this host.

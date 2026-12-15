@@ -64,6 +64,7 @@ fn update_patch(scope: &AuthorizedScope, path: &str, content: &str) -> PatchArgs
         path: path.to_string(),
         content: content.to_string(),
         expected_sha256: Some(sha256_hex(&current)),
+        expected_observation: None,
     }
 }
 
@@ -76,6 +77,7 @@ fn identity_only_proposal(scope: &AuthorizedScope) -> edit::EditProposal {
             path: String::from("verification-note.txt"),
             content: String::from("not applied\n"),
             expected_sha256: None,
+            expected_observation: None,
         }],
     )
 }
@@ -643,6 +645,49 @@ async fn windows_filesystem_isolation_is_refused_with_a_typed_outcome() {
     let proposal = identity_only_proposal(&scope);
     let profile = VerificationProfile::discover_rust(IsolationMode::Confined).unwrap();
     let verifier = verifier(profile);
+    let error = verifier
+        .prepare(
+            &scope,
+            &proposal,
+            &[],
+            &[VerificationCapability::Build],
+            &SnapshotLimits::defaults(),
+            &Cancellation::new(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            recall::verification::VerificationError::UnsupportedIsolation(_)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.outcome(), VerificationOutcome::Unsupported);
+    // Nothing ran: the refusal happens before any execution approval.
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Real confined compilation when the host can enforce the guarantees; an
+/// explicit skip with a message otherwise. This is the confined counterpart
+/// of the trusted-host fixtures above.
+#[tokio::test]
+async fn a_confined_real_build_runs_when_the_host_can_enforce_it() {
+    let Some(_profile) = profile() else {
+        return;
+    };
+    if !VerificationProfile::host_supports_confined() {
+        eprintln!(
+            "this host cannot enforce filesystem/network confinement ({}); skipping the confined build",
+            recall::process_runtime::isolation_capabilities().summary()
+        );
+        return;
+    }
+    let dir = unique_dir("confined");
+    rust_project(&dir, PASSING);
+    let scope = scope_for(&dir);
+    let proposal = identity_only_proposal(&scope);
+    let profile = VerificationProfile::discover_rust(IsolationMode::Confined).unwrap();
+    let verifier = verifier(profile);
     let prepared = verifier
         .prepare(
             &scope,
@@ -655,8 +700,103 @@ async fn windows_filesystem_isolation_is_refused_with_a_typed_outcome() {
         .unwrap();
     let mut gate = scripted(vec![VerificationDecision::AllowOnce]);
     let (evidence, _) = run_prepared(&verifier, prepared, &mut gate).await;
-    assert_eq!(evidence.outcome, VerificationOutcome::Unsupported);
+    assert_eq!(
+        evidence.outcome,
+        VerificationOutcome::Passed,
+        "{evidence:#?}"
+    );
+    assert_eq!(evidence.isolation_mode, IsolationMode::Confined);
+    assert!(!evidence.unconfined_opt_in);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A test command that exits 0 after discovering no tests is not a pass.
+#[tokio::test]
+async fn a_test_run_that_discovers_no_tests_is_not_a_pass() {
+    let Some(profile) = profile() else {
+        return;
+    };
+    let dir = unique_dir("zero-tests");
+    rust_project(&dir, "pub fn value() -> u8 { 1 }\n");
+    let scope = scope_for(&dir);
+    let proposal = identity_only_proposal(&scope);
+    let verifier = verifier(profile);
+    let prepared = verifier
+        .prepare(
+            &scope,
+            &proposal,
+            &[],
+            &[VerificationCapability::Test],
+            &SnapshotLimits::defaults(),
+            &Cancellation::new(),
+        )
+        .unwrap();
+    let mut gate = scripted(vec![VerificationDecision::AllowOnce]);
+    let (evidence, _) = run_prepared(&verifier, prepared, &mut gate).await;
+    assert_eq!(
+        evidence.outcome,
+        VerificationOutcome::Incomplete,
+        "{evidence:#?}"
+    );
     assert!(!evidence.is_verified());
-    assert!(evidence.stages[0].receipt.is_none(), "nothing ran");
+    assert_eq!(
+        evidence.stages[0].diagnostics.test_summary.unwrap().passed,
+        0
+    );
+    assert!(
+        evidence.notes.iter().any(|note| note.contains("no tests")),
+        "{:?}",
+        evidence.notes
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Evidence is invalidated by a live workspace change, even in a file the
+/// selected patches never touched.
+#[tokio::test]
+async fn revalidation_detects_a_changed_workspace_input() {
+    let Some(profile) = profile() else {
+        return;
+    };
+    let dir = unique_dir("revalidate");
+    rust_project(&dir, PASSING);
+    write(&dir, "notes.txt", "one\n");
+    let scope = scope_for(&dir);
+    let proposal = identity_only_proposal(&scope);
+    let verifier = verifier(profile);
+    let prepared = verifier
+        .prepare(
+            &scope,
+            &proposal,
+            &[],
+            &[VerificationCapability::Build],
+            &SnapshotLimits::defaults(),
+            &Cancellation::new(),
+        )
+        .unwrap();
+    let mut gate = scripted(vec![VerificationDecision::AllowOnce]);
+    let (evidence, _) = run_prepared(&verifier, prepared, &mut gate).await;
+    assert_eq!(evidence.outcome, VerificationOutcome::Passed);
+    let unchanged = verifier.revalidate(
+        &scope,
+        &proposal,
+        &[],
+        &evidence,
+        recall::verification::VerificationPolicy::required(),
+        &Cancellation::new(),
+    );
+    assert!(unchanged.is_valid(), "{}", unchanged.summary());
+    // An unrelated file changes after verification.
+    std::fs::write(dir.join("notes.txt"), "two\n").unwrap();
+    let changed = verifier.revalidate(
+        &scope,
+        &proposal,
+        &[],
+        &evidence,
+        recall::verification::VerificationPolicy::required(),
+        &Cancellation::new(),
+    );
+    assert!(!changed.is_valid());
+    assert_eq!(changed.invalidated_by.as_deref(), Some("snapshot"));
     std::fs::remove_dir_all(&dir).ok();
 }

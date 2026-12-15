@@ -277,9 +277,10 @@ pub fn offline_control_at(
     None
 }
 /// First composer line shown so the cursor stays visible. Shared by the
-/// renderer and by mouse hit-testing.
+/// renderer and by mouse hit-testing; the formula lives with the composer
+/// layout so both can never disagree.
 pub fn composer_view_start(cursor_line: usize, visible_rows: usize) -> usize {
-    cursor_line.saturating_sub(visible_rows.saturating_sub(1))
+    crate::tui::text::view_start(cursor_line, visible_rows)
 }
 
 /// Every rectangle of the chat workspace, computed once from the terminal
@@ -361,7 +362,7 @@ pub fn workspace(
 
 /// Composer box (border included) at the bottom of the conversation column.
 fn composer_box(conversation: Rect, composer_lines: u16) -> Rect {
-    let rows = composer_rows(composer_lines);
+    let rows = composer_rows(composer_lines, conversation.height);
     Rect {
         x: conversation.x,
         y: conversation.y + conversation.height.saturating_sub(rows + 1),
@@ -386,7 +387,7 @@ pub struct HomeLayout {
 
 pub fn home_layout(area: Rect, composer_lines: u16) -> HomeLayout {
     let mark_height = crate::tui::silk::large_height(HOME_MARK_WIDTH as usize) as u16;
-    let rows = composer_rows(composer_lines);
+    let rows = composer_rows(composer_lines, area.height);
     // mark, three text rows, a gap, the composer and two rows of breathing room.
     let block_height = mark_height + 4 + rows + 2;
     let top = area.y + area.height.saturating_sub(block_height) / 2;
@@ -422,12 +423,20 @@ pub fn home_layout(area: Rect, composer_lines: u16) -> HomeLayout {
     }
 }
 
-/// Composer grows with content up to this many rows.
-pub const COMPOSER_MAX_ROWS: u16 = 5;
+/// Composer grows with content up to this many visible rows.
+pub const COMPOSER_MAX_ROWS: u16 = 8;
 
-/// Rows available to the composer for `lines` lines of text.
-pub fn composer_rows(lines: u16) -> u16 {
-    lines.clamp(1, COMPOSER_MAX_ROWS) + 2
+/// How many visible composer rows a terminal can show: at most eight, and
+/// always leaving the header, status, footer and a usable transcript.
+pub fn composer_visible_rows(terminal_height: u16) -> u16 {
+    let available = terminal_height.saturating_sub(3 + 4 + 2);
+    COMPOSER_MAX_ROWS.min(available.max(1))
+}
+
+/// Rows available to the composer box (borders included) for `lines` visible
+/// text rows.
+pub fn composer_rows(lines: u16, terminal_height: u16) -> u16 {
+    lines.clamp(1, composer_visible_rows(terminal_height)) + 2
 }
 
 /// Transcript area without a sidebar. Delegates to [`workspace`] so there is

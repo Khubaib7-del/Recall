@@ -40,6 +40,9 @@ pub struct PatchArgs {
     pub content: String,
     /// Whole-file SHA-256 the model observed, required for an existing file.
     pub expected_sha256: Option<String>,
+    /// A reference to an earlier whole-file read observation (`E2`). Only the
+    /// agent runtime can resolve it; the edit engine refuses it unresolved.
+    pub expected_observation: Option<String>,
 }
 
 /// Validated arguments of one edit proposal.
@@ -203,6 +206,21 @@ impl EditProposal {
             "workspace={} proposal={}",
             self.workspace_id, self.proposal_id
         );
+        for patch in &self.patches {
+            text.push_str(&format!(
+                " | {} base={} new={}",
+                patch.path,
+                patch.base_digest.as_deref().unwrap_or("-"),
+                patch.new_digest
+            ));
+        }
+        text
+    }
+
+    /// Content identity independent of the proposal id: re-proposing the same
+    /// bytes is recognizable even though its proposal id is new.
+    pub fn content_binding(&self) -> String {
+        let mut text = format!("workspace={}", self.workspace_id);
         for patch in &self.patches {
             text.push_str(&format!(
                 " | {} base={} new={}",
@@ -881,6 +899,16 @@ pub fn prepare(
 
     for (index, patch) in args.patches.iter().enumerate() {
         checkpoint(cancel, deadline)?;
+        if patch.expected_observation.is_some() {
+            // Only the agent runtime can look up an observation; an
+            // unresolved reference must never authorize a write here.
+            return Err(ToolFailure::InvalidArguments {
+                message: format!(
+                    "{}: expected_observation was not resolved by the host; nothing was proposed",
+                    patch.path
+                ),
+            });
+        }
         let (requested, resolved) = resolve_write_path(scope, &patch.path)?;
         if !seen_paths.insert(resolved.clone()) {
             return Err(ToolFailure::InvalidArguments {
@@ -1413,11 +1441,13 @@ fn sample_proposal_with(tag: &str, limits: &EditLimits, a_content: &str) -> Edit
                     path: String::from("a.txt"),
                     content: a_content.to_string(),
                     expected_sha256: Some(content_digest(b"old a\n")),
+                    expected_observation: None,
                 },
                 PatchArgs {
                     path: String::from("b.txt"),
                     content: String::from("new b\n"),
                     expected_sha256: None,
+                    expected_observation: None,
                 },
             ],
         },
@@ -1443,6 +1473,7 @@ mod tests {
                     path: path.to_string(),
                     content: content.to_string(),
                     expected_sha256: digest.map(str::to_string),
+                    expected_observation: None,
                 })
                 .collect(),
         }

@@ -73,12 +73,17 @@ impl Harness {
 
     /// The real path: physical event -> translation -> reducer -> render.
     fn feed(&mut self, event: Event) -> String {
+        self.feed_effects(event).0
+    }
+
+    /// The same path, keeping the reducer's effects for assertions.
+    fn feed_effects(&mut self, event: Event) -> (String, Vec<app::Effect>) {
         self.draw();
         self.sync_viewport();
-        if let Some(app_event) = input::translate(event) {
-            app::reduce(&mut self.state, app_event);
-        }
-        self.draw()
+        let effects = input::translate(event)
+            .map(|app_event| app::reduce(&mut self.state, app_event))
+            .unwrap_or_default();
+        (self.draw(), effects)
     }
 
     fn key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> String {
@@ -342,6 +347,273 @@ fn paste_multiline_content_reaches_the_composer() {
     let mut harness = Harness::chat(100, 30);
     harness.feed(Event::Paste(String::from("line one\r\nline two")));
     assert_eq!(harness.state.composer.text(), "line one\nline two");
+}
+
+// ---- Responsive composer and multiline paste (PR #32) ----
+
+#[test]
+fn one_bracketed_paste_is_one_draft_and_one_submission() {
+    let mut harness = Harness::chat(100, 30);
+    let pasted = String::from(
+        "Replace the example implementation with a calculator.\n\nRequirements:\n- use f64\n- divide returns Result\n   - handle zero\n\n\tindented code\n",
+    );
+    let (_screen, effects) = harness.feed_effects(Event::Paste(pasted.clone()));
+    assert!(effects.is_empty(), "a paste never submits: {effects:?}");
+    assert_eq!(harness.state.composer.text(), pasted);
+    let (_screen, effects) = harness.feed_effects(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    let sends: Vec<&app::Effect> = effects
+        .iter()
+        .filter(|effect| {
+            matches!(
+                effect,
+                app::Effect::SendChat { .. } | app::Effect::StartAgent { .. }
+            )
+        })
+        .collect();
+    assert_eq!(sends.len(), 1, "exactly one submission: {effects:?}");
+    match sends[0] {
+        app::Effect::SendChat { messages, .. } => {
+            assert_eq!(messages.last().unwrap().content, pasted);
+        }
+        app::Effect::StartAgent { question, .. } => assert_eq!(question, &pasted),
+        other => panic!("unexpected effect {other:?}"),
+    }
+    assert!(
+        harness.state.composer.is_empty(),
+        "the draft was submitted once"
+    );
+}
+
+#[test]
+fn a_paste_split_into_key_events_keeps_its_line_breaks() {
+    // A terminal without bracketed paste sends the pasted newlines as Enter
+    // key events. While a request is active, those Enters must extend the
+    // draft instead of silently dropping the line breaks.
+    let mut harness = Harness::chat(100, 30);
+    harness.feed_effects(Event::Key(KeyEvent::new(
+        KeyCode::Char('g'),
+        KeyModifiers::NONE,
+    )));
+    let (_screen, effects) = harness.feed_effects(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert!(effects
+        .iter()
+        .any(|effect| matches!(effect, app::Effect::SendChat { .. })));
+    assert!(harness.state.chat_phase.is_active());
+    for event in [
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)),
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+    ] {
+        harness.feed(event);
+    }
+    assert_eq!(harness.state.composer.text(), "f\ns\n");
+}
+
+#[test]
+fn the_composer_soft_wraps_grows_and_keeps_the_cursor_visible() {
+    for (width, height) in [(61, 19), (80, 24), (100, 30), (140, 40)] {
+        let mut harness = Harness::chat(width, height);
+        let long = "word ".repeat(120) + "TAIL";
+        harness.feed(Event::Paste(long.clone()));
+        assert_eq!(harness.state.composer.text(), long, "no inserted newlines");
+        let layout = harness.state.composer_layout();
+        assert!(
+            layout.visible_rows > 1,
+            "{width}x{height}: the composer grew: {layout:?}"
+        );
+        assert!(
+            layout.visible_rows <= 8,
+            "{width}x{height}: bounded: {layout:?}"
+        );
+        assert_eq!(
+            harness.state.composer_rect().height as usize,
+            layout.visible_rows + 2,
+            "{width}x{height}: the box follows the layout"
+        );
+        let screen = harness.draw();
+        assert!(
+            screen.contains("TAIL"),
+            "{width}x{height}: the cursor end is visible"
+        );
+    }
+}
+
+#[test]
+fn a_five_hundred_word_prompt_is_submitted_exactly_once_and_untruncated() {
+    let mut harness = Harness::chat(80, 24);
+    let words: Vec<String> = (0..500).map(|index| format!("w{index}")).collect();
+    let prompt = words.join(" ");
+    harness.feed(Event::Paste(prompt.clone()));
+    assert_eq!(harness.state.composer.text(), prompt);
+    let layout = harness.state.composer_layout();
+    assert_eq!(layout.visible_rows, 8, "capped at eight rows");
+    assert!(layout.start_row > 0, "scrolled to the cursor");
+    let (_screen, effects) = harness.feed_effects(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    let sent = effects
+        .iter()
+        .find_map(|effect| match effect {
+            app::Effect::SendChat { messages, .. } => messages.last().map(|m| m.content.clone()),
+            _ => None,
+        })
+        .expect("one send");
+    assert_eq!(sent, prompt, "the complete prompt, exactly once");
+}
+
+#[test]
+fn unicode_wide_emoji_and_long_urls_wrap_without_losing_text() {
+    let mut harness = Harness::chat(80, 24);
+    let text = format!(
+        "日本語のテキスト 😀 e\u{301}combining https://example.com/{}?q={}",
+        "very-long-path-segment-".repeat(8),
+        "x".repeat(80)
+    );
+    harness.feed(Event::Paste(text.clone()));
+    assert_eq!(harness.state.composer.text(), text);
+    let joined: String = harness
+        .state
+        .composer_layout()
+        .rows
+        .iter()
+        .map(|row| row.text.as_str())
+        .collect();
+    // Rows are a partition of each logical line: rejoining reproduces the
+    // exact text with no inserted soft newlines.
+    assert_eq!(joined, text);
+}
+
+#[test]
+fn resize_and_sidebar_reflow_the_draft_without_changing_it() {
+    let mut harness = Harness::chat(140, 40);
+    let text = "a long draft that wraps differently at different widths ".repeat(6);
+    harness.feed(Event::Paste(text.clone()));
+    let wide_rows = harness.state.composer_layout().rows.len();
+    // The sidebar docks and takes real width.
+    harness.feed(Event::Key(KeyEvent::new(
+        KeyCode::Char('b'),
+        KeyModifiers::CONTROL,
+    )));
+    let narrow_rows = harness.state.composer_layout().rows.len();
+    assert!(
+        narrow_rows > wide_rows,
+        "a narrower composer wraps into more rows: {wide_rows} -> {narrow_rows}"
+    );
+    assert_eq!(harness.state.composer.text(), text);
+    // A terminal resize reflows again; the draft is untouched.
+    harness.feed(Event::Resize(61, 19));
+    harness.state.width = 61;
+    harness.state.height = 19;
+    harness.draw();
+    assert_eq!(harness.state.composer.text(), text);
+}
+
+#[test]
+fn clicking_a_wrapped_row_places_the_cursor_at_the_right_char() {
+    let mut harness = Harness::chat(61, 19);
+    let text = "alpha beta gamma delta epsilon zeta eta theta";
+    harness.feed(Event::Paste(text.to_string()));
+    let layout = harness.state.composer_layout();
+    // A row after the first, middle column.
+    let row_index = 1.min(layout.rows.len() - 1);
+    let rect = harness.state.composer_rect();
+    let column = rect.x + 1 + 2;
+    let row = rect.y + 1 + (row_index - layout.start_row) as u16;
+    harness.mouse(MouseEventKind::Down(MouseButton::Left), column, row);
+    let expected = harness.state.composer.index_at_visual(
+        &harness.state.composer_layout(),
+        row_index - harness.state.composer_layout().start_row,
+        2,
+    );
+    assert_eq!(harness.state.composer.cursor(), expected);
+    // Typing lands at that position, not at the end.
+    harness.feed(Event::Key(KeyEvent::new(
+        KeyCode::Char('X'),
+        KeyModifiers::NONE,
+    )));
+    assert!(harness.state.composer.text().contains('X'));
+    assert_ne!(harness.state.composer.text(), format!("{text}X"));
+}
+
+#[test]
+fn a_multiline_code_paste_is_preserved_and_edited_as_one_draft() {
+    let mut harness = Harness::chat(100, 30);
+    let code = "fn main() {\n\tlet values = vec![1, 2, 3];\n\n\tfor value in values {\n\t\tprintln!(\"{value}\");\n\t}\n}\n";
+    harness.feed(Event::Paste(code.to_string()));
+    assert_eq!(harness.state.composer.text(), code);
+    // Editing an earlier line keeps every other line intact.
+    harness.feed(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)));
+    harness.feed(Event::Key(KeyEvent::new(
+        KeyCode::Char('!'),
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(
+        harness.state.composer.lines().len(),
+        code.split('\n').count()
+    );
+}
+
+#[test]
+fn arrow_keys_move_across_wrapped_rows_not_logical_lines() {
+    let mut harness = Harness::chat(61, 19);
+    harness.feed(Event::Paste(
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega ".to_string(),
+    ));
+    let before = harness.state.composer_layout();
+    assert!(before.rows.len() > 2, "{before:?}");
+    harness.feed(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)));
+    let after = harness.state.composer_layout();
+    assert_eq!(after.cursor_row + 1, before.cursor_row, "one visual row up");
+    assert!(harness.state.composer.cursor() < harness.state.composer.len());
+}
+
+#[test]
+fn a_growing_composer_does_not_steal_the_transcript_scroll_position() {
+    let mut harness = Harness::chat(80, 24);
+    harness.draw();
+    harness.sync_viewport();
+    harness.mouse(MouseEventKind::ScrollUp, 40, 10);
+    let anchored = harness.state.scroll_top;
+    assert!(!harness.state.follow_tail);
+    harness.feed(Event::Paste("word ".repeat(200)));
+    assert_eq!(
+        harness.state.scroll_top, anchored,
+        "expanding the composer keeps the transcript where the reader left it"
+    );
+    assert!(
+        !harness.state.follow_tail,
+        "and does not force tail-following"
+    );
+}
+
+#[test]
+fn the_palette_popup_sits_above_the_actual_composer() {
+    let mut harness = Harness::chat(80, 24);
+    harness.feed(Event::Paste("word ".repeat(150)));
+    harness.key(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    assert!(harness.state.palette_open);
+    let composer = harness.state.composer_rect();
+    let popup =
+        recall::tui::render::chat::popup_from_state(&harness.state).expect("the palette popup");
+    let rect = recall::tui::render::popup::popup_rect_in(
+        harness.state.workspace_rects().conversation,
+        composer.y,
+        &popup,
+    );
+    assert!(
+        rect.y + rect.height <= composer.y,
+        "popup {:?} is above the composer at y {}",
+        rect,
+        composer.y
+    );
 }
 
 #[test]

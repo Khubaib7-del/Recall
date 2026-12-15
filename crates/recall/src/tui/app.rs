@@ -263,6 +263,8 @@ impl ApprovalPrompt {
 pub struct PatchReviewPrompt {
     pub request_id: u64,
     pub request: PatchReviewRequest,
+    /// Present when this is the final, post-verification write approval.
+    pub final_request: Option<crate::agent::patch_review::FinalReviewRequest>,
     /// One decision per patch; `None` is still undecided.
     pub decisions: Vec<Option<PatchDecision>>,
     /// The patch the keyboard acts on.
@@ -296,14 +298,50 @@ impl PatchReviewPrompt {
         Self {
             request_id,
             request,
+            final_request: None,
             decisions: vec![None; count],
             selected: 0,
             scroll: 0,
         }
     }
 
+    /// The post-verification approval: same diff surface, bound to evidence.
+    pub fn final_review(
+        request_id: u64,
+        request: crate::agent::patch_review::FinalReviewRequest,
+    ) -> Self {
+        let count = request.proposal.patch_count();
+        Self {
+            request_id,
+            request: PatchReviewRequest {
+                workspace: request.workspace.clone(),
+                stage: crate::agent::patch_review::ReviewStage::Final,
+                proposal: request.proposal.clone(),
+            },
+            final_request: Some(request),
+            decisions: vec![None; count],
+            selected: 0,
+            scroll: 0,
+        }
+    }
+
+    pub fn is_final(&self) -> bool {
+        self.final_request.is_some()
+    }
+
+    pub fn workspace(&self) -> &str {
+        &self.request.workspace
+    }
+
+    pub fn proposal(&self) -> &crate::tools::edit::EditProposal {
+        match &self.final_request {
+            Some(request) => &request.proposal,
+            None => &self.request.proposal,
+        }
+    }
+
     pub fn proposal_id(&self) -> &str {
-        self.request.proposal_id()
+        &self.proposal().proposal_id
     }
 
     pub fn patch_count(&self) -> usize {
@@ -340,7 +378,40 @@ impl PatchReviewPrompt {
     /// these lines.
     pub fn display_lines(&self) -> Vec<PatchDisplayLine> {
         let mut lines = Vec::new();
-        for (index, patch) in self.request.proposal.patches.iter().enumerate() {
+        if let Some(final_request) = &self.final_request {
+            let context = &final_request.context;
+            let mut note = |text: String| {
+                lines.push(PatchDisplayLine {
+                    patch: usize::MAX,
+                    kind: PatchDisplayKind::Note,
+                    text,
+                });
+            };
+            note(context.title());
+            for line in &context.stage_lines {
+                note(format!("stage · {line}"));
+            }
+            for line in &context.diagnostic_lines {
+                note(format!("diagnostic · {line}"));
+            }
+            if !context.attempt_lines.is_empty() {
+                for line in &context.attempt_lines {
+                    note(format!("repair · {line}"));
+                }
+            } else {
+                note(String::from("repair · no repair attempts"));
+            }
+            for line in &context.warnings {
+                note(format!("WARNING · {line}"));
+            }
+            note(format!(
+                "evidence · {} · selection {:?}",
+                context.evidence_digest.chars().take(12).collect::<String>(),
+                context.verified_selection
+            ));
+            note(String::new());
+        }
+        for (index, patch) in self.proposal().patches.iter().enumerate() {
             lines.push(PatchDisplayLine {
                 patch: index,
                 kind: PatchDisplayKind::Section,
@@ -396,8 +467,7 @@ impl PatchReviewPrompt {
     /// Whether the complete diff of this patch is shown. A truncated preview
     /// cannot be approved: the owner must be able to inspect what is written.
     pub fn can_approve(&self, index: usize) -> bool {
-        self.request
-            .proposal
+        self.proposal()
             .patches
             .get(index)
             .is_some_and(|patch| !patch.diff_truncated)
@@ -670,6 +740,47 @@ pub struct VerificationPrompt {
     pub scroll: usize,
 }
 
+/// The separate, informed decision to run agent-generated code without
+/// filesystem/network confinement. Defaults to refusing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsolationPrompt {
+    pub request_id: u64,
+    pub request: crate::verification::UnconfinedOptIn,
+    pub selected: usize,
+    pub scroll: usize,
+}
+
+impl IsolationPrompt {
+    /// The safe option is first: Enter never opts in by accident.
+    pub const OPTIONS: [(&'static str, bool); 2] = [
+        (
+            "Do not run (stay confined; verification is unsupported)",
+            false,
+        ),
+        ("Run unconfined anyway (trusted project only)", true),
+    ];
+
+    pub fn new(request_id: u64, request: crate::verification::UnconfinedOptIn) -> Self {
+        Self {
+            request_id,
+            request,
+            selected: 0,
+            scroll: 0,
+        }
+    }
+
+    pub fn selected_choice(&self) -> bool {
+        Self::OPTIONS
+            .get(self.selected)
+            .map(|(_, allow)| *allow)
+            .unwrap_or(false)
+    }
+
+    pub fn display_lines(&self) -> Vec<String> {
+        self.request.describe()
+    }
+}
+
 impl VerificationPrompt {
     pub const OPTIONS: [(&'static str, VerificationChoice); 4] = [
         ("Allow once", VerificationChoice::AllowOnce),
@@ -831,6 +942,17 @@ pub enum Effect {
     ResolvePatchReview {
         request_id: u64,
         answer: PatchReviewAnswer,
+    },
+    /// Answer the final write approval, bound to the reviewed bytes and
+    /// evidence.
+    ResolveFinalReview {
+        request_id: u64,
+        answer: crate::agent::patch_review::FinalReviewAnswer,
+    },
+    /// Answer the separate unconfined-execution opt-in.
+    ResolveIsolation {
+        request_id: u64,
+        allow: bool,
     },
     /// Answer the pending verification execution prompt.
     ResolveVerification {
@@ -1084,6 +1206,8 @@ pub struct AppState {
     pub patch_review: Option<PatchReviewPrompt>,
     /// Pending execution approval for a verification stage.
     pub verification: Option<VerificationPrompt>,
+    /// Pending separate opt-in for unconfined execution.
+    pub isolation: Option<IsolationPrompt>,
     /// The last verification result, for display.
     pub last_verification: Option<VerificationReport>,
     /// Evidence references from the last completed agent run, in order.
@@ -1096,6 +1220,8 @@ pub struct AppState {
     pub agent_usage: crate::provider::UsageAccumulator,
     /// Summary of the last finished run, for `/evidence`.
     pub last_agent_run: Option<LastAgentRun>,
+    /// What the last run's task actually achieved, distinct from its lifecycle.
+    pub last_task_outcome: Option<crate::agent::TaskOutcome>,
 }
 
 /// What the last agent run did, without its raw output.
@@ -1425,12 +1551,14 @@ impl AppState {
             approval: None,
             patch_review: None,
             verification: None,
+            isolation: None,
             last_verification: None,
             last_agent_evidence: Vec::new(),
             agent_state: None,
             agent_started_ms: None,
             agent_usage: crate::provider::UsageAccumulator::default(),
             last_agent_run: None,
+            last_task_outcome: None,
         }
     }
 
@@ -1462,8 +1590,23 @@ impl AppState {
             self.height,
             self.sidebar_open,
             self.sidebar_docked(),
-            self.composer.lines().len() as u16,
+            self.composer_layout().visible_rows as u16,
         )
+    }
+
+    /// The one visual layout of the composer for the current terminal size.
+    /// Rendering, the cursor, scrolling and mouse hit-testing all read it.
+    pub fn composer_layout(&self) -> crate::tui::text::ComposerLayout {
+        let probe = layout::workspace(
+            self.width,
+            self.height,
+            self.sidebar_open,
+            self.sidebar_docked(),
+            1,
+        );
+        let inner_width = probe.composer.width.saturating_sub(2);
+        self.composer
+            .visual_layout(inner_width, layout::composer_visible_rows(self.height))
     }
 
     /// Whether the empty-state home composition is showing.
@@ -1476,7 +1619,11 @@ impl AppState {
     pub fn composer_rect(&self) -> ratatui::layout::Rect {
         let rects = self.workspace_rects();
         if self.at_home() {
-            layout::home_layout(rects.conversation, self.composer.lines().len() as u16).composer
+            layout::home_layout(
+                rects.conversation,
+                self.composer_layout().visible_rows as u16,
+            )
+            .composer
         } else {
             rects.composer
         }
@@ -1663,6 +1810,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     state.auth_error = None;
                 }
                 Screen::Chat if state.approval.is_some() => {}
+                Screen::Chat if state.isolation.is_some() => {}
                 Screen::Chat if state.verification.is_some() => {}
                 Screen::Chat if state.patch_review.is_some() => {}
                 Screen::Chat if state.preferences_open => {}
@@ -2285,6 +2433,7 @@ pub fn switch_workspace(
     state.approval = None;
     state.patch_review = None;
     state.verification = None;
+    state.isolation = None;
     state.last_verification = None;
     state.agent_state = None;
     state.agent_started_ms = None;
@@ -3132,11 +3281,11 @@ fn composer_pointer(state: &mut AppState, column: u16, row: u16, extend: bool) -
     {
         return false;
     }
-    let (cursor_line, _) = state.composer.cursor_position();
-    let start = layout::composer_view_start(cursor_line, inner_h as usize);
-    let line = start + (row - inner_y) as usize;
+    let composer_layout = state.composer_layout();
     let column = (column - inner_x) as usize;
-    let index = state.composer.index_at(line, column);
+    let index = state
+        .composer
+        .index_at_visual(&composer_layout, (row - inner_y) as usize, column);
     if extend {
         state.composer.set_cursor(index, true);
         return true;
@@ -3610,17 +3759,25 @@ fn complete_slash(state: &mut AppState) {
 }
 
 fn chat_send(state: &mut AppState) -> Vec<Effect> {
-    let text = state.composer.trimmed();
-    if text.is_empty() {
+    // The exact draft is submitted: intentional leading indentation, empty
+    // lines and trailing newlines are the user's text, not noise to trim.
+    let text = state.composer.text();
+    if text.trim().is_empty() {
         return Vec::new();
     }
     // Commands stay available while a request runs (quit, status, cancel by
     // /new's refusal); only ordinary messages wait for the active request.
-    if text.starts_with('/') {
+    let trimmed = text.trim();
+    if trimmed.starts_with('/') {
         state.composer.clear();
-        return execute_command(state, &text);
+        return execute_command(state, trimmed);
     }
     if state.chat_phase.is_active() {
+        // Never lose input while a request runs: a line break from a paste
+        // that arrived as key events stays in the draft instead of vanishing.
+        if !state.composer.is_empty() {
+            state.composer.insert("\n");
+        }
         return Vec::new();
     }
     let request_id = state.next_request_id;
@@ -3680,6 +3837,7 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
     state.agent_state = Some(crate::agent::AgentState::Preparing);
     state.agent_started_ms = Some(state.elapsed_ms);
     state.agent_usage = crate::provider::UsageAccumulator::default();
+    state.last_task_outcome = None;
     state.follow_tail = true;
     let mut effects = vec![Effect::StartAgent {
         request_id,
@@ -4766,12 +4924,103 @@ fn resolve_patch_review(state: &mut AppState) -> Vec<Effect> {
             decisions.len().saturating_sub(approved)
         ),
     );
+    if let Some(final_request) = &prompt.final_request {
+        let selected: Vec<usize> = decisions
+            .iter()
+            .enumerate()
+            .filter(|(_, decision)| **decision == PatchDecision::Apply)
+            .map(|(index, _)| index)
+            .collect();
+        let note = if selected.is_empty() {
+            format!(
+                "Final review: declined ({} patch(es) rejected).",
+                decisions.len()
+            )
+        } else if selected == final_request.context.verified_selection
+            || final_request.context.unverified
+        {
+            format!("Final review: {} patch(es) approved.", selected.len())
+        } else {
+            format!(
+                "Final review: {} patch(es) approved - a changed subset, so verification runs again before any write.",
+                selected.len()
+            )
+        };
+        state.notify(NoticeKind::Info, note);
+        return vec![Effect::ResolveFinalReview {
+            request_id: prompt.request_id,
+            answer: crate::agent::patch_review::FinalReviewAnswer {
+                proposal_id: prompt.proposal_id().to_string(),
+                binding: final_request.binding(),
+                decisions,
+            },
+        }];
+    }
     vec![Effect::ResolvePatchReview {
         request_id: prompt.request_id,
         answer: PatchReviewAnswer {
             proposal_id: prompt.proposal_id().to_string(),
             decisions,
         },
+    }]
+}
+
+fn isolation_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    let Some(mut prompt) = state.isolation.clone() else {
+        return Vec::new();
+    };
+    let last = IsolationPrompt::OPTIONS.len() - 1;
+    match key {
+        Key::Esc | Key::Char('n') | Key::Char('N') => resolve_isolation(state, false),
+        Key::Char('y') | Key::Char('Y') => resolve_isolation(state, true),
+        Key::Enter => resolve_isolation(state, prompt.selected_choice()),
+        Key::Up | Key::Left | Key::BackTab => {
+            prompt.selected = prompt.selected.saturating_sub(1);
+            state.isolation = Some(prompt);
+            Vec::new()
+        }
+        Key::Down | Key::Right | Key::Tab => {
+            prompt.selected = (prompt.selected + 1).min(last);
+            state.isolation = Some(prompt);
+            Vec::new()
+        }
+        Key::PageUp => {
+            prompt.scroll = prompt.scroll.saturating_sub(10);
+            state.isolation = Some(prompt);
+            Vec::new()
+        }
+        Key::PageDown => {
+            prompt.scroll = prompt.scroll.saturating_add(10);
+            state.isolation = Some(prompt);
+            Vec::new()
+        }
+        Key::CtrlC => {
+            state.isolation = None;
+            cancel_active(state, CancelReason::CtrlC)
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn resolve_isolation(state: &mut AppState, allow: bool) -> Vec<Effect> {
+    let Some(prompt) = state.isolation.take() else {
+        return Vec::new();
+    };
+    state.notify(
+        if allow {
+            NoticeKind::Warning
+        } else {
+            NoticeKind::Info
+        },
+        if allow {
+            String::from("Unconfined execution: allowed for this verification (not confined).")
+        } else {
+            String::from("Unconfined execution: declined; verification stays unsupported.")
+        },
+    );
+    vec![Effect::ResolveIsolation {
+        request_id: prompt.request_id,
+        allow,
     }]
 }
 
@@ -4884,6 +5133,12 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
             state.patch_review = Some(PatchReviewPrompt::new(request_id, *request));
             Vec::new()
         }
+        AgentEvent::FinalReviewNeeded { request } => {
+            state.agent_answer_open = false;
+            state.agent_state = Some(crate::agent::AgentState::AwaitingFinalReview);
+            state.patch_review = Some(PatchReviewPrompt::final_review(request_id, *request));
+            Vec::new()
+        }
         AgentEvent::Verification(update) => verification_update(state, request_id, *update),
         AgentEvent::Usage(usage) => {
             // One add per provider response; the engine never re-sends the
@@ -4913,6 +5168,12 @@ fn verification_update(
             state.agent_answer_open = false;
             state.agent_state = Some(AgentState::AwaitingExecutionApproval);
             state.verification = Some(VerificationPrompt::new(request_id, *approval));
+            Vec::new()
+        }
+        VerificationUpdate::UnconfinedOptInNeeded(opt_in) => {
+            state.agent_answer_open = false;
+            state.agent_state = Some(AgentState::AwaitingIsolationOptIn);
+            state.isolation = Some(IsolationPrompt::new(request_id, *opt_in));
             Vec::new()
         }
         VerificationUpdate::StageStarted(capability) => {
@@ -4948,8 +5209,27 @@ fn verification_update(
             state.agent_state = Some(AgentState::Verifying);
             Vec::new()
         }
+        VerificationUpdate::Repairing {
+            revision,
+            max_revisions,
+        } => {
+            state.agent_state = Some(AgentState::Verifying);
+            let entry = activity_entry(state, request_id);
+            entry.text.push_str(&format!(
+                "\n  ↻ repair {revision}/{max_revisions}: sending diagnostics for a revised proposal"
+            ));
+            Vec::new()
+        }
+        VerificationUpdate::RepairStopped { reason } => {
+            let entry = activity_entry(state, request_id);
+            entry
+                .text
+                .push_str(&format!("\n  ↻ repair stopped: {reason}"));
+            Vec::new()
+        }
         VerificationUpdate::Finished(report) => {
             state.verification = None;
+            state.isolation = None;
             let entry = activity_entry(state, request_id);
             entry.text = report.summary_lines().join("\n");
             let notice = if report.is_verified() {
@@ -4969,9 +5249,17 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
     state.approval = None;
     state.patch_review = None;
     state.verification = None;
+    state.isolation = None;
     state.agent_answer_open = false;
     state.agent_state = Some(outcome.state);
     state.agent_started_ms = None;
+    state.last_task_outcome = Some(outcome.task);
+    // A real provider response is the only evidence that the credential works.
+    match outcome.credential {
+        crate::agent::CredentialOutcome::Accepted => state.connection = ConnectionView::verified(),
+        crate::agent::CredentialOutcome::Rejected => state.connection = ConnectionView::rejected(),
+        _ => {}
+    }
     // Cumulative usage: one add per provider response, never per streamed
     // update, so repeated usage frames cannot double count.
     let mut usage = crate::provider::UsageAccumulator::default();
@@ -5022,9 +5310,31 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
                 .text
                 .push_str(&format!("  stopped: {}\n", outcome.summary()));
         }
+        // The task outcome is separate from the model turn: a proposal that was
+        // never applied is not a completed coding task.
+        entry
+            .text
+            .push_str(&format!("  task · {}\n", outcome.task.label()));
         entry
             .text
             .push_str(&format!("  run · {}", outcome.stats.telemetry_line()));
+    }
+    if !outcome.task.is_success() {
+        let kind = match outcome.task {
+            crate::agent::TaskOutcome::Failed => NoticeKind::Error,
+            crate::agent::TaskOutcome::Blocked
+            | crate::agent::TaskOutcome::VerificationFailed
+            | crate::agent::TaskOutcome::PartiallyCompleted => NoticeKind::Warning,
+            _ => NoticeKind::Info,
+        };
+        state.notify(
+            kind,
+            format!(
+                "{} · the model turn {}.",
+                outcome.task.label(),
+                outcome.stop.label()
+            ),
+        );
     }
     state.chat_phase = match &outcome.stop {
         AgentStopReason::Completed => ChatPhase::Completed {
@@ -5156,6 +5466,7 @@ fn cancel_active(state: &mut AppState, reason: CancelReason) -> Vec<Effect> {
     // engine's gate resolve as a rejection.
     state.patch_review = None;
     state.verification = None;
+    state.isolation = None;
     state.chat_phase = ChatPhase::Cancelled { request_id, reason };
     // Only the entry this request owns: an earlier completed answer keeps its
     // state no matter where it sits in the transcript.
@@ -5211,6 +5522,8 @@ fn chat_finished(
                 request_id,
                 elapsed_ms,
             };
+            // The provider answered, so the credential is proven for this session.
+            state.connection = ConnectionView::verified();
             if usage.is_some() {
                 state.last_usage = usage.clone();
             }
@@ -5226,7 +5539,17 @@ fn chat_finished(
                 entry.cancelled = true;
             }
         }
-        ChatOutcome::Failed { message, .. } => {
+        ChatOutcome::Failed { message, kind } => {
+            // Only a real rejection invalidates the credential; a throttle,
+            // timeout or outage keeps it stored.
+            match kind {
+                FailureKind::Unauthorized => state.connection = ConnectionView::rejected(),
+                FailureKind::Throttled
+                | FailureKind::Timeout
+                | FailureKind::Network
+                | FailureKind::Server => {}
+                FailureKind::Other => {}
+            }
             state.chat_phase = ChatPhase::Failed {
                 request_id,
                 message: message.clone(),
@@ -5347,6 +5670,9 @@ fn palette_key(state: &mut AppState, key: Key) -> Vec<Effect> {
 }
 
 fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    if state.isolation.is_some() {
+        return isolation_key(state, key);
+    }
     if state.verification.is_some() {
         return verification_key(state, key);
     }
@@ -5570,11 +5896,13 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             Vec::new()
         }
         Key::ShiftUp => {
-            state.composer.extend_up();
+            let layout = state.composer_layout();
+            state.composer.move_vertical(&layout, -1, true);
             Vec::new()
         }
         Key::ShiftDown => {
-            state.composer.extend_down();
+            let layout = state.composer_layout();
+            state.composer.move_vertical(&layout, 1, true);
             Vec::new()
         }
         Key::ShiftHome => {
@@ -5594,18 +5922,21 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             Vec::new()
         }
         // The composer is the primary focus, so plain arrows edit it; the
-        // transcript scrolls at its edges (or via PageUp/PageDown).
+        // transcript scrolls at its edges (or via PageUp/PageDown). Movement is
+        // across the visual rows the user sees, not logical lines.
         Key::Up => {
-            if !state.composer.at_first_line() {
-                state.composer.move_up();
+            let layout = state.composer_layout();
+            if layout.cursor_row > 0 {
+                state.composer.move_vertical(&layout, -1, false);
             } else {
                 scroll_by(state, -3);
             }
             Vec::new()
         }
         Key::Down => {
-            if !state.composer.at_last_line() {
-                state.composer.move_down();
+            let layout = state.composer_layout();
+            if layout.cursor_row + 1 < layout.rows.len() {
+                state.composer.move_vertical(&layout, 1, false);
             } else {
                 scroll_by(state, 3);
             }
@@ -7249,6 +7580,8 @@ mod tests {
             run_id: String::from("run-1"),
             state: crate::agent::AgentState::Completed,
             stop: AgentStopReason::Completed,
+            task: crate::agent::TaskOutcome::Completed,
+            credential: crate::agent::CredentialOutcome::Unknown,
             answer: Some(crate::agent::decision::AgentAnswer {
                 kind: crate::agent::decision::AnswerKind::Answer,
                 text: text.to_string(),
@@ -7366,6 +7699,129 @@ mod tests {
             other => panic!("expected a review resolution, got {other:?}"),
         }
         assert!(app.patch_review.is_none());
+    }
+
+    #[test]
+    fn final_review_is_a_separate_post_verification_decision() {
+        let mut app = agent_state(21);
+        let proposal = crate::tools::edit::sample_proposal("app-final");
+        let proposal_id = proposal.proposal_id.clone();
+        let count = proposal.patch_count();
+        let request = crate::agent::patch_review::FinalReviewRequest {
+            workspace: String::from("demo"),
+            proposal,
+            context: crate::agent::patch_review::FinalReviewContext {
+                outcome: crate::verification::VerificationOutcome::Passed,
+                failure: None,
+                verified: true,
+                unverified: false,
+                evidence_digest: String::from("evidence-digest"),
+                verified_selection: (0..count).collect(),
+                stage_lines: vec![String::from("build: passed in 1.0s")],
+                diagnostic_lines: Vec::new(),
+                attempt_lines: vec![String::from("attempt 1 · failed")],
+                warnings: Vec::new(),
+            },
+        };
+        let binding = request.binding();
+        feed_agent(
+            &mut app,
+            21,
+            AgentEvent::FinalReviewNeeded {
+                request: Box::new(request),
+            },
+        );
+        assert!(app.patch_review.as_ref().unwrap().is_final());
+        reduce(&mut app, AppEvent::Key(Key::Char('a')));
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        match &effects[0] {
+            Effect::ResolveFinalReview { request_id, answer } => {
+                assert_eq!(*request_id, 21);
+                assert_eq!(answer.proposal_id, proposal_id);
+                assert_eq!(answer.binding, binding, "bound to what was shown");
+                assert_eq!(answer.decisions, vec![PatchDecision::Apply; count]);
+            }
+            other => panic!("expected a final review resolution, got {other:?}"),
+        }
+        assert!(app.patch_review.is_none());
+    }
+
+    #[test]
+    fn the_unconfined_opt_in_defaults_to_refusing() {
+        let mut app = agent_state(22);
+        let request = crate::verification::UnconfinedOptIn {
+            workspace: String::from("demo"),
+            profile: String::from("rust-cargo"),
+            requested_isolation: String::from("filesystem confined, network denied"),
+            enforceable: String::from("containment and limits only"),
+            stages: vec![crate::verification::VerificationCapability::Build],
+        };
+        feed_agent(
+            &mut app,
+            22,
+            AgentEvent::Verification(Box::new(
+                crate::agent::VerificationUpdate::UnconfinedOptInNeeded(Box::new(request.clone())),
+            )),
+        );
+        assert!(app.isolation.is_some());
+        // Enter takes the safe first option: refuse.
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert_eq!(
+            effects,
+            vec![Effect::ResolveIsolation {
+                request_id: 22,
+                allow: false,
+            }]
+        );
+        assert!(app.isolation.is_none());
+        // An explicit 'y' is the only way to allow it.
+        feed_agent(
+            &mut app,
+            22,
+            AgentEvent::Verification(Box::new(
+                crate::agent::VerificationUpdate::UnconfinedOptInNeeded(Box::new(request)),
+            )),
+        );
+        let effects = reduce(&mut app, AppEvent::Key(Key::Char('y')));
+        assert_eq!(
+            effects,
+            vec![Effect::ResolveIsolation {
+                request_id: 22,
+                allow: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_blocked_task_is_not_shown_as_completed_and_a_real_reply_verifies_the_credential() {
+        let mut app = agent_state(23);
+        app.connection = ConnectionView::stored();
+        let mut outcome = answer_outcome("Done.");
+        outcome.task = crate::agent::TaskOutcome::Blocked;
+        outcome.credential = crate::agent::CredentialOutcome::Accepted;
+        feed_agent(&mut app, 23, AgentEvent::Finished(Box::new(outcome)));
+        assert_eq!(app.connection, ConnectionView::verified());
+        assert_eq!(
+            app.last_task_outcome,
+            Some(crate::agent::TaskOutcome::Blocked)
+        );
+        assert!(app.notice_text().unwrap().contains("task blocked"));
+        let line =
+            crate::tui::render::chat::activity_line(&app, &crate::tui::theme::Theme::graphite())
+                .unwrap();
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.to_string())
+            .collect();
+        assert!(text.contains("task blocked"), "{text}");
+        // A rejected credential is shown as rejected, not as verified.
+        let mut app = agent_state(24);
+        app.connection = ConnectionView::stored();
+        let mut outcome = answer_outcome("Rejected.");
+        outcome.credential = crate::agent::CredentialOutcome::Rejected;
+        feed_agent(&mut app, 24, AgentEvent::Finished(Box::new(outcome)));
+        assert_eq!(app.connection, ConnectionView::rejected());
     }
 
     #[test]
@@ -8414,6 +8870,8 @@ mod tests {
             environment_names: Vec::new(),
             limits,
             isolation,
+            isolation_mode: crate::verification::IsolationMode::TrustedHost,
+            unconfined: false,
             isolation_capabilities: crate::process_runtime::isolation_capabilities(),
             snapshot_digest: String::from("snapshot-digest"),
             snapshot_files: 2,

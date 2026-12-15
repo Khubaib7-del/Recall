@@ -35,6 +35,10 @@ fn wrap(lines: &[String], width: u16) -> Vec<String> {
 }
 
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
+    if state.isolation.is_some() {
+        draw_isolation(frame, state, theme, area);
+        return;
+    }
     let Some(prompt) = &state.verification else {
         return;
     };
@@ -99,6 +103,66 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
     );
 }
 
+/// The separate informed opt-in for unconfined execution.
+fn draw_isolation(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
+    let Some(prompt) = &state.isolation else {
+        return;
+    };
+    let rect = layout::patch_rect(area);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.rose))
+        .style(Style::default().bg(theme.slate))
+        .title(Span::styled(
+            " Unconfined execution · separate decision ",
+            Style::default().fg(theme.rose).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let options = crate::tui::app::IsolationPrompt::OPTIONS.len();
+    let rows = inner.height.saturating_sub(options as u16 + 2) as usize;
+    let all = wrap(&prompt.display_lines(), inner.width);
+    let max_scroll = all.len().saturating_sub(rows);
+    let scroll = prompt.scroll.min(max_scroll);
+    let mut lines: Vec<Line> = all
+        .iter()
+        .skip(scroll)
+        .take(rows)
+        .map(|text| Line::from(Span::styled(text.clone(), Style::default().fg(theme.text))))
+        .collect();
+    while lines.len() < rows {
+        lines.push(Line::from(""));
+    }
+    for (index, (label, _)) in crate::tui::app::IsolationPrompt::OPTIONS.iter().enumerate() {
+        let selected = index == prompt.selected;
+        lines.push(Line::from(Span::styled(
+            format!(" [{}] {label}", index + 1),
+            if selected {
+                Style::default()
+                    .fg(theme.ink)
+                    .bg(theme.peach)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.muted)
+            },
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            " y allow unconfined · n keep confined · Enter confirm · PgUp/PgDn scroll · {}/{} ",
+            scroll + 1,
+            max_scroll + 1
+        ),
+        Style::default().fg(theme.muted),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme.slate)),
+        inner,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +201,8 @@ mod tests {
                 environment_names: vec![String::from("CARGO_HOME")],
                 limits,
                 isolation,
+                isolation_mode: crate::verification::IsolationMode::TrustedHost,
+                unconfined: false,
                 isolation_capabilities: crate::process_runtime::isolation_capabilities(),
                 snapshot_digest: String::from("snapshot-digest"),
                 snapshot_files: 3,

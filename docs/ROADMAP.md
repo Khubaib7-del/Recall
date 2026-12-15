@@ -9,13 +9,15 @@ testable and useful.
 ## Where we are
 
 `v0.2.0-alpha.1` is the latest published preview. The main branch through
-PR #30 includes project tools, reviewed edits, process containment with typed
-execution approvals, offline Rust graph queries and local packaging
-preparation. PR #31 wires verification into the agent loop: selected patches
-are compiled and tested in a disposable project snapshot before application,
-with structured diagnostics and evidence bound to the exact change set
-(Windows isolation remains unavailable and is refused). Atlas queries in chat
-come with PR #35. Public live evidence is pending.
+PR #31 includes project tools, reviewed edits, process containment with typed
+execution approvals, offline Rust graph queries, local packaging preparation
+and agent-driven verification: selected patches are compiled and tested in a
+disposable project snapshot before application, with structured diagnostics
+and evidence bound to the exact change set (Windows isolation remains
+unavailable and is refused). PR #32 (open for owner review) adds bounded
+repair, a separate final write approval, complete read identity for the model
+and a responsive composer. Atlas queries in chat come with PR #35. Public live
+evidence is pending.
 
 | # | Milestone | Status | Exit condition |
 |---|---|---|---|
@@ -85,7 +87,7 @@ numbers change. The capability table above has its own numbering.
 | 29 | Atlas correction and local packaging | Restore a renamed definition and compare incremental callers with a fresh scan. Rehearse installation without publishing. |
 | 30 | Containment and permissions | Check process descendants, resource limits and access policies on each supported platform. |
 | 31 | Agent verification | Run authorized checks on a disposable project and bind results to the exact proposed changes. |
-| 32 | Bounded repair | Use diagnostics to retry within budget and verify the new snapshot. |
+| 32 | Bounded repair | In progress (PR #32) | Use diagnostics to retry within budget and verify the new snapshot. |
 | 33 | End-to-end acceptance | Demonstrate a failed check, repair, passing tests and owner-approved application on a real project. |
 | 34 | Checkpoints | Resume after interruption without repeating a write. |
 | 35 | Atlas in chat | Ask for callers and dependencies in natural language and inspect them with the planned `/atlas` command. Cite current source spans, disclose ambiguity and test refusal when trust or sharing is absent. |
@@ -100,15 +102,15 @@ needs matched runs and replay evidence.
 
 PR #31 wired the process runtime into the agent loop: disposable full-project
 snapshots with deterministic manifests, host-owned Rust profiles, structured
-diagnostics and evidence bound to the exact change set (ADR 0020). These
-remain outstanding and are tracked separately:
+diagnostics and evidence bound to the exact change set (ADR 0020). PR #32
+addresses bounded repair, the final write approval and the read-identity
+boundary (ADR 0023). These remain outstanding and are tracked separately:
 
 - Windows filesystem/network isolation (fail-closed today; AppContainer is the
   candidate mechanism, and it needs a custom spawn path plus ACL grants for the
   toolchain).
 - A confined real Rust build demonstrated end to end (the policy exists on
   Linux and macOS; a full confined build has not been demonstrated).
-- Bounded autonomous repair from diagnostics (PR #32).
 - End-to-end real coding acceptance with repair (PR #33).
 - Checkpoint and recovery integration (PR #34).
 - Atlas chat integration and persistent graph memory (PR #35 and later).

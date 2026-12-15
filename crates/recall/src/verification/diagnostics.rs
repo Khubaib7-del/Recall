@@ -105,6 +105,14 @@ pub struct TestSummary {
     pub ignored: u32,
 }
 
+impl TestSummary {
+    /// Tests the harness actually discovered. A harness that ran zero tests is
+    /// a vacuous success, never evidence that the tests passed.
+    pub fn discovered(&self) -> u32 {
+        self.passed + self.failed + self.ignored
+    }
+}
+
 /// A cargo-level problem that is not a compiler diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CargoProblem {

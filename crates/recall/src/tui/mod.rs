@@ -114,8 +114,15 @@ struct Worker {
         u64,
         tokio::sync::oneshot::Sender<crate::tools::edit::PatchReviewAnswer>,
     )>,
+    /// Pending final write approval for the active agent run.
+    final_review: Option<(
+        u64,
+        tokio::sync::oneshot::Sender<crate::agent::patch_review::FinalReviewAnswer>,
+    )>,
     /// Pending verification execution decisions for the active agent run.
     verification: Option<(u64, tokio::sync::mpsc::Sender<app::VerificationChoice>)>,
+    /// Pending unconfined-execution opt-in answer for the active agent run.
+    isolation: Option<(u64, tokio::sync::mpsc::Sender<bool>)>,
     /// Shared across runs so a session execution approval outlives one run.
     execution_authority: crate::process_runtime::ExecutionAuthority,
     execution_gate: crate::process_runtime::ExecutionGate,
@@ -136,7 +143,9 @@ impl Worker {
             tool_cancel: None,
             approval: None,
             patch_review: None,
+            final_review: None,
             verification: None,
+            isolation: None,
             execution_authority: crate::process_runtime::ExecutionAuthority::new(),
             execution_gate: crate::process_runtime::ExecutionGate::new(1),
         }
@@ -206,7 +215,9 @@ impl Worker {
         // Dropping a pending prompt sender resolves it as a rejection.
         self.approval = None;
         self.patch_review = None;
+        self.final_review = None;
         self.verification = None;
+        self.isolation = None;
     }
 
     /// Run one read-only project tool on the blocking pool with cooperative
@@ -287,6 +298,32 @@ impl Worker {
         }
     }
 
+    /// Answer the pending final write approval. A stale id is ignored and the
+    /// binding is re-checked by the engine.
+    fn resolve_final_review(
+        &mut self,
+        request_id: u64,
+        answer: crate::agent::patch_review::FinalReviewAnswer,
+    ) {
+        let matches = matches!(&self.final_review, Some((active, _)) if *active == request_id);
+        if matches {
+            if let Some((_, sender)) = self.final_review.take() {
+                let _ = sender.send(answer);
+            }
+        }
+    }
+
+    /// Answer the pending unconfined-execution opt-in. A closed channel is a
+    /// no, never an approval.
+    fn resolve_isolation(&mut self, request_id: u64, allow: bool) {
+        let matches = matches!(&self.isolation, Some((active, _)) if *active == request_id);
+        if matches {
+            if let Some((_, sender)) = &self.isolation {
+                let _ = sender.try_send(allow);
+            }
+        }
+    }
+
     /// Enumerate one directory for the folder picker off the interface
     /// thread. This is user-directed navigation, not project inspection.
     fn dispatch_directory_listing(&mut self, request_id: u64, path: std::path::PathBuf) {
@@ -360,8 +397,12 @@ impl Worker {
         self.approval = Some((request_id, approval_tx));
         let (patch_tx, patch_rx) = tokio::sync::oneshot::channel();
         self.patch_review = Some((request_id, patch_tx));
+        let (final_tx, final_rx) = tokio::sync::oneshot::channel();
+        self.final_review = Some((request_id, final_tx));
         let (verification_tx, verification_rx) = tokio::sync::mpsc::channel(8);
         self.verification = Some((request_id, verification_tx));
+        let (isolation_tx, isolation_rx) = tokio::sync::mpsc::channel(4);
+        self.isolation = Some((request_id, isolation_tx));
         let execution_authority = self.execution_authority.clone();
         let execution_gate = self.execution_gate.clone();
         let ui = self.ui.clone();
@@ -412,34 +453,20 @@ impl Worker {
                 match prepared {
                     Ok((config, scope)) => {
                         // The host owns the profile and the programs; the
-                        // model only names capabilities. Isolation is offered
-                        // only where the host can enforce it, and a project
-                        // without a registered profile is not called
-                        // unverified by mistake: verification is simply not
-                        // requested there.
-                        let session = if project_dir.join("Cargo.toml").is_file() {
-                            let mode =
-                                crate::verification::VerificationProfile::host_isolation_mode();
-                            match crate::verification::VerificationProfile::discover_rust(mode) {
-                                Ok(profile) => crate::verification::VerificationSession::enabled(
-                                    crate::verification::Verifier::new(
-                                        profile,
-                                        execution_authority,
-                                        execution_gate,
-                                    ),
-                                ),
-                                Err(error) => {
-                                    crate::verification::VerificationSession::unavailable(
-                                        error.to_string(),
-                                    )
-                                }
-                            }
-                        } else {
-                            crate::verification::VerificationSession::disabled()
-                        };
+                        // model only names capabilities. Agent-generated code
+                        // defaults to enforced confinement: a host without a
+                        // backend shows the limitation and asks a separate
+                        // opt-in question before anything runs unconfined.
+                        let session = verification_session_for(
+                            &project_dir,
+                            execution_authority,
+                            execution_gate,
+                        );
                         let verification = crate::agent::VerificationRun {
                             session,
                             gate: crate::verification::VerificationGate::Channel(verification_rx),
+                            isolation: crate::verification::IsolationGate::Channel(isolation_rx),
+                            finals: crate::agent::patch_review::FinalGate::Channel(final_rx),
                         };
                         run_agent(
                             config,
@@ -463,6 +490,29 @@ impl Worker {
                 drop(event_tx);
                 let _ = forward.await;
             });
+    }
+}
+
+/// The verification session the production terminal builds for a project.
+///
+/// Agent-generated code is confined by default. A host that cannot enforce
+/// confinement is not silently downgraded: the session keeps the confined
+/// profile (so the run surfaces `Unsupported`) and the owner gets a separate,
+/// informed opt-in question before anything runs unconfined.
+fn verification_session_for(
+    project_dir: &std::path::Path,
+    authority: crate::process_runtime::ExecutionAuthority,
+    gate: crate::process_runtime::ExecutionGate,
+) -> crate::verification::VerificationSession {
+    if !project_dir.join("Cargo.toml").is_file() {
+        return crate::verification::VerificationSession::disabled();
+    }
+    let mode = crate::verification::VerificationProfile::default_isolation_mode();
+    match crate::verification::VerificationProfile::discover_rust(mode) {
+        Ok(profile) => crate::verification::VerificationSession::enabled(
+            crate::verification::Verifier::new(profile, authority, gate),
+        ),
+        Err(error) => crate::verification::VerificationSession::unavailable(error.to_string()),
     }
 }
 
@@ -679,6 +729,12 @@ fn execute(
         } => worker.resolve_approval(request_id, decision),
         Effect::ResolvePatchReview { request_id, answer } => {
             worker.resolve_patch_review(request_id, answer)
+        }
+        Effect::ResolveFinalReview { request_id, answer } => {
+            worker.resolve_final_review(request_id, answer)
+        }
+        Effect::ResolveIsolation { request_id, allow } => {
+            worker.resolve_isolation(request_id, allow)
         }
         Effect::ResolveVerification {
             request_id,
@@ -2164,5 +2220,51 @@ mod tests {
             ),
             (current.to_path_buf(), false)
         );
+    }
+
+    #[test]
+    fn the_production_verification_session_defaults_to_confinement() {
+        use crate::process_runtime::{ExecutionAuthority, ExecutionGate};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "recall-tui-session-{}-{nanos:x}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let session =
+            verification_session_for(&dir, ExecutionAuthority::new(), ExecutionGate::new(1));
+        match session.verifier {
+            Some(verifier) => assert_eq!(
+                verifier.profile().isolation_mode(),
+                crate::verification::IsolationMode::Confined,
+                "the terminal never picks trusted-host on its own"
+            ),
+            None => eprintln!(
+                "cargo is unavailable through the process runtime; skipping: {:?}",
+                session.unavailable
+            ),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        // A project without a Rust manifest requests no verification.
+        let plain = std::env::temp_dir().join(format!(
+            "recall-tui-session-plain-{}-{nanos:x}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(!verification_session_for(
+            &plain,
+            ExecutionAuthority::new(),
+            ExecutionGate::new(1)
+        )
+        .is_enabled());
+        std::fs::remove_dir_all(&plain).ok();
     }
 }

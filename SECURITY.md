@@ -82,6 +82,30 @@ before execution and before a result is attached; a changed input invalidates
 the result. The checkout is byte-identical until the owner separately approves
 the final application.
 
+The owner makes two distinct decisions: which patches are verified, and -
+after verification - whether the exact verified bytes may be written. The
+final approval shows the complete diff, the actual stage results, bounded
+diagnostics, the repair history and policy warnings, and is bound to the
+proposal digests and the evidence; an answer bound to anything else is
+refused. Before writing, the engine recomputes the live inputs (workspace,
+patches, snapshot manifest, toolchain, plan and policy) and stops if anything
+changed.
+
+An actionable compiler or test failure may be returned to the model for a
+bounded revision (ADR 0023). The repair budget is separate from protocol
+retries and caps revisions, wall time, requests, tokens when reported,
+diagnostic bytes, tool calls, program launches and edits. A refusal, an
+unavailable toolchain, unsupported isolation, incomplete evidence, a timeout,
+a stale state or a cancellation never triggers repair. Revisions may not widen
+the file scope, add dependencies or weaken tests silently: the first two are
+refused, and reduced test evidence is shown before the final approval. The
+model receives only sanitized, workspace-relative structured findings.
+
+Read observations give the model the complete whole-file SHA-256 (or state that
+the digest is partial). An edit may name an earlier whole-file observation
+instead of a digest; the engine resolves it, rejects unknown, partial,
+cross-workspace or stale references and re-reads the file before staging.
+
 Compiler and test output is untrusted data: terminal control sequences are
 removed, paths outside the snapshot are withheld, findings are bounded, and
 nothing is echoed raw. Project build scripts, procedural macros and tests are
@@ -89,8 +113,10 @@ executable code - a compiler run is not a sandbox - so verify only projects
 you trust unless the host enforces the isolation you require.
 
 Report any way to make an unverified result appear verified, to change the
-approved program or snapshot after approval, to run project code outside the
-disposable copy, or to apply a patch whose verification no longer matches it.
+approved program or snapshot after approval, to write without the final
+approval or with an approval for different bytes, to run project code outside
+the disposable copy, or to apply a patch whose verification no longer matches
+it.
 
 ### Process execution and containment
 
@@ -109,11 +135,14 @@ can change between approval and execution.
 Isolation is enforced only where the host can: Linux uses Landlock and a
 network namespace, macOS uses `sandbox-exec` write confinement and network
 denial, and Windows currently refuses a policy that requires filesystem or
-network isolation instead of running unisolated. What a host cannot enforce
-is reported in the receipt. Report any way to escape the containment (a
-surviving descendant), to run without an approval, to reuse an approval for a
-different command, workspace or snapshot, or to make an unenforced policy run
-anyway.
+network isolation instead of running unisolated. Agent-generated code is
+confined by default. Where confinement is unavailable the run is refused, and
+the owner may make one separate, informed decision to run unconfined for that
+run; that decision is never project trust, never an edit or stage approval and
+never a retry after a failed confined run. What a host cannot enforce is
+reported in the receipt. Report any way to escape the containment (a surviving
+descendant), to run without an approval, to reuse an approval for a different
+command, workspace or snapshot, or to make an unenforced policy run anyway.
 
 Report any way to read outside the trusted workspace, to reach an excluded
 file, or to make a tool result enter the model context or conversation
