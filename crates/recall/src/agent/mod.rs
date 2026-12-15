@@ -363,6 +363,18 @@ fn derive_task_outcome(
         AgentStopReason::Failed(_)
         | AgentStopReason::BudgetExhausted(_)
         | AgentStopReason::NoProgress(_) => {
+            // An explicit owner rejection is not erased by a later timeout:
+            // the task was declined, not failed by the model.
+            if observations
+                .iter()
+                .rev()
+                .find(|observation| observation.outcome.edit.is_some())
+                .and_then(|observation| observation.outcome.edit.as_ref())
+                .and_then(|edit| edit.apply.as_ref())
+                .is_some_and(|apply| apply.applied.is_empty() && !apply.rejected.is_empty())
+            {
+                return TaskOutcome::Blocked;
+            }
             if last_verification.is_some_and(|outcome| {
                 !outcome.is_verified() && outcome != VerificationOutcome::NotRequested
             }) {
@@ -681,6 +693,12 @@ impl Progress {
     fn deadline_exceeded(&self) -> bool {
         self.deadline
             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    }
+
+    /// Human review time is not active work: the run deadline is extended by
+    /// exactly the time the owner spent deciding.
+    fn extend_deadline(&mut self, waited: std::time::Duration) {
+        self.deadline = self.deadline.map(|deadline| deadline + waited);
     }
 
     fn merge_usage(&mut self, usage: &Usage) {
@@ -1151,14 +1169,28 @@ pub async fn run_agent<T: AgentTransport>(
                 emit(events, AgentEvent::State(AgentState::AwaitingAuthorization)).await;
                 let mut cancel_wait = cancel.clone();
                 let approval_started = std::time::Instant::now();
+                let consent_deadline = tokio::time::Instant::now() + REVIEW_ALLOWANCE;
                 let decision = tokio::select! {
                     biased;
                     _ = cancel_wait.changed() => {
                         return progress.finish(events, AgentStopReason::Cancelled, None).await;
                     }
+                    _ = tokio::time::sleep_until(consent_deadline) => {
+                        return progress
+                            .finish(
+                                events,
+                                AgentStopReason::BudgetExhausted(String::from(
+                                    "the consent prompt waited too long",
+                                )),
+                                None,
+                            )
+                            .await;
+                    }
                     decision = approvals.ask(&request) => decision,
                 };
-                progress.stats.approval_ms += approval_started.elapsed().as_millis() as u64;
+                let approval_waited = approval_started.elapsed();
+                progress.stats.approval_ms += approval_waited.as_millis() as u64;
+                progress.extend_deadline(approval_waited);
                 match decision {
                     ApprovalDecision::AllowOnce => run_consent.grant_once(),
                     ApprovalDecision::AllowSession => run_consent.grant_session(),
@@ -1281,7 +1313,7 @@ pub async fn run_agent<T: AgentTransport>(
                 &mut progress.stats,
                 &mut progress.last_verification,
                 &cancel,
-                progress.deadline,
+                &mut progress.deadline,
                 events,
             )
             .await;
@@ -1479,17 +1511,21 @@ fn repair_stop_reason(stop: RepairStop) -> AgentStopReason {
     }
 }
 
+/// How long one owner decision may take. It is bounded, but it is not
+/// active-work time: the run deadline is extended by the actual wait.
+pub const REVIEW_ALLOWANCE: Duration = Duration::from_secs(600);
+
 async fn wait_patch(
     patches: &mut PatchGate,
     proposal: &edit::EditProposal,
     cancel: &watch::Receiver<bool>,
-    deadline: Option<tokio::time::Instant>,
 ) -> PromptWait<PatchReviewAnswer> {
     let mut cancel_wait = cancel.clone();
+    let review_deadline = tokio::time::Instant::now() + REVIEW_ALLOWANCE;
     tokio::select! {
         biased;
         _ = cancel_wait.changed() => PromptWait::Cancelled,
-        _ = until_deadline(deadline) => PromptWait::Deadline,
+        _ = tokio::time::sleep_until(review_deadline) => PromptWait::Deadline,
         answer = patches.ask(proposal) => PromptWait::Answered(answer),
     }
 }
@@ -1498,13 +1534,13 @@ async fn wait_final(
     finals: &mut FinalGate,
     request: &FinalReviewRequest,
     cancel: &watch::Receiver<bool>,
-    deadline: Option<tokio::time::Instant>,
 ) -> PromptWait<FinalReviewAnswer> {
     let mut cancel_wait = cancel.clone();
+    let review_deadline = tokio::time::Instant::now() + REVIEW_ALLOWANCE;
     tokio::select! {
         biased;
         _ = cancel_wait.changed() => PromptWait::Cancelled,
-        _ = until_deadline(deadline) => PromptWait::Deadline,
+        _ = tokio::time::sleep_until(review_deadline) => PromptWait::Deadline,
         answer = finals.ask(request) => PromptWait::Answered(answer),
     }
 }
@@ -1791,7 +1827,7 @@ async fn handle_edit_candidate(
     stats: &mut AgentStats,
     last_verification: &mut Option<VerificationOutcome>,
     cancel: &watch::Receiver<bool>,
-    deadline: Option<tokio::time::Instant>,
+    deadline: &mut Option<tokio::time::Instant>,
     events: &mut Sender<AgentEvent>,
 ) -> EditStep {
     const MAX_FINAL_ROUNDS: usize = 3;
@@ -1874,16 +1910,18 @@ async fn handle_edit_candidate(
         return EditStep::Stop(AgentStopReason::Cancelled);
     }
     let review_started = std::time::Instant::now();
-    let answer = match wait_patch(patches, &proposal, cancel, deadline).await {
+    let answer = match wait_patch(patches, &proposal, cancel).await {
         PromptWait::Answered(answer) => answer,
         PromptWait::Cancelled => return EditStep::Stop(AgentStopReason::Cancelled),
         PromptWait::Deadline => {
             return EditStep::Stop(AgentStopReason::BudgetExhausted(String::from(
-                "run deadline reached",
+                "the review waited too long",
             )))
         }
     };
-    stats.review_ms += review_started.elapsed().as_millis() as u64;
+    let review_waited = review_started.elapsed();
+    stats.review_ms += review_waited.as_millis() as u64;
+    *deadline = (*deadline).map(|deadline| deadline + review_waited);
     if *cancel.borrow() {
         return EditStep::Stop(AgentStopReason::Cancelled);
     }
@@ -1934,6 +1972,11 @@ async fn handle_edit_candidate(
     )
     .await;
     *last_verification = Some(report.outcome);
+    // Owner time spent approving stages is not active work.
+    if let Some(evidence) = report.evidence.as_ref() {
+        let waited = std::time::Duration::from_millis(evidence.approval_ms);
+        *deadline = (*deadline).map(|deadline| deadline + waited);
+    }
     if *cancel.borrow() || report.outcome == VerificationOutcome::Cancelled {
         return EditStep::Stop(AgentStopReason::Cancelled);
     }
@@ -1996,15 +2039,18 @@ async fn handle_edit_candidate(
         )
         .await;
         emit(events, AgentEvent::State(AgentState::AwaitingFinalReview)).await;
-        let answer = match wait_final(final_gate, &request, cancel, deadline).await {
+        let final_started = std::time::Instant::now();
+        let answer = match wait_final(final_gate, &request, cancel).await {
             PromptWait::Answered(answer) => answer,
             PromptWait::Cancelled => return EditStep::Stop(AgentStopReason::Cancelled),
             PromptWait::Deadline => {
                 return EditStep::Stop(AgentStopReason::BudgetExhausted(String::from(
-                    "run deadline reached",
+                    "the review waited too long",
                 )))
             }
         };
+        let final_waited = final_started.elapsed();
+        *deadline = (*deadline).map(|deadline| deadline + final_waited);
         // The answer must be bound to exactly what was shown.
         if answer.proposal_id != proposal.proposal_id
             || answer.binding != binding
@@ -2120,7 +2166,7 @@ async fn handle_edit_candidate(
                 })
                 .collect(),
         };
-        match apply_approved(scope, &proposal, &apply_answer, cancel, deadline).await {
+        match apply_approved(scope, &proposal, &apply_answer, cancel, *deadline).await {
             ApplyStep::Report(apply_report) => {
                 let apply_report = *apply_report;
                 if !apply_report.is_success() {

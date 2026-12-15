@@ -684,6 +684,9 @@ pub struct VerificationEvidence {
     pub snapshot_files: usize,
     pub snapshot_bytes: u64,
     pub duration_ms: u64,
+    /// Time the owner spent deciding on the per-stage execution approvals.
+    /// Separate from active work: the agent extends its run deadline by it.
+    pub approval_ms: u64,
     pub cleanup: Option<CleanupReport>,
     pub isolation: IsolationCapabilities,
     pub toolchain: String,
@@ -1088,6 +1091,7 @@ impl Verifier {
         let mut request_fingerprints = Vec::new();
         let mut receipt_identities = Vec::new();
         let mut cancelled = false;
+        let mut approval_wait_ms = 0u64;
 
         on_event(VerificationStageEvent::Preparing);
         // The staged bytes must still be the approved ones before any program
@@ -1111,6 +1115,7 @@ impl Verifier {
                 snapshot_files: 0,
                 snapshot_bytes: 0,
                 duration_ms: started.elapsed().as_millis() as u64,
+                approval_ms: approval_wait_ms,
                 cleanup: Some(cleanup),
                 isolation: plan.isolation_capabilities,
                 toolchain: toolchain.describe(),
@@ -1173,6 +1178,7 @@ impl Verifier {
             on_event(VerificationStageEvent::ApprovalNeeded(Box::new(
                 approval.clone(),
             )));
+            let approval_started = Instant::now();
             let decision = tokio::select! {
                 biased;
                 _ = cancel.changed() => {
@@ -1185,6 +1191,7 @@ impl Verifier {
                 }
                 decision = gate.ask(&approval) => decision,
             };
+            approval_wait_ms += approval_started.elapsed().as_millis() as u64;
             if decision == VerificationDecision::Skip {
                 if let Some(budget) = budget.as_mut() {
                     budget.release(stage.capability);
@@ -1337,6 +1344,7 @@ impl Verifier {
             snapshot_files,
             snapshot_bytes,
             duration_ms: started.elapsed().as_millis() as u64,
+            approval_ms: approval_wait_ms,
             cleanup: Some(cleanup),
             isolation: plan.isolation_capabilities,
             toolchain: toolchain.describe(),
@@ -1897,6 +1905,7 @@ mod tests {
             snapshot_files: 1,
             snapshot_bytes: 1,
             duration_ms: 1,
+            approval_ms: 0,
             cleanup: None,
             isolation: crate::process_runtime::isolation_capabilities(),
             toolchain: String::new(),

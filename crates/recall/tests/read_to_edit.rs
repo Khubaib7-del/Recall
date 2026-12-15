@@ -151,6 +151,9 @@ struct ObservationProvider {
     whole_file: Mutex<Vec<(String, String)>>,
     last_any: Mutex<Option<String>>,
     on_request: Mutex<Box<dyn FnMut(usize) + Send>>,
+    /// A deliberate provider delay for deadline tests: from a request index
+    /// on, the provider takes this long.
+    delay_ms: Mutex<Option<(usize, u64)>>,
 }
 
 impl ObservationProvider {
@@ -162,7 +165,12 @@ impl ObservationProvider {
             whole_file: Mutex::new(Vec::new()),
             last_any: Mutex::new(None),
             on_request: Mutex::new(Box::new(|_| {})),
+            delay_ms: Mutex::new(None),
         }
+    }
+
+    fn set_delay(&self, from_request: usize, delay_ms: u64) {
+        *self.delay_ms.lock().unwrap() = Some((from_request, delay_ms));
     }
 
     fn whole_file_digests(&self) -> Vec<(String, String)> {
@@ -228,6 +236,12 @@ impl AgentTransport for ObservationProvider {
             requests.len() - 1
         };
         (self.on_request.lock().unwrap())(index);
+        let delay = *self.delay_ms.lock().unwrap();
+        if let Some((from, delay)) = delay {
+            if index >= from {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+        }
         if let Some(content) = last_tool_result(request) {
             self.note_observation(&content);
         }
@@ -1192,6 +1206,182 @@ async fn a_changed_final_selection_is_reverified_before_writing() {
         std::fs::read_to_string(dir.join("src/other.rs")).unwrap(),
         "pub fn two() -> u8 { 2 }\n",
         "the rejected patch was never written"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- Review time and preserved outcomes ----
+
+#[tokio::test]
+async fn owner_review_time_does_not_consume_the_run_deadline() {
+    let dir = unique_dir("review-deadline");
+    std::fs::write(dir.join("src/data.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
+    let transport = ObservationProvider::new(
+        ProviderProfile::subq_savant_1_4(),
+        vec![
+            Turn::Read(read_call("src/data.rs")),
+            Turn::Edit {
+                contents: vec![(
+                    String::from("src/data.rs"),
+                    String::from("pub fn value() -> u8 { 2 }\n"),
+                )],
+                verification: Vec::new(),
+                any_digest: false,
+            },
+            Turn::Answer(String::from("Updated.")),
+        ],
+    );
+    let scope = scope_for(&dir);
+    let workspace = scope.workspace_id().to_string();
+    let consent = ProviderConsent::new();
+    consent.grant_session();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let _keep_cancel = cancel_tx;
+    let (mut events_tx, mut events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
+    let (final_tx, final_rx) = tokio::sync::oneshot::channel();
+    let config = AgentConfig {
+        run_id: String::from("run-review-deadline"),
+        question: String::from("Update the file."),
+        workspace: WorkspaceSummary {
+            id: workspace,
+            name: String::from("r2e"),
+            kind: String::from("directory"),
+        },
+        history: Vec::<HistoryMessage>::new(),
+        // Shorter than the review the owner will take below.
+        limits: AgentLimits {
+            deadline: Some(std::time::Duration::from_millis(250)),
+            ..AgentLimits::defaults()
+        },
+    };
+    let run = tokio::spawn(async move {
+        run_agent(
+            config,
+            &transport,
+            scope,
+            consent,
+            ApprovalGate::Scripted(VecDeque::new()),
+            PatchGate::Scripted(vec![vec![PatchDecision::Apply]].into()),
+            VerificationRun {
+                session: VerificationSession::disabled(),
+                gate: VerificationGate::Scripted(VecDeque::new()),
+                isolation: IsolationGate::Denied,
+                finals: FinalGate::Channel(final_rx),
+            },
+            cancel_rx,
+            &mut events_tx,
+        )
+        .await
+    });
+    let mut request = None;
+    while let Some(event) = events_rx.recv().await {
+        match event {
+            AgentEvent::FinalReviewNeeded { request: pending } => {
+                request = Some(*pending);
+                break;
+            }
+            AgentEvent::Finished(_) => break,
+            _ => {}
+        }
+    }
+    let request = request.expect("the final review is reached");
+    // The owner reads the diff for longer than the whole run deadline.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let _ = final_tx.send(recall::agent::patch_review::FinalReviewAnswer {
+        proposal_id: request.proposal_id().to_string(),
+        binding: request.binding(),
+        decisions: vec![PatchDecision::Apply],
+    });
+    let outcome = run.await.unwrap();
+    assert_eq!(outcome.stop, AgentStopReason::Completed, "{outcome:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/data.rs")).unwrap(),
+        "pub fn value() -> u8 { 2 }\n"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_later_deadline_does_not_erase_an_owner_rejection() {
+    let dir = unique_dir("rejection-preserved");
+    std::fs::write(dir.join("src/data.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
+    let transport = ObservationProvider::new(
+        ProviderProfile::subq_savant_1_4(),
+        vec![
+            Turn::Read(read_call("src/data.rs")),
+            Turn::Edit {
+                contents: vec![(
+                    String::from("src/data.rs"),
+                    String::from("pub fn value() -> u8 { 2 }\n"),
+                )],
+                verification: Vec::new(),
+                any_digest: false,
+            },
+            Turn::Answer(String::from("Updated.")),
+        ],
+    );
+    // The model's turn after the rejection outlasts the run deadline.
+    transport.set_delay(2, 5_000);
+    let scope = scope_for(&dir);
+    let workspace = scope.workspace_id().to_string();
+    let consent = ProviderConsent::new();
+    consent.grant_session();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let _keep_cancel = cancel_tx;
+    let (mut events_tx, mut events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
+    let config = AgentConfig {
+        run_id: String::from("run-rejection-preserved"),
+        question: String::from("Update the file."),
+        workspace: WorkspaceSummary {
+            id: workspace,
+            name: String::from("r2e"),
+            kind: String::from("directory"),
+        },
+        history: Vec::<HistoryMessage>::new(),
+        limits: AgentLimits {
+            deadline: Some(std::time::Duration::from_millis(400)),
+            ..AgentLimits::defaults()
+        },
+    };
+    let run = tokio::spawn(async move {
+        run_agent(
+            config,
+            &transport,
+            scope,
+            consent,
+            ApprovalGate::Scripted(VecDeque::new()),
+            PatchGate::Scripted(vec![vec![PatchDecision::Reject]].into()),
+            VerificationRun {
+                session: VerificationSession::disabled(),
+                gate: VerificationGate::Scripted(VecDeque::new()),
+                isolation: IsolationGate::Denied,
+                finals: FinalGate::Scripted(VecDeque::new()),
+            },
+            cancel_rx,
+            &mut events_tx,
+        )
+        .await
+    });
+    // Reject the proposal, then let the model's slow next turn hit the deadline.
+    while let Some(event) = events_rx.recv().await {
+        if let AgentEvent::PatchReviewNeeded { .. } = event {
+            break;
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let outcome = run.await.unwrap();
+    assert!(
+        matches!(outcome.stop, AgentStopReason::BudgetExhausted(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        outcome.task,
+        recall::agent::TaskOutcome::Blocked,
+        "the owner's rejection is preserved, not reported as a model failure"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/data.rs")).unwrap(),
+        "pub fn value() -> u8 { 1 }\n"
     );
     std::fs::remove_dir_all(&dir).ok();
 }
