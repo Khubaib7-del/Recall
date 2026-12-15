@@ -46,6 +46,12 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
         shell: bash
+      - name: Confined verification evidence
+        # Uncaptured so a skip is visible: a host without isolation prints why
+        # and passes, a host with isolation runs the real confined build. A
+        # skipped test is never confinement evidence.
+        run: cargo test --locked -p recall-agent --test verification a_confined_real_build -- --nocapture
+        shell: bash
       - name: Demo
         run: cargo run --locked --bin recall -- demo
         shell: bash
