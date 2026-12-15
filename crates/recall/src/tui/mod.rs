@@ -1425,11 +1425,17 @@ fn event_loop(
     use ratatui::crossterm::event;
     let mut cache = render::chat::TranscriptCache::default();
     let mut generation = state.conversation_generation;
+    // When the first worker event of a batch arrived; the next frame's draw
+    // completes the measured render latency.
+    let mut pending_latency: Option<Instant> = None;
     loop {
         // Identity changed (session switch, /new, /clear): the old renders no
         // longer belong to the displayed conversation.
         sync_render_cache(&mut cache, &mut generation, state);
         terminal.draw(|frame| render::draw(frame, state, theme, &mut cache))?;
+        if let Some(started) = pending_latency.take() {
+            state.agent_render_latency_ms = Some(started.elapsed().as_millis() as u64);
+        }
         // Post-render feedback: the renderer measured the transcript, and
         // the reducer needs it for exact scrolling. Shared with the tests so
         // the harness cannot drift from production behavior.
@@ -1441,6 +1447,9 @@ fn event_loop(
         }
         // Drain worker events first; batching happens here, once per frame.
         while let Ok(event) = receiver.try_recv() {
+            if pending_latency.is_none() {
+                pending_latency = Some(Instant::now());
+            }
             apply(event, state, auth, worker, clipboard, store);
         }
         if let Some(interval) = state.animation_interval() {

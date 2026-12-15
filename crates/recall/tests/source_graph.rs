@@ -1335,7 +1335,10 @@ fn a_session_follows_rename_restore_cancellation_and_stale_references() {
     let report = session
         .sync(&scope, &SourceIndexLimits::defaults(), &Cancellation::new())
         .unwrap();
-    assert!(report.renames.iter().any(|rename| rename.to == "src/moved.rs"));
+    assert!(report
+        .renames
+        .iter()
+        .any(|rename| rename.to == "src/moved.rs"));
     assert!(session.index().file("src/other.rs").is_none());
     assert!(session.index().file("src/moved.rs").is_some());
 

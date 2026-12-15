@@ -744,6 +744,16 @@ impl OutputPanel {
     }
 }
 
+/// What arrived so far for one streamed tool call. Content-free by design:
+/// the name once the provider sent it and the accumulated argument bytes -
+/// never any argument text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolStreamProgress {
+    pub index: usize,
+    pub name: Option<String>,
+    pub argument_bytes: usize,
+}
+
 /// Explicit outcome of one model request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatOutcome {
@@ -1491,6 +1501,16 @@ pub struct AppState {
     /// Launch-relative time of the last engine event or streamed delta, for
     /// the delay notice.
     pub agent_last_event_ms: u64,
+    /// The tool call currently executing, as the engine labelled it.
+    pub agent_tool_label: Option<String>,
+    /// Streamed tool-call fragment progress: content-free (name and bytes).
+    pub agent_tool_stream: Option<ToolStreamProgress>,
+    /// Measured firsts of the active run, launch-relative.
+    pub agent_first_event_ms: Option<u64>,
+    pub agent_first_text_ms: Option<u64>,
+    /// Measured time from the first worker event of a frame to the frame
+    /// being drawn.
+    pub agent_render_latency_ms: Option<u64>,
     /// A repair announcement that belongs after the failed tool's result
     /// line, so the activity log stays chronological.
     pub pending_repair: Option<String>,
@@ -1890,6 +1910,11 @@ impl AppState {
             last_request_elapsed_ms: None,
             agent_progress: None,
             agent_last_event_ms: 0,
+            agent_tool_label: None,
+            agent_tool_stream: None,
+            agent_first_event_ms: None,
+            agent_first_text_ms: None,
+            agent_render_latency_ms: None,
             pending_repair: None,
             active_session: None,
             parked_draft: None,
@@ -4339,6 +4364,12 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
     state.last_request_elapsed_ms = None;
     state.agent_last_event_ms = state.elapsed_ms;
     state.agent_progress = None;
+    // Content-free stream measurements for this run.
+    state.agent_tool_label = None;
+    state.agent_tool_stream = None;
+    state.agent_first_event_ms = None;
+    state.agent_first_text_ms = None;
+    state.agent_render_latency_ms = None;
     // With an authorized project, an ordinary question runs through the
     // engine agent loop (the model decides whether tools are useful).
     // Without one, it stays a plain chat request.
@@ -6047,9 +6078,40 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
     }
     // Any event is fresh evidence of progress for the delay notice.
     state.agent_last_event_ms = state.elapsed_ms;
+    if state.agent_first_event_ms.is_none() {
+        state.agent_first_event_ms = Some(state.elapsed_ms);
+    }
     match event {
         AgentEvent::Progress(update) => {
             state.agent_progress = Some(*update);
+            Vec::new()
+        }
+        AgentEvent::ToolDelta {
+            index,
+            name,
+            argument_bytes,
+        } => {
+            // Content-free: only the tool name and how many argument bytes
+            // arrived. The arguments themselves never reach the interface.
+            let entry =
+                state
+                    .agent_tool_stream
+                    .get_or_insert(crate::tui::app::ToolStreamProgress {
+                        index,
+                        name: None,
+                        argument_bytes: 0,
+                    });
+            if entry.index != index {
+                *entry = crate::tui::app::ToolStreamProgress {
+                    index,
+                    name: None,
+                    argument_bytes: 0,
+                };
+            }
+            if name.is_some() {
+                entry.name = name;
+            }
+            entry.argument_bytes = argument_bytes;
             Vec::new()
         }
         AgentEvent::State(agent_state) => {
@@ -6086,6 +6148,8 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
             Vec::new()
         }
         AgentEvent::ToolStarted { label, .. } => {
+            state.agent_tool_label = Some(label.clone());
+            state.agent_tool_stream = None;
             let entry = activity_entry(state, request_id);
             if entry.text == "Inspecting project…" {
                 entry.text.clear();
@@ -6098,6 +6162,8 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
             Vec::new()
         }
         AgentEvent::ToolFinished { activity, .. } => {
+            state.agent_tool_label = None;
+            state.agent_tool_stream = None;
             let pending = state.pending_repair.take();
             let entry = activity_entry(state, request_id);
             let mut lines: Vec<String> = entry.text.lines().map(str::to_string).collect();
@@ -6117,6 +6183,10 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
             // A cancelled run keeps its identity but must not accept text.
             if !state.chat_phase.is_active() {
                 return Vec::new();
+            }
+            // First visible text: the measured moment text could render.
+            if state.agent_first_text_ms.is_none() && !text.is_empty() {
+                state.agent_first_text_ms = Some(state.elapsed_ms);
             }
             if !state.agent_answer_open {
                 state
@@ -6284,6 +6354,8 @@ fn verification_update(
 }
 
 fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -> Vec<Effect> {
+    // The run's origin, for the measured stream timings below.
+    let run_origin = state.agent_started_ms.or(state.request_started_ms);
     state.agent_active = None;
     state.last_request_elapsed_ms = Some(outcome.stats.total_ms);
     state.request_started_ms = None;
@@ -6340,6 +6412,26 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
     });
     // Close the activity group with measured telemetry or the stop reason.
     {
+        // Measured stream timings - only the ones actually observed, never
+        // an estimate. Collected before the transcript entry is borrowed.
+        let mut measured: Vec<String> = Vec::new();
+        if let Some(origin) = run_origin {
+            if let Some(first) = state.agent_first_event_ms {
+                measured.push(format!(
+                    "first response {:.1}s",
+                    first.saturating_sub(origin) as f64 / 1000.0
+                ));
+            }
+            if let Some(first) = state.agent_first_text_ms {
+                measured.push(format!(
+                    "first text {:.1}s",
+                    first.saturating_sub(origin) as f64 / 1000.0
+                ));
+            }
+        }
+        if let Some(latency) = state.agent_render_latency_ms {
+            measured.push(format!("frame {latency} ms"));
+        }
         let entry = activity_entry(state, request_id);
         if entry.text == "Inspecting project…" {
             entry.text.clear();
@@ -6356,10 +6448,15 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
         // never applied is not a completed coding task.
         entry
             .text
-            .push_str(&format!("  task · {}\n", outcome.task.label()));
+            .push_str(&format!("  task � {}\n", outcome.task.label()));
+        if !measured.is_empty() {
+            entry
+                .text
+                .push_str(&format!("  stream � {}\n", measured.join(" � ")));
+        }
         entry
             .text
-            .push_str(&format!("  run · {}", outcome.stats.telemetry_line()));
+            .push_str(&format!("  run � {}", outcome.stats.telemetry_line()));
     }
     if !outcome.task.is_success() {
         let kind = match outcome.task {
@@ -9622,6 +9719,69 @@ mod tests {
     }
 
     #[test]
+    fn streamed_tool_fragments_update_content_free_state_and_reset_the_quiet_clock() {
+        let mut app = agent_state(7);
+        app.elapsed_ms = 20_000;
+        app.agent_last_event_ms = 0;
+        assert!(app.agent_first_event_ms.is_none());
+        feed_agent(
+            &mut app,
+            7,
+            AgentEvent::ToolDelta {
+                index: 0,
+                name: None,
+                argument_bytes: 700,
+            },
+        );
+        let stream = app.agent_tool_stream.as_ref().expect("fragment progress");
+        assert_eq!(stream.argument_bytes, 700);
+        assert_eq!(stream.name, None);
+        assert_eq!(
+            app.agent_last_event_ms, 20_000,
+            "a tool fragment is meaningful payload: the quiet clock resets"
+        );
+        assert_eq!(app.agent_first_event_ms, Some(20_000));
+        feed_agent(
+            &mut app,
+            7,
+            AgentEvent::ToolDelta {
+                index: 0,
+                name: Some(String::from("read_project_file")),
+                argument_bytes: 1400,
+            },
+        );
+        let stream = app.agent_tool_stream.as_ref().unwrap();
+        assert_eq!(stream.name.as_deref(), Some("read_project_file"));
+        assert_eq!(stream.argument_bytes, 1400);
+        // The next validated tool call clears the fragment state.
+        feed_agent(
+            &mut app,
+            7,
+            AgentEvent::ToolStarted {
+                call_id: String::from("c1"),
+                label: String::from("reading src/main.rs"),
+            },
+        );
+        assert!(app.agent_tool_stream.is_none());
+        assert_eq!(app.agent_tool_label.as_deref(), Some("reading src/main.rs"));
+        feed_agent(
+            &mut app,
+            7,
+            AgentEvent::ToolFinished {
+                call_id: String::from("c1"),
+                activity: String::from("✓ read src/main.rs · 3 ms [E1]"),
+                evidence_id: String::from("E1"),
+            },
+        );
+        assert!(app.agent_tool_label.is_none());
+        // First visible text is measured once.
+        app.elapsed_ms = 21_500;
+        feed_agent(&mut app, 7, AgentEvent::AnswerDelta(String::from("A")));
+        feed_agent(&mut app, 7, AgentEvent::AnswerDelta(String::from("B")));
+        assert_eq!(app.agent_first_text_ms, Some(21_500));
+    }
+
+    #[test]
     fn finishing_an_agent_run_persists_only_the_final_answer() {
         let mut app = agent_state(9);
         feed_agent(
@@ -10424,7 +10584,10 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect();
-        assert!(text.contains("Waiting for model"), "{text}");
+        // The conversational wait phrase replaces the raw state label, but
+        // never the approval wording.
+        assert!(text.contains("Thinking it over"), "{text}");
+        assert!(!text.contains("Awaiting your approval"), "{text}");
     }
 
     fn last_run(stop: AgentStopReason, observations: Vec<String>, tools: usize) -> LastAgentRun {

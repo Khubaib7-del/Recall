@@ -203,6 +203,77 @@ pub fn agent_activity_label(state: crate::agent::AgentState) -> &'static str {
 /// A waiting period with no new engine event for this long is called out.
 pub const DELAY_NOTICE_MS: u64 = 10_000;
 
+/// How long one conversational phrase stays before the next one in the same
+/// phase. Rotation never crosses a phase boundary.
+const PHRASE_ROTATE_MS: u64 = 4_000;
+
+/// Short conversational wording for the current engine state. Every phrase is
+/// backed by the state it describes: a tool name only appears once the engine
+/// reported that tool, and approval or silence never animates as if work were
+/// happening. Reduced motion keeps the first phrase.
+fn conversational_label(state: &AppState, base: &str) -> String {
+    use crate::agent::AgentState;
+    let Some(agent) = state.agent_state else {
+        return base.to_string();
+    };
+    let rotate = |variants: &[&'static str]| -> String {
+        if state.reduced_motion || variants.len() == 1 {
+            return variants[0].to_string();
+        }
+        variants[((state.elapsed_ms / PHRASE_ROTATE_MS) as usize) % variants.len()].to_string()
+    };
+    match agent {
+        AgentState::WaitingForProvider | AgentState::ReceivingDecision => {
+            match state.agent_tool_stream.as_ref() {
+                // A tool call is being generated: say which one, once known.
+                Some(stream) => match stream.name.as_deref() {
+                    Some(crate::agent::decision::PROPOSE_EDIT_TOOL) => {
+                        rotate(&["Receiving a change"])
+                    }
+                    Some(crate::agent::decision::READ_TOOL) => rotate(&["Reading a file"]),
+                    Some(crate::agent::decision::SEARCH_TOOL) => rotate(&["Searching the source"]),
+                    Some(crate::agent::decision::LIST_TOOL) => rotate(&["Surveying the files"]),
+                    Some(crate::agent::decision::FIND_SYMBOLS_TOOL) => {
+                        rotate(&["Following the threads"])
+                    }
+                    Some(crate::agent::decision::INSPECT_SYMBOL_TOOL) => {
+                        rotate(&["Inspecting an implementation"])
+                    }
+                    Some(crate::agent::decision::FIND_REUSABLE_TOOL) => {
+                        rotate(&["Looking for existing code"])
+                    }
+                    Some(crate::agent::decision::CLARIFY_TOOL) => rotate(&["Preparing a question"]),
+                    Some(_) => rotate(&["Receiving a tool request"]),
+                    None => rotate(&["Receiving a tool request"]),
+                },
+                None => rotate(&["Thinking it over", "Connecting the dots"]),
+            }
+        }
+        AgentState::ExecutingTool => match state.agent_tool_label.as_deref() {
+            Some(label) if label.starts_with("inspecting existing implementation") => rotate(&[
+                "Inspecting existing implementations",
+                "Following the threads",
+            ]),
+            Some(label) if label.starts_with("looking for reusable") => {
+                rotate(&["Looking for what already exists"])
+            }
+            Some(label) if label.starts_with("searching the graph") => {
+                rotate(&["Following the threads"])
+            }
+            Some(label) if label.starts_with("searching") => rotate(&["Searching the project"]),
+            Some(label) if label.starts_with("listing") => rotate(&["Surveying the project"]),
+            Some(label) if label.starts_with("reading") => rotate(&["Reading the relevant code"]),
+            Some(label) if label.starts_with("edit") => rotate(&["Drafting a change"]),
+            _ => rotate(&["Working on it"]),
+        },
+        AgentState::ReceivingObservation => rotate(&["Checking the details"]),
+        AgentState::GeneratingAnswer => rotate(&["Putting it together"]),
+        AgentState::Verifying => rotate(&["Checking the details"]),
+        AgentState::ApplyingChanges => rotate(&["Applying verified changes"]),
+        _ => base.to_string(),
+    }
+}
+
 fn format_remaining(ms: u64) -> String {
     let seconds = ms.div_ceil(1000);
     if seconds >= 60 {
@@ -242,6 +313,13 @@ pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
             label = "Receiving answer";
         }
     }
+    // Conversational wording only within a known phase; approvals and
+    // completed states keep their exact labels.
+    let label = if active {
+        conversational_label(state, label)
+    } else {
+        label.to_string()
+    };
     // Travelling shimmer between brand colors; blue only in the text accent.
     // Reduced motion keeps the mark static and removes the waiting dots.
     let step = if state.reduced_motion {
@@ -294,41 +372,56 @@ pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
         Span::styled(format!(" ∞{dots} "), Style::default().fg(mark_color)),
         Span::styled(label, Style::default().fg(text_color)),
     ];
+    // Optional segments, most valuable first. On a narrow terminal they are
+    // dropped from the end of this list before the cancel affordance can be
+    // pushed off screen.
+    let mut optional: Vec<Span<'static>> = Vec::new();
     if let Some(progress) = &state.agent_progress {
         if active {
-            spans.push(muted(format!("  request {}", progress.request)));
+            optional.push(muted(format!("  request {}", progress.request)));
             if let Some(remaining) = progress.remaining_ms {
                 // The report is a snapshot: subtract the quiet time since it
                 // arrived so the remaining time never freezes.
                 let quiet = state.elapsed_ms.saturating_sub(state.agent_last_event_ms);
-                spans.push(muted(format!(
+                optional.push(muted(format!(
                     " · {} left",
                     format_remaining(remaining.saturating_sub(quiet))
                 )));
             }
             if !progress.detail.is_empty() {
-                spans.push(muted(format!(" · {}", progress.detail)));
+                optional.push(muted(format!(" · {}", progress.detail)));
             }
         }
     }
+    // Bounded, content-free: how much tool-argument payload arrived, never
+    // what it says.
+    if active {
+        if let Some(stream) = &state.agent_tool_stream {
+            if stream.argument_bytes > 0 {
+                optional.push(muted(format!(
+                    " · {} B of tool arguments",
+                    stream.argument_bytes
+                )));
+            }
+        }
+    }
+    // Lowest value is dropped first; only segments that fit are kept.
     if let Some(elapsed) = elapsed {
         spans.push(muted(elapsed));
     }
+    let mut tail: Vec<Span<'static>> = Vec::new();
     if active {
         let quiet = state.elapsed_ms.saturating_sub(state.agent_last_event_ms);
         if quiet >= DELAY_NOTICE_MS {
-            spans.push(Span::styled(
-                format!(
-                    " · delay: nothing new for {}s - the provider may be slow or stalled",
-                    quiet / 1000
-                ),
+            tail.push(Span::styled(
+                format!(" · quiet {}s - provider slow", quiet / 1000),
                 Style::default().fg(theme.rose),
             ));
         }
-        spans.push(muted(String::from(" · Esc cancels")));
+        tail.push(muted(String::from(" · Esc cancels")));
     }
     if let ChatPhase::Failed { message, .. } = &state.chat_phase {
-        spans.push(Span::styled(
+        tail.push(Span::styled(
             format!("  {message}"),
             Style::default().fg(theme.rose),
         ));
@@ -364,11 +457,28 @@ pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
         })
     };
     if let Some(usage_text) = usage_text {
-        spans.push(Span::styled(
+        tail.push(Span::styled(
             format!("  · tokens {usage_text}"),
             Style::default().fg(theme.muted),
         ));
     }
+    let width_of = |span: &Span<'_>| {
+        use unicode_width::UnicodeWidthStr;
+        UnicodeWidthStr::width(span.content.as_ref())
+    };
+    // Keep the required parts (mark, label, elapsed, cancel) on screen: drop
+    // optional segments from the least valuable end until they fit.
+    let required: usize = spans.iter().chain(&tail).map(width_of).sum();
+    let budget = state.width as usize;
+    let mut kept = optional.len();
+    while kept > 0 && required + optional[..kept].iter().map(width_of).sum::<usize>() > budget {
+        kept -= 1;
+    }
+    if kept < optional.len() {
+        optional.truncate(kept);
+    }
+    spans.extend(optional);
+    spans.extend(tail);
     Some(Line::from(spans))
 }
 
@@ -1179,9 +1289,128 @@ mod tests {
         });
         state.elapsed_ms = 15_000;
         let text = line_text(&state);
-        assert!(text.contains("delay: nothing new for 15s"), "{text}");
+        assert!(text.contains("quiet 15s"), "{text}");
         // The deadline snapshot ages with the quiet time: 60s - 15s.
         assert!(text.contains("45s left"), "{text}");
+    }
+
+    #[test]
+    fn conversational_phrases_rotate_only_within_a_known_phase() {
+        let mut state = chat_state();
+        state.reduced_motion = false;
+        state.chat_phase = ChatPhase::Waiting {
+            request_id: 1,
+            started_ms: 0,
+        };
+        state.agent_active = Some(1);
+        state.agent_state = Some(crate::agent::AgentState::WaitingForProvider);
+        state.elapsed_ms = 0;
+        assert!(line_text(&state).contains("Thinking it over"));
+        state.elapsed_ms = PHRASE_ROTATE_MS;
+        assert!(line_text(&state).contains("Connecting the dots"));
+        // Reduced motion keeps the first phrase.
+        state.reduced_motion = true;
+        assert!(line_text(&state).contains("Thinking it over")); // An approval is its own exact state, never a work phrase.
+        state.agent_state = Some(crate::agent::AgentState::AwaitingAuthorization);
+        let text = line_text(&state);
+        assert!(text.contains("Awaiting your approval"), "{text}");
+        assert!(!text.contains("Thinking it over"), "{text}");
+    }
+
+    #[test]
+    fn tool_fragments_show_a_content_free_receiving_state() {
+        let mut state = chat_state();
+        state.chat_phase = ChatPhase::Waiting {
+            request_id: 1,
+            started_ms: 0,
+        };
+        state.agent_active = Some(1);
+        state.agent_state = Some(crate::agent::AgentState::WaitingForProvider);
+        state.agent_tool_stream = Some(crate::tui::app::ToolStreamProgress {
+            index: 0,
+            name: None,
+            argument_bytes: 1024,
+        });
+        let text = line_text(&state);
+        assert!(text.contains("Receiving a tool request"), "{text}");
+        assert!(text.contains("1024 B of tool arguments"), "{text}");
+        // A known tool gets its own honest verb.
+        state.agent_tool_stream = Some(crate::tui::app::ToolStreamProgress {
+            index: 0,
+            name: Some(String::from(crate::agent::decision::READ_TOOL)),
+            argument_bytes: 2048,
+        });
+        assert!(line_text(&state).contains("Reading a file"));
+        // An identified edit proposal is "Receiving a change".
+        state.agent_tool_stream = Some(crate::tui::app::ToolStreamProgress {
+            index: 0,
+            name: Some(String::from(crate::agent::decision::PROPOSE_EDIT_TOOL)),
+            argument_bytes: 4096,
+        });
+        assert!(line_text(&state).contains("Receiving a change"));
+    }
+
+    #[test]
+    fn an_executing_atlas_tool_says_it_is_inspecting_implementations() {
+        let mut state = chat_state();
+        state.chat_phase = ChatPhase::Waiting {
+            request_id: 1,
+            started_ms: 0,
+        };
+        state.agent_active = Some(1);
+        state.agent_state = Some(crate::agent::AgentState::ExecutingTool);
+        state.agent_tool_label = Some(String::from(
+            "inspecting existing implementation crate::app::total",
+        ));
+        let text = line_text(&state);
+        assert!(
+            text.contains("Inspecting existing implementations"),
+            "{text}"
+        );
+        // A plain read never claims Atlas work.
+        state.agent_tool_label = Some(String::from("reading src/lib.rs"));
+        let text = line_text(&state);
+        assert!(text.contains("Reading the relevant code"), "{text}");
+        assert!(
+            !text.contains("Inspecting existing implementations"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_activity_row_fits_sixty_one_columns_with_cancel() {
+        let mut state = chat_state();
+        state.width = 61;
+        state.height = 19;
+        state.chat_phase = ChatPhase::Waiting {
+            request_id: 1,
+            started_ms: 0,
+        };
+        state.agent_active = Some(1);
+        state.agent_state = Some(crate::agent::AgentState::WaitingForProvider);
+        state.agent_progress = Some(crate::agent::ProgressUpdate {
+            request: 1,
+            remaining_ms: Some(120_000),
+            detail: String::from("request 1 sent"),
+        });
+        state.elapsed_ms = 5_000;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(61, 19)).expect("terminal");
+        terminal
+            .draw(|frame| {
+                let line = activity_line(&state, &Theme::graphite()).expect("activity");
+                frame.render_widget(line, frame.area());
+            })
+            .expect("draw");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Esc cancels"), "{text}");
+        assert!(text.contains("Thinking it over"), "{text}");
     }
 
     #[test]

@@ -365,6 +365,10 @@ impl AsyncSubqTransport {
             }
             Opened::Sse(mut sse) => {
                 let mut saw_done = false;
+                // Coalesced content-free progress per tool-call index:
+                // (whether the name was reported, last reported byte count).
+                let mut reported: std::collections::BTreeMap<usize, (bool, usize)> =
+                    std::collections::BTreeMap::new();
                 loop {
                     match sse.next(&mut cancel).await? {
                         None => break,
@@ -384,7 +388,27 @@ impl AsyncSubqTransport {
                             id,
                             name,
                             arguments,
-                        }) => accumulator.push(index, id, name, &arguments),
+                        }) => {
+                            accumulator.push(index, id, name, &arguments);
+                            let (name, argument_bytes) = accumulator.progress(index);
+                            let entry = reported.entry(index).or_insert((false, 0));
+                            let name_is_new = name.is_some() && !entry.0;
+                            let grew_enough = argument_bytes >= entry.1 + TOOL_DELTA_STEP_BYTES;
+                            if name_is_new || grew_enough {
+                                entry.0 |= name.is_some();
+                                entry.1 = argument_bytes;
+                                send_agent_event(
+                                    events,
+                                    AgentEvent::ToolDelta {
+                                        index,
+                                        name: name.map(str::to_string),
+                                        argument_bytes,
+                                    },
+                                    &mut cancel,
+                                )
+                                .await?;
+                            }
+                        }
                         Some(SseEvent::Ignore) => {}
                     }
                 }
@@ -515,6 +539,10 @@ pub struct ToolCallAccumulator {
     calls: std::collections::BTreeMap<usize, PartialToolCall>,
 }
 
+/// Minimum growth of accumulated argument bytes between two content-free
+/// progress events, so a long tool call cannot flood the event queue.
+pub const TOOL_DELTA_STEP_BYTES: usize = 512;
+
 #[derive(Debug, Default)]
 struct PartialToolCall {
     id: String,
@@ -538,6 +566,18 @@ impl ToolCallAccumulator {
             call.name.push_str(&name);
         }
         call.arguments.push_str(arguments);
+    }
+
+    /// Content-free progress for one index: the tool name once it is known
+    /// and how many argument bytes have accumulated. Never the arguments.
+    pub fn progress(&self, index: usize) -> (Option<&str>, usize) {
+        match self.calls.get(&index) {
+            Some(call) => (
+                (!call.name.is_empty()).then_some(call.name.as_str()),
+                call.arguments.len(),
+            ),
+            None => (None, 0),
+        }
     }
 
     /// Complete calls in index order. Missing identity is an incomplete

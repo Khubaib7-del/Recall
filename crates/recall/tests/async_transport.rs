@@ -708,6 +708,92 @@ fn agent_stream_over_http_accumulates_tool_call_fragments() {
 }
 
 #[test]
+fn tool_call_fragments_produce_bounded_content_free_progress() {
+    let fragment_payload = "x".repeat(64);
+    let server = Server::start({
+        let fragment_payload = fragment_payload.clone();
+        move |mut stream, _events| {
+            read_request_text(&mut stream);
+            write(&mut stream, HEADERS);
+            write(
+                &mut stream,
+                &chunk(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"read_project_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+                ),
+            );
+            // Forty small fragments of private argument text.
+            for _ in 0..40 {
+                write(
+                    &mut stream,
+                    &chunk(&format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":\"{fragment_payload}\"}}}}]}}}}]}}\n\n"
+                    )),
+                );
+            }
+            write(
+                &mut stream,
+                &chunk(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                ),
+            );
+            write(&mut stream, &done_frame());
+        }
+    });
+    let transport = SubqAgentTransport::new(
+        AsyncSubqTransport::with_endpoint(&server.url(), TimeoutPolicy::test()),
+        String::from(KEY),
+    );
+    let (mut events_tx, mut events_rx) = async_mpsc::channel::<AgentEvent>(64);
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let reply = {
+        let request = agent_request();
+        let future = transport.complete(&request, cancel_rx, &mut events_tx);
+        future.await_result()
+    }
+    .expect("agent reply");
+    // The complete call is still validated and returned as a whole.
+    assert_eq!(reply.tool_calls.len(), 1);
+    assert_eq!(reply.tool_calls[0].name, "read_project_file");
+    assert!(reply.tool_calls[0].arguments.contains(&fragment_payload));
+
+    let mut deltas = Vec::new();
+    while let Ok(event) = events_rx.try_recv() {
+        if let AgentEvent::ToolDelta {
+            index,
+            name,
+            argument_bytes,
+        } = event
+        {
+            deltas.push((index, name, argument_bytes));
+        }
+    }
+    assert!(!deltas.is_empty(), "fragments are reported as activity");
+    assert!(
+        deltas.len() < 40,
+        "coalesced, not one event per fragment: {}",
+        deltas.len()
+    );
+    assert!(deltas.iter().all(|(index, _, _)| *index == 0));
+    assert_eq!(
+        deltas[0].1.as_deref(),
+        Some("read_project_file"),
+        "the tool name is reported once it is known"
+    );
+    // Monotonically growing byte counts - counts only, never content.
+    let mut last = 0;
+    for (_, _, bytes) in &deltas {
+        assert!(*bytes > last, "progress is monotonic: {deltas:?}");
+        last = *bytes;
+    }
+    assert!(
+        last <= reply.tool_calls[0].arguments.len()
+            && reply.tool_calls[0].arguments.len() - last
+                < recall::async_transport::TOOL_DELTA_STEP_BYTES,
+        "the last report trails the complete argument length by less than one step: {last}"
+    );
+}
+
+#[test]
 fn agent_plain_json_reply_is_normalized() {
     let server = Server::start(|mut stream, _events| {
         read_request(&mut stream);

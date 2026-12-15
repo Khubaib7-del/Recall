@@ -623,6 +623,15 @@ pub enum AgentEvent {
     },
     /// Streamed assistant text for the current turn.
     AnswerDelta(String),
+    /// A nonempty streamed tool-call fragment arrived. Content-free by
+    /// construction: it carries the call's index, the tool name once it is
+    /// known and the accumulated argument byte count - never the arguments,
+    /// partial code or any other payload text.
+    ToolDelta {
+        index: usize,
+        name: Option<String>,
+        argument_bytes: usize,
+    },
     /// The run needs the user's consent before sending project content.
     ApprovalNeeded {
         request: Box<ApprovalRequest>,
