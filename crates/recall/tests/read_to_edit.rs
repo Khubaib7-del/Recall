@@ -1921,3 +1921,78 @@ async fn an_applied_edit_leaves_a_checkpoint_that_recovers_without_repeating_the
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(store_root.parent().unwrap()).ok();
 }
+
+#[tokio::test]
+async fn unavailable_checkpoint_storage_blocks_the_write_instead_of_allowing_it() {
+    // Independent QA of PR #34: a regular file at the checkpoint directory
+    // made the store unopenable, and the write still happened.
+    let dir = unique_dir("checkpoint-unavailable");
+    std::fs::write(dir.join("src/data.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
+    let store_root = unique_dir("checkpoint-store-unavailable").join("checkpoints");
+    std::fs::write(&store_root, "unavailable").unwrap();
+    let transport = ObservationProvider::new(
+        ProviderProfile::subq_savant_1_4(),
+        vec![
+            Turn::Read(read_call("src/data.rs")),
+            Turn::Edit {
+                contents: vec![(
+                    String::from("src/data.rs"),
+                    String::from("pub fn value() -> u8 { 2 }\n"),
+                )],
+                verification: Vec::new(),
+                any_digest: false,
+            },
+            Turn::Answer(String::from("Updated.")),
+        ],
+    );
+    let setup = RunSetup::unverified(
+        vec![vec![PatchDecision::Apply]],
+        vec![vec![PatchDecision::Apply]],
+    )
+    .with_checkpoints(store_root.clone());
+    let (outcome, _events) = drive(&dir, &transport, setup, None).await;
+    // The exact original bytes are untouched: no unrecorded write.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/data.rs")).unwrap(),
+        "pub fn value() -> u8 { 1 }\n"
+    );
+    assert_eq!(outcome.task, recall::agent::TaskOutcome::Blocked);
+    assert!(!outcome.task.is_success());
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(store_root.parent().unwrap()).ok();
+}
+
+#[tokio::test]
+async fn history_off_still_writes_without_a_checkpoint() {
+    // The explicit history-off control: no checkpoint dir, the write works,
+    // and no checkpoint appears anywhere.
+    let dir = unique_dir("checkpoint-history-off");
+    std::fs::write(dir.join("src/data.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
+    let transport = ObservationProvider::new(
+        ProviderProfile::subq_savant_1_4(),
+        vec![
+            Turn::Read(read_call("src/data.rs")),
+            Turn::Edit {
+                contents: vec![(
+                    String::from("src/data.rs"),
+                    String::from("pub fn value() -> u8 { 2 }\n"),
+                )],
+                verification: Vec::new(),
+                any_digest: false,
+            },
+            Turn::Answer(String::from("Updated.")),
+        ],
+    );
+    let setup = RunSetup::unverified(
+        vec![vec![PatchDecision::Apply]],
+        vec![vec![PatchDecision::Apply]],
+    );
+    assert_eq!(setup.checkpoint_dir, None);
+    let (outcome, _events) = drive(&dir, &transport, setup, None).await;
+    assert_eq!(outcome.task, recall::agent::TaskOutcome::Completed);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/data.rs")).unwrap(),
+        "pub fn value() -> u8 { 2 }\n"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

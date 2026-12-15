@@ -1612,18 +1612,38 @@ pub async fn run_agent<T: AgentTransport>(
 /// How one application attempt ended.
 enum ApplyStep {
     Report(Box<edit::ApplyReport>),
+    /// Cancelled and the engine confirmed the rollback.
     Cancelled,
+    /// The deadline was reached and the engine confirmed the rollback.
     Deadline,
+    /// The write was interrupted and its real outcome is not established.
+    /// Nothing terminal may be recorded for it.
+    Uncertain,
+}
+
+/// Why checkpointing is or is not available for one proposal.
+enum CheckpointStorage {
+    /// History is off: the owner explicitly asked for nothing on disk.
+    Disabled,
+    /// The store is open; durable intent can be persisted.
+    Ready(crate::checkpoint::CheckpointStore),
+    /// Storage was requested but could not be initialized. This is a failure,
+    /// never the same thing as an intentional history-off session.
+    Failed(String),
 }
 
 /// Durable checkpointing for one edit proposal.
 ///
 /// Recording a proposal or verification is best-effort (nothing is written
 /// yet); recording the start of a write is not: if the intent cannot be
-/// persisted, the write does not happen.
+/// persisted, the write does not happen. A failure after the write is kept and
+/// reported - the record stays `Applying`, so recovery treats it as uncertain
+/// instead of assuming it never happened.
 struct CheckpointLog {
-    store: Option<crate::checkpoint::CheckpointStore>,
+    storage: CheckpointStorage,
     run_id: String,
+    /// The first persistence error, so a later required write fails closed.
+    error: std::cell::RefCell<Option<String>>,
 }
 
 impl CheckpointLog {
@@ -1632,31 +1652,88 @@ impl CheckpointLog {
         run_id: &str,
         proposal: &edit::EditProposal,
     ) -> Self {
-        let store = dir.and_then(|dir| crate::checkpoint::CheckpointStore::open(dir).ok());
+        let storage = match dir {
+            None => CheckpointStorage::Disabled,
+            Some(dir) => match crate::checkpoint::CheckpointStore::open(dir) {
+                Ok(store) => CheckpointStorage::Ready(store),
+                Err(error) => CheckpointStorage::Failed(error),
+            },
+        };
         Self {
-            store,
+            storage,
             run_id: format!("{run_id}-{}", proposal.proposal_id),
+            error: std::cell::RefCell::new(None),
         }
     }
 
-    fn begin(&self, workspace_id: &str, proposal: &edit::EditProposal, selection: &[usize]) {
-        let Some(store) = &self.store else { return };
-        if store.load_latest(&self.run_id).ok().flatten().is_some() {
-            return;
+    fn record(
+        &self,
+        result: Result<Option<crate::checkpoint::Checkpoint>, String>,
+    ) -> Result<(), String> {
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let mut slot = self.error.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(error.clone());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The store when one is usable, or the reason it is not.
+    fn store(&self) -> Result<Option<&crate::checkpoint::CheckpointStore>, String> {
+        match &self.storage {
+            CheckpointStorage::Disabled => Ok(None),
+            CheckpointStorage::Ready(store) => {
+                if let Some(error) = self.error.borrow().as_ref() {
+                    return Err(format!("checkpoint persistence failed earlier: {error}"));
+                }
+                Ok(Some(store))
+            }
+            CheckpointStorage::Failed(error) => {
+                Err(format!("checkpoint storage is unavailable ({error})"))
+            }
+        }
+    }
+
+    fn begin(
+        &self,
+        workspace_id: &str,
+        proposal: &edit::EditProposal,
+        selection: &[usize],
+    ) -> Result<(), String> {
+        let Some(store) = self.store()? else {
+            return Ok(());
+        };
+        let latest = match store.load_latest(&self.run_id) {
+            Ok(latest) => latest,
+            Err(error) => return self.record(Err(error)),
+        };
+        if latest.is_some() {
+            return Ok(());
         }
         let patches = checkpoint_patches(proposal, selection);
-        let _ = store.begin(crate::checkpoint::CheckpointStart {
+        self.record(store.begin(crate::checkpoint::CheckpointStart {
             run_id: self.run_id.clone(),
             workspace_id: workspace_id.to_string(),
             workspace_digest: checkpoint_inputs_digest(workspace_id, proposal),
             proposal_id: proposal.proposal_id.clone(),
             candidate_digest: proposal.binding(),
             patches,
-        });
+        }))
     }
 
-    fn verified(&self, report: &VerificationReport) {
-        let Some(store) = &self.store else { return };
+    fn verified(&self, report: &VerificationReport) -> Result<(), String> {
+        let Some(store) = self.store()? else {
+            return Ok(());
+        };
+        if store.load_latest(&self.run_id).ok().flatten().is_none() {
+            // Nothing was recorded to advance; the write path fails closed
+            // separately if storage is still broken.
+            return Ok(());
+        }
         let evidence = report.evidence.as_ref();
         let snapshot_digest = crate::sha256::sha256_hex(
             evidence
@@ -1676,14 +1753,14 @@ impl CheckpointLog {
                 .unwrap_or_default()
                 .as_bytes(),
         );
-        let _ = store.transition(
+        self.record(store.transition(
             &self.run_id,
             crate::checkpoint::CheckpointChange::Verified {
                 snapshot_digest,
                 evidence_digest,
                 approval_digest: None,
             },
-        );
+        ))
     }
 
     /// Persist the write intent. Failure is returned: no durable intent, no
@@ -1695,32 +1772,32 @@ impl CheckpointLog {
         proposal: &edit::EditProposal,
         selection: &[usize],
     ) -> Result<(), String> {
-        let Some(store) = &self.store else {
+        let Some(store) = self.store()? else {
             return Ok(());
         };
         if store.load_latest(&self.run_id).ok().flatten().is_none() {
-            self.begin(&proposal.workspace_id, proposal, selection);
+            self.begin(&proposal.workspace_id, proposal, selection)?;
         }
         // Bind the approval before the write starts.
-        store.transition(
+        self.record(store.transition(
             &self.run_id,
             crate::checkpoint::CheckpointChange::Approved {
                 approval_digest: approval_digest.to_string(),
             },
-        )?;
-        store
-            .transition(
-                &self.run_id,
-                crate::checkpoint::CheckpointChange::Applying {
-                    operation_id: operation_id.to_string(),
-                    patches: checkpoint_patches(proposal, selection),
-                },
-            )
-            .map(|_| ())
+        ))?;
+        self.record(store.transition(
+            &self.run_id,
+            crate::checkpoint::CheckpointChange::Applying {
+                operation_id: operation_id.to_string(),
+                patches: checkpoint_patches(proposal, selection),
+            },
+        ))
     }
 
-    fn applied(&self, report: &edit::ApplyReport) {
-        let Some(store) = &self.store else { return };
+    fn applied(&self, report: &edit::ApplyReport) -> Result<(), String> {
+        let Some(store) = self.store()? else {
+            return Ok(());
+        };
         let receipts = report
             .applied
             .iter()
@@ -1729,27 +1806,29 @@ impl CheckpointLog {
                 new_digest: patch.digest.clone(),
             })
             .collect();
-        let _ = store.transition(
+        self.record(store.transition(
             &self.run_id,
             crate::checkpoint::CheckpointChange::Applied { receipts },
-        );
+        ))
     }
 
-    fn cancelled(&self) {
-        if let Some(store) = &self.store {
-            let _ = store.transition(&self.run_id, crate::checkpoint::CheckpointChange::Cancelled);
-        }
+    fn cancelled(&self) -> Result<(), String> {
+        let Some(store) = self.store()? else {
+            return Ok(());
+        };
+        self.record(store.transition(&self.run_id, crate::checkpoint::CheckpointChange::Cancelled))
     }
 
-    fn failed(&self, detail: &str) {
-        if let Some(store) = &self.store {
-            let _ = store.transition(
-                &self.run_id,
-                crate::checkpoint::CheckpointChange::Failed {
-                    detail: detail.to_string(),
-                },
-            );
-        }
+    fn failed(&self, detail: &str) -> Result<(), String> {
+        let Some(store) = self.store()? else {
+            return Ok(());
+        };
+        self.record(store.transition(
+            &self.run_id,
+            crate::checkpoint::CheckpointChange::Failed {
+                detail: detail.to_string(),
+            },
+        ))
     }
 }
 
@@ -1800,7 +1879,7 @@ async fn apply_approved(
     let scope_for_apply = Arc::clone(scope);
     let proposal_for_apply = proposal.clone();
     let answer_for_apply = answer.clone();
-    let applying = tokio::task::spawn_blocking(move || {
+    let mut applying = tokio::task::spawn_blocking(move || {
         edit::apply(
             &scope_for_apply,
             &proposal_for_apply,
@@ -1809,23 +1888,60 @@ async fn apply_approved(
         )
     });
     let mut cancel_apply = cancel.clone();
-    tokio::select! {
+    let interrupted = tokio::select! {
         biased;
         _ = cancel_apply.changed() => {
             apply_token.cancel();
-            ApplyStep::Cancelled
+            Some(Interrupt::Cancelled)
         }
         _ = until_deadline(deadline) => {
             apply_token.cancel();
+            Some(Interrupt::Deadline)
+        }
+        result = &mut applying => return report_step(result, proposal),
+    };
+    // A cancelled blocking write is not assumed to be rolled back: it still
+    // owns real files. Wait for the engine to observe the token and roll back,
+    // bounded, so the caller records the truth instead of a guess.
+    let Ok(result) = tokio::time::timeout(std::time::Duration::from_secs(5), applying).await else {
+        return ApplyStep::Uncertain;
+    };
+    match (interrupted, report_step(result, proposal)) {
+        // The write won the race and finished: that is the real outcome.
+        (_, ApplyStep::Report(report)) if report.is_success() => ApplyStep::Report(report),
+        (Some(Interrupt::Cancelled), ApplyStep::Report(report))
+            if report.cancelled && report.rollback_failed.is_empty() =>
+        {
+            ApplyStep::Cancelled
+        }
+        (Some(Interrupt::Deadline), ApplyStep::Report(report))
+            if report.cancelled && report.rollback_failed.is_empty() =>
+        {
             ApplyStep::Deadline
         }
-        result = applying => match result {
-            Ok(report) => ApplyStep::Report(Box::new(report)),
-            Err(error) => ApplyStep::Report(Box::new(edit::ApplyReport::failed(
-                proposal.proposal_id.clone(),
-                ToolFailure::Io { path: None, message: format!("apply task failed: {error}") },
-            ))),
-        },
+        _ => ApplyStep::Uncertain,
+    }
+}
+
+/// Which interruption ended the wait.
+enum Interrupt {
+    Cancelled,
+    Deadline,
+}
+
+fn report_step(
+    result: Result<edit::ApplyReport, tokio::task::JoinError>,
+    proposal: &edit::EditProposal,
+) -> ApplyStep {
+    match result {
+        Ok(report) => ApplyStep::Report(Box::new(report)),
+        Err(error) => ApplyStep::Report(Box::new(edit::ApplyReport::failed(
+            proposal.proposal_id.clone(),
+            ToolFailure::Io {
+                path: None,
+                message: format!("apply task failed: {error}"),
+            },
+        ))),
     }
 }
 
@@ -2285,7 +2401,10 @@ async fn handle_edit_candidate(
     // process dies during review, verification or application, recovery can
     // say exactly what survived and what must not be repeated.
     let checkpoint = CheckpointLog::for_proposal(checkpoint_dir, run_id, &proposal);
-    checkpoint.begin(
+    // Best-effort here: nothing is written yet, and the write path re-checks
+    // storage before applying. A storage failure is never mistaken for an
+    // intentional history-off session.
+    let _ = checkpoint.begin(
         scope.workspace_id(),
         &proposal,
         &(0..proposal.patch_count()).collect::<Vec<_>>(),
@@ -2356,7 +2475,7 @@ async fn handle_edit_candidate(
     )
     .await;
     *last_verification = Some(report.outcome);
-    checkpoint.verified(&report);
+    let _ = checkpoint.verified(&report);
     // Owner time spent approving stages is not active work.
     if let Some(evidence) = report.evidence.as_ref() {
         let waited = std::time::Duration::from_millis(evidence.approval_ms);
@@ -2478,7 +2597,7 @@ async fn handle_edit_candidate(
             )
             .await;
             *last_verification = Some(report.outcome);
-            checkpoint.verified(&report);
+            let _ = checkpoint.verified(&report);
             if *cancel.borrow() || report.outcome == VerificationOutcome::Cancelled {
                 return EditStep::Stop(AgentStopReason::Cancelled);
             }
@@ -2572,13 +2691,31 @@ async fn handle_edit_candidate(
                 )),
             };
         }
+        // The outcome of persisting the write's completion, reported honestly
+        // instead of dropped.
+        let mut checkpoint_warning: Option<String> = None;
         match apply_approved(scope, &proposal, &apply_answer, cancel, *deadline).await {
             ApplyStep::Report(apply_report) => {
                 let apply_report = *apply_report;
                 if apply_report.is_success() {
-                    checkpoint.applied(&apply_report);
+                    if let Err(error) = checkpoint.applied(&apply_report) {
+                        // The write happened but its receipt did not. The
+                        // record stays Applying, so a later recovery shows it
+                        // as uncertain and never repeats it.
+                        checkpoint_warning = Some(format!(
+                            "the changes were applied, but the completion receipt could not be saved ({error}); a later recovery will show the write as needing reconciliation"
+                        ));
+                    }
+                } else if apply_report.cancelled {
+                    if apply_report.rollback_failed.is_empty() {
+                        let _ = checkpoint.cancelled();
+                    } else {
+                        checkpoint_warning = Some(String::from(
+                            "the write was cancelled but some patches could not be rolled back; recovery will show it as needing reconciliation",
+                        ));
+                    }
                 } else {
-                    checkpoint.failed(
+                    let _ = checkpoint.failed(
                         apply_report
                             .failure
                             .as_ref()
@@ -2595,13 +2732,19 @@ async fn handle_edit_candidate(
                 }
             }
             ApplyStep::Cancelled => {
-                checkpoint.cancelled();
+                let _ = checkpoint.cancelled();
                 return EditStep::Stop(AgentStopReason::Cancelled);
             }
             ApplyStep::Deadline => {
-                checkpoint.failed("the run deadline was reached during the write");
+                let _ = checkpoint.failed("the run deadline was reached during the write");
                 return EditStep::Stop(AgentStopReason::BudgetExhausted(String::from(
                     "run deadline reached",
+                )));
+            }
+            ApplyStep::Uncertain => {
+                // The write may still be running: record nothing terminal.
+                return EditStep::Stop(AgentStopReason::NoProgress(String::from(
+                    "the write was interrupted and its outcome is unknown; recovery will not repeat it",
                 )));
             }
         }
@@ -2609,7 +2752,7 @@ async fn handle_edit_candidate(
         // The repair cycle is over: later work (the closing answer) belongs
         // to the task, not to the repair budget.
         repair.end_cycle();
-        let note = if report.is_verified() {
+        let mut note = if report.is_verified() {
             format!("verified and applied ({})", report.outcome.label())
         } else {
             format!(
@@ -2617,6 +2760,9 @@ async fn handle_edit_candidate(
                 report.outcome.label()
             )
         };
+        if let Some(warning) = checkpoint_warning {
+            note.push_str(&format!("\n[checkpoint] {warning}"));
+        }
         return EditStep::Continue {
             outcome: Box::new(outcome),
             note: Some(note),
