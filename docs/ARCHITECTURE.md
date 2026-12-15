@@ -31,6 +31,8 @@ crates/recall/
   src/arms.rs           recent-history, retrieval (BM25 + symbols + renames) and full arms
   src/comparison.rs     three-arm scoring, tie detection, ablation and scorecard
   src/journal.rs        durable operation journal, recovery and evidence invalidation
+  src/checkpoint.rs     versioned, digest-chained recovery checkpoints (proposal,
+                        verification, write intent) with explicit recovery
   src/platform.rs       per-OS directories, workspace identity, support matrix
   src/project.rs        project workspace discovery, trust and exclusion policy
   src/process_runtime/  host-selected process execution: sanitized environment,
@@ -498,10 +500,15 @@ listed in a sidebar that is docked on wide terminals and an overlay drawer on
 narrow ones. `/new` runs one lifecycle transition that detaches the previous
 session; notifications are typed, dismissible and never enter the transcript or
 model context (ADR 0012). A bracketed paste is one draft insertion and never
-submits; deliberate multiline mode (Ctrl+E) makes Enter add a line and
-Alt+Enter send, so a paste split into key events cannot submit its first line.
-Approvals start unarmed and only honour shortcuts after explicit navigation
-(ADR 0024).
+submits. On Windows the composer starts in safe multiline mode, because a
+Win+V paste arrives there as characters plus Enter: Enter only adds a line,
+Ctrl+E toggles the single-line binding, and an explicit send (Ctrl+S,
+Ctrl+Enter, Alt+Enter or the visible Send button) submits. A pasted block is
+never executed as a slash command, and approvals start unarmed and only honour
+Enter or shortcuts after explicit navigation (ADR 0024, 0025). A truncated or
+empty closing turn is continued only within the run's bounds and never counted
+as a completed task, and a request to change code that produced only reads is
+reported as "no changes made" (ADR 0025).
 
 ## SubQ roles
 

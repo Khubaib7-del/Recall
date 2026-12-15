@@ -127,6 +127,10 @@ struct Worker {
     /// Shared across runs so a session execution approval outlives one run.
     execution_authority: crate::process_runtime::ExecutionAuthority,
     execution_gate: crate::process_runtime::ExecutionGate,
+    /// Root for recovery checkpoints; `None` in tests and history-off sessions.
+    checkpoint_root: Option<std::path::PathBuf>,
+    /// Mirrors the current history mode: checkpoints are conversation history.
+    checkpoints_enabled: bool,
 }
 
 impl Worker {
@@ -149,6 +153,8 @@ impl Worker {
             isolation: None,
             execution_authority: crate::process_runtime::ExecutionAuthority::new(),
             execution_gate: crate::process_runtime::ExecutionGate::new(1),
+            checkpoint_root: None,
+            checkpoints_enabled: true,
         }
     }
 
@@ -204,6 +210,84 @@ impl Worker {
                         usage: None,
                         elapsed_ms,
                     },
+                };
+                let _ = ui.send(event).await;
+            });
+    }
+
+    /// Read this workspace's durable checkpoints off the UI thread.
+    fn discover_recoveries(&mut self, workspace_id: String, workspace_root: std::path::PathBuf) {
+        let root = self
+            .checkpoint_root
+            .clone()
+            .filter(|_| self.checkpoints_enabled);
+        let ui = self.ui.clone();
+        self.runtime
+            .as_ref()
+            .expect("runtime lives until drop")
+            .spawn(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    let Some(root) = root else {
+                        return Err(String::from("history is off"));
+                    };
+                    let store = crate::checkpoint::CheckpointStore::open(&root)?;
+                    let runs = store.for_workspace(&workspace_id)?;
+                    Ok(runs
+                        .into_iter()
+                        .map(|(run, _record)| store.inspect(&run, &workspace_root, None))
+                        .collect())
+                })
+                .await;
+                let event = match result {
+                    Ok(Ok(entries)) => AppEvent::RecoveriesLoaded {
+                        entries,
+                        error: None,
+                    },
+                    Ok(Err(error)) => AppEvent::RecoveriesLoaded {
+                        entries: Vec::new(),
+                        error: Some(error),
+                    },
+                    Err(error) => AppEvent::RecoveriesLoaded {
+                        entries: Vec::new(),
+                        error: Some(format!("checkpoint scan failed: {error}")),
+                    },
+                };
+                let _ = ui.send(event).await;
+            });
+    }
+
+    /// Establish the truth of one interrupted write. Records only the
+    /// checkpoint; it never writes to the workspace.
+    fn reconcile_recovery(&mut self, run_id: String, workspace_root: std::path::PathBuf) {
+        let root = self
+            .checkpoint_root
+            .clone()
+            .filter(|_| self.checkpoints_enabled);
+        let ui = self.ui.clone();
+        self.runtime
+            .as_ref()
+            .expect("runtime lives until drop")
+            .spawn(async move {
+                let task = run_id.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let Some(root) = root else {
+                        return Err(String::from("history is off"));
+                    };
+                    let store = crate::checkpoint::CheckpointStore::open(&root)?;
+                    Ok(store.reconcile(&task, &workspace_root))
+                })
+                .await;
+                let event = match result {
+                    Ok(Ok(inspection)) => AppEvent::RecoveryUpdated(Box::new(inspection)),
+                    Ok(Err(error)) => AppEvent::RecoveryUpdated(Box::new(
+                        crate::checkpoint::RecoveryInspection::error(&run_id, error),
+                    )),
+                    Err(error) => AppEvent::RecoveryUpdated(Box::new(
+                        crate::checkpoint::RecoveryInspection::error(
+                            &run_id,
+                            format!("recovery failed: {error}"),
+                        ),
+                    )),
                 };
                 let _ = ui.send(event).await;
             });
@@ -406,6 +490,10 @@ impl Worker {
         self.isolation = Some((request_id, isolation_tx));
         let execution_authority = self.execution_authority.clone();
         let execution_gate = self.execution_gate.clone();
+        let checkpoint_dir = self
+            .checkpoint_root
+            .clone()
+            .filter(|_| self.checkpoints_enabled);
         let ui = self.ui.clone();
         let transport = SubqAgentTransport::new(self.transport.clone(), key);
         self.runtime
@@ -448,6 +536,7 @@ impl Worker {
                             })
                             .collect(),
                         limits: AgentLimits::defaults(),
+                        checkpoint_dir: checkpoint_dir.clone(),
                     };
                     (config, scope)
                 });
@@ -724,6 +813,14 @@ fn execute(
                 key,
             );
         }
+        Effect::DiscoverRecoveries {
+            workspace_id,
+            workspace_root,
+        } => worker.discover_recoveries(workspace_id, workspace_root),
+        Effect::ReconcileRecovery {
+            run_id,
+            workspace_root,
+        } => worker.reconcile_recovery(run_id, workspace_root),
         Effect::ResolveApproval {
             request_id,
             decision,
@@ -1094,6 +1191,9 @@ fn apply(
     clipboard: &mut dyn crate::tui::clipboard::Clipboard,
     store: &mut SessionStore,
 ) {
+    // Checkpoints are conversation history: nothing is persisted when the
+    // owner switched history off mid-session.
+    worker.checkpoints_enabled = state.history_mode == HistoryMode::Local;
     // A real provider outcome is what verifies or rejects a credential; the
     // header must never keep saying "unverified" after a successful reply.
     if let AppEvent::ChatFinished { outcome, .. } = &event {
@@ -1171,6 +1271,7 @@ pub fn run(theme: Theme, options: LaunchOptions) -> io::Result<()> {
     // Saved preferences, overridden by explicit environment values.
     let preferences = preferences::Preferences::resolve();
     let mut state = AppState::new(preferences.reduced_motion, size.width, size.height);
+    state.apply_terminal_defaults();
     state.history_mode = preferences.history;
     state.startup = preferences.startup;
     state.connection = connection_from(&auth);
@@ -1674,6 +1775,12 @@ mod tests {
             TimeoutPolicy::fast(),
         );
         let mut worker = Worker::new(transport, ui_sender);
+        // Recovery checkpoints live beside run records in the private data dir.
+        worker.checkpoint_root = Some(
+            crate::platform::PlatformPaths::resolve()
+                .runs_dir()
+                .join("checkpoints"),
+        );
         let (first_tx, first_rx) = watch::channel(false);
         worker.cancel = Some(first_tx);
         worker.cancel_active();

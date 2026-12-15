@@ -105,6 +105,7 @@ mod tests {
             ),
             selected: 0,
             scroll: 0,
+            armed: false,
         });
         state
     }

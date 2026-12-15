@@ -313,6 +313,7 @@ struct RunSetup {
     verification_gate: VerificationGate,
     isolation: IsolationGate,
     limits: AgentLimits,
+    checkpoint_dir: Option<PathBuf>,
 }
 
 impl RunSetup {
@@ -324,7 +325,13 @@ impl RunSetup {
             verification_gate: VerificationGate::Scripted(VecDeque::new()),
             isolation: IsolationGate::Denied,
             limits: AgentLimits::defaults(),
+            checkpoint_dir: None,
         }
+    }
+
+    fn with_checkpoints(mut self, dir: PathBuf) -> Self {
+        self.checkpoint_dir = Some(dir);
+        self
     }
 }
 
@@ -365,6 +372,7 @@ async fn drive<T: AgentTransport>(
         },
         history: Vec::<HistoryMessage>::new(),
         limits: setup.limits,
+        checkpoint_dir: setup.checkpoint_dir,
     };
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(300),
@@ -807,6 +815,7 @@ async fn calculator_acceptance_reads_repairs_verifies_and_applies() {
         },
         history: Vec::<HistoryMessage>::new(),
         limits: AgentLimits::defaults(),
+        checkpoint_dir: None,
     };
     let provider = std::sync::Arc::clone(&transport);
     let run = tokio::spawn(async move {
@@ -1057,6 +1066,7 @@ fn repair_setup(gate_answers: Vec<VerificationDecision>, max_revisions: usize) -
             },
             ..AgentLimits::defaults()
         },
+        checkpoint_dir: None,
     }
 }
 
@@ -1204,6 +1214,7 @@ async fn a_changed_final_selection_is_reverified_before_writing() {
         ),
         isolation: IsolationGate::Denied,
         limits: AgentLimits::defaults(),
+        checkpoint_dir: None,
     };
     let (outcome, events) = drive(&dir, &transport, setup, None).await;
     assert_eq!(outcome.stop, AgentStopReason::Completed);
@@ -1276,6 +1287,7 @@ async fn owner_review_time_does_not_consume_the_run_deadline() {
             deadline: Some(std::time::Duration::from_millis(250)),
             ..AgentLimits::defaults()
         },
+        checkpoint_dir: None,
     };
     let run = tokio::spawn(async move {
         run_agent(
@@ -1365,6 +1377,7 @@ async fn a_later_deadline_does_not_erase_an_owner_rejection() {
             deadline: Some(std::time::Duration::from_millis(400)),
             ..AgentLimits::defaults()
         },
+        checkpoint_dir: None,
     };
     let run = tokio::spawn(async move {
         run_agent(
@@ -1605,6 +1618,7 @@ async fn run_repair_budget_case_inner(
             repair,
             ..AgentLimits::defaults()
         },
+        checkpoint_dir: None,
     };
     let (outcome, events) = drive(&dir, &transport, setup, None).await;
     let written = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
@@ -1828,4 +1842,157 @@ async fn a_successful_revision_is_charged_for_every_launch() {
         2,
         "exactly the reserved launches ran"
     );
+}
+
+// ---- Recovery checkpoints (PR #34) ----
+
+#[tokio::test]
+async fn an_applied_edit_leaves_a_checkpoint_that_recovers_without_repeating_the_write() {
+    use recall::checkpoint::{CheckpointStore, Recovery, RecoveryExpectations};
+
+    let dir = unique_dir("checkpoint-apply");
+    std::fs::write(dir.join("src/data.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
+    let store_root = unique_dir("checkpoint-store").join("checkpoints");
+    let transport = ObservationProvider::new(
+        ProviderProfile::subq_savant_1_4(),
+        vec![
+            Turn::Read(read_call("src/data.rs")),
+            Turn::Edit {
+                contents: vec![(
+                    String::from("src/data.rs"),
+                    String::from("pub fn value() -> u8 { 2 }\n"),
+                )],
+                verification: Vec::new(),
+                any_digest: false,
+            },
+            Turn::Answer(String::from("Updated.")),
+        ],
+    );
+    let setup = RunSetup::unverified(
+        vec![vec![PatchDecision::Apply]],
+        vec![vec![PatchDecision::Apply]],
+    )
+    .with_checkpoints(store_root.clone());
+    let (outcome, _events) = drive(&dir, &transport, setup, None).await;
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/data.rs")).unwrap(),
+        "pub fn value() -> u8 { 2 }\n"
+    );
+
+    // A "restarted" process opens the same store. The completed write is
+    // reported from its receipts - the file is not written again.
+    let store = CheckpointStore::open(&store_root).unwrap();
+    let runs = store.runs().unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let workspace = scope_for(&dir).workspace_id().to_string();
+    // A changed workspace is irrelevant to a completed write: it is history.
+    let expectations = RecoveryExpectations::new(workspace, "changed-after-apply");
+    let first = store.recover(&runs[0], &expectations);
+    let second = store.recover(&runs[0], &expectations);
+    assert_eq!(first, second, "recovery twice returns the same fact");
+    match first {
+        Recovery::AlreadyApplied { receipts, .. } => {
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].path, "src/data.rs");
+        }
+        other => panic!("unexpected recovery: {other:?}"),
+    }
+    // Nothing secret and no provider payload reached the checkpoint files.
+    let mut stack = vec![store_root.clone()];
+    while let Some(path) = stack.pop() {
+        if path.is_dir() {
+            stack.extend(
+                std::fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        } else {
+            let text = std::fs::read_to_string(&path).unwrap();
+            for forbidden in ["sk-", "SUBQ_API_KEY", "system_prompt", "Authorization"] {
+                assert!(
+                    !text.contains(forbidden),
+                    "{forbidden} in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(store_root.parent().unwrap()).ok();
+}
+
+#[tokio::test]
+async fn unavailable_checkpoint_storage_blocks_the_write_instead_of_allowing_it() {
+    // Independent QA of PR #34: a regular file at the checkpoint directory
+    // made the store unopenable, and the write still happened.
+    let dir = unique_dir("checkpoint-unavailable");
+    std::fs::write(dir.join("src/data.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
+    let store_root = unique_dir("checkpoint-store-unavailable").join("checkpoints");
+    std::fs::write(&store_root, "unavailable").unwrap();
+    let transport = ObservationProvider::new(
+        ProviderProfile::subq_savant_1_4(),
+        vec![
+            Turn::Read(read_call("src/data.rs")),
+            Turn::Edit {
+                contents: vec![(
+                    String::from("src/data.rs"),
+                    String::from("pub fn value() -> u8 { 2 }\n"),
+                )],
+                verification: Vec::new(),
+                any_digest: false,
+            },
+            Turn::Answer(String::from("Updated.")),
+        ],
+    );
+    let setup = RunSetup::unverified(
+        vec![vec![PatchDecision::Apply]],
+        vec![vec![PatchDecision::Apply]],
+    )
+    .with_checkpoints(store_root.clone());
+    let (outcome, _events) = drive(&dir, &transport, setup, None).await;
+    // The exact original bytes are untouched: no unrecorded write.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/data.rs")).unwrap(),
+        "pub fn value() -> u8 { 1 }\n"
+    );
+    assert_eq!(outcome.task, recall::agent::TaskOutcome::Blocked);
+    assert!(!outcome.task.is_success());
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(store_root.parent().unwrap()).ok();
+}
+
+#[tokio::test]
+async fn history_off_still_writes_without_a_checkpoint() {
+    // The explicit history-off control: no checkpoint dir, the write works,
+    // and no checkpoint appears anywhere.
+    let dir = unique_dir("checkpoint-history-off");
+    std::fs::write(dir.join("src/data.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
+    let transport = ObservationProvider::new(
+        ProviderProfile::subq_savant_1_4(),
+        vec![
+            Turn::Read(read_call("src/data.rs")),
+            Turn::Edit {
+                contents: vec![(
+                    String::from("src/data.rs"),
+                    String::from("pub fn value() -> u8 { 2 }\n"),
+                )],
+                verification: Vec::new(),
+                any_digest: false,
+            },
+            Turn::Answer(String::from("Updated.")),
+        ],
+    );
+    let setup = RunSetup::unverified(
+        vec![vec![PatchDecision::Apply]],
+        vec![vec![PatchDecision::Apply]],
+    );
+    assert_eq!(setup.checkpoint_dir, None);
+    let (outcome, _events) = drive(&dir, &transport, setup, None).await;
+    assert_eq!(outcome.task, recall::agent::TaskOutcome::Completed);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/data.rs")).unwrap(),
+        "pub fn value() -> u8 { 2 }\n"
+    );
+    std::fs::remove_dir_all(&dir).ok();
 }

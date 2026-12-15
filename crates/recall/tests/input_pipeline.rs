@@ -828,3 +828,222 @@ fn editing_while_a_run_is_active_keeps_the_draft() {
         "nothing was submitted"
     );
 }
+
+// ---- Safe composition: split pastes, explicit send and spillover (PR #34) ----
+
+fn submission_count(effects: &[app::Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|effect| {
+            matches!(
+                effect,
+                app::Effect::SendChat { .. } | app::Effect::StartAgent { .. }
+            )
+        })
+        .count()
+}
+
+/// Feed text one character at a time, exactly as a terminal without bracketed
+/// paste delivers a Win+V paste, and collect every effect.
+fn feed_split(harness: &mut Harness, text: &str) -> Vec<app::Effect> {
+    let mut all = Vec::new();
+    for character in text.chars() {
+        let (_, effects) = harness.feed_effects(Event::Key(KeyEvent::new(
+            KeyCode::Char(character),
+            KeyModifiers::NONE,
+        )));
+        all.extend(effects);
+    }
+    all
+}
+
+fn feed_key(harness: &mut Harness, code: KeyCode, modifiers: KeyModifiers) -> Vec<app::Effect> {
+    harness
+        .feed_effects(Event::Key(KeyEvent::new(code, modifiers)))
+        .1
+}
+
+#[test]
+fn a_windows_style_split_paste_never_submits_in_safe_composition() {
+    let mut harness = Harness::chat(100, 30);
+    harness.state.multiline_draft = true;
+    let turns = harness.state.transcript.len();
+    let mut effects = feed_split(&mut harness, "first line");
+    effects.extend(feed_key(&mut harness, KeyCode::Enter, KeyModifiers::NONE));
+    effects.extend(feed_split(&mut harness, "second line\r\n"));
+    effects.extend(feed_key(&mut harness, KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        submission_count(&effects),
+        0,
+        "a split paste can never submit: {effects:?}"
+    );
+    assert_eq!(harness.state.transcript.len(), turns, "nothing was sent");
+    let draft = harness.state.composer.text();
+    assert!(draft.starts_with("first line"), "{draft:?}");
+    assert!(draft.contains("second line"), "{draft:?}");
+    assert!(
+        draft.ends_with('\n'),
+        "the trailing newline stays: {draft:?}"
+    );
+}
+
+#[test]
+fn a_bracketed_paste_with_a_trailing_newline_stays_a_draft() {
+    let mut harness = Harness::chat(100, 30);
+    harness.state.multiline_draft = true;
+    let (_, effects) = harness.feed_effects(Event::Paste(String::from("one\ntwo\n")));
+    assert_eq!(submission_count(&effects), 0);
+    assert_eq!(harness.state.composer.text(), "one\ntwo\n");
+    // Enter after the paste is a newline, not a submission.
+    let effects = feed_key(&mut harness, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(submission_count(&effects), 0);
+    assert_eq!(harness.state.composer.text(), "one\ntwo\n\n");
+}
+
+#[test]
+fn explicit_send_submits_exactly_once_in_either_mode() {
+    for multiline in [true, false] {
+        let mut harness = Harness::chat(100, 30);
+        harness.state.multiline_draft = multiline;
+        harness.feed(Event::Paste(String::from("do the thing")));
+        let effects = feed_key(&mut harness, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(submission_count(&effects), 1, "multiline={multiline}");
+        assert!(harness.state.composer.is_empty());
+        // A second send with an empty draft does nothing: no duplicate.
+        let effects = feed_key(&mut harness, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(submission_count(&effects), 0, "multiline={multiline}");
+    }
+    // Ctrl+Enter is the same explicit send where the terminal reports it.
+    let mut harness = Harness::chat(100, 30);
+    harness.state.multiline_draft = true;
+    harness.feed(Event::Paste(String::from("second way")));
+    let effects = feed_key(&mut harness, KeyCode::Enter, KeyModifiers::CONTROL);
+    assert_eq!(submission_count(&effects), 1);
+}
+
+#[test]
+fn a_pasted_slash_command_runs_only_on_an_explicit_send() {
+    let mut harness = Harness::chat(100, 30);
+    harness.state.multiline_draft = true;
+    harness.state.notice = None;
+    let mut effects = feed_split(&mut harness, "/status");
+    effects.extend(feed_key(&mut harness, KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        harness.state.composer.text(),
+        "/status\n",
+        "Enter is a newline"
+    );
+    assert!(
+        harness.state.notice.is_none(),
+        "a split paste must not run the command: {effects:?}"
+    );
+    // The deliberate explicit send runs it.
+    feed_key(&mut harness, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(
+        harness.state.notice.is_some(),
+        "the explicit send executed the command"
+    );
+}
+
+#[test]
+fn a_pasted_key_stream_cannot_decide_a_sharing_approval() {
+    use recall::agent::consent::{ApprovalDecision, ApprovalRequest};
+    use recall::tui::app::ApprovalPrompt;
+
+    let mut harness = Harness::chat(100, 30);
+    harness.state.approval = Some(ApprovalPrompt {
+        request_id: 4,
+        request: ApprovalRequest::new(
+            "recall",
+            "SubQ Savant 1.4",
+            "api.subq.ai",
+            "searching for \"SessionStore\"",
+        ),
+        selected: 0,
+        scroll: 0,
+        armed: false,
+    });
+    let mut effects = feed_split(&mut harness, "y");
+    effects.extend(feed_key(&mut harness, KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, app::Effect::ResolveApproval { .. })),
+        "an unarmed key stream cannot approve sharing: {effects:?}"
+    );
+    assert!(harness.state.approval.is_some());
+    // Explicit navigation arms the prompt; Enter then activates the focused
+    // choice, and the safe decline is reachable.
+    feed_key(&mut harness, KeyCode::Tab, KeyModifiers::NONE);
+    let effects = feed_key(&mut harness, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        app::Effect::ResolveApproval {
+            decision: ApprovalDecision::AllowSession,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn a_resize_during_a_paste_keeps_the_whole_draft() {
+    let mut harness = Harness::chat(100, 30);
+    harness.state.multiline_draft = true;
+    feed_split(&mut harness, "before");
+    harness.feed(Event::Resize(61, 19));
+    feed_split(&mut harness, " after");
+    let effects = feed_key(&mut harness, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(submission_count(&effects), 0);
+    assert_eq!(harness.state.composer.text(), "before after\n");
+}
+
+#[test]
+fn the_visible_send_button_submits_once_and_is_clickable() {
+    let mut harness = Harness::chat(100, 30);
+    harness.state.multiline_draft = true;
+    harness.feed(Event::Paste(String::from("click to send")));
+    let screen = harness.draw();
+    assert!(screen.contains("[ Send ]"), "the button is visible");
+    let rect = harness.state.send_button_rect();
+    let (_, effects) = harness.feed_effects(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: rect.x + 1,
+        row: rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(submission_count(&effects), 1, "{effects:?}");
+    assert!(harness.state.composer.is_empty());
+    // Nothing left to send: a second click is a no-op, not a duplicate.
+    let (_, effects) = harness.feed_effects(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: rect.x + 1,
+        row: rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(submission_count(&effects), 0);
+}
+
+#[test]
+fn clipboard_read_then_paste_only_fills_the_draft() {
+    let mut harness = Harness::chat(100, 30);
+    harness.state.multiline_draft = true;
+    let effects = feed_key(&mut harness, KeyCode::Char('v'), KeyModifiers::CONTROL);
+    assert!(matches!(effects[0], app::Effect::ClipboardRead));
+    harness.feed_app(AppEvent::Paste(String::from("from the clipboard")));
+    assert_eq!(harness.state.composer.text(), "from the clipboard");
+    assert!(!harness.state.chat_phase.is_active(), "nothing was sent");
+}
+
+#[test]
+fn a_split_paste_during_an_active_run_is_kept_without_a_second_submission() {
+    let mut harness = Harness::chat(100, 30);
+    harness.state.multiline_draft = true;
+    feed_split(&mut harness, "first request");
+    let effects = feed_key(&mut harness, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert_eq!(submission_count(&effects), 1);
+    assert!(harness.state.chat_phase.is_active());
+    let mut effects = feed_split(&mut harness, "next request");
+    effects.extend(feed_key(&mut harness, KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(submission_count(&effects), 0, "no duplicate submission");
+    assert_eq!(harness.state.composer.text(), "next request\n");
+}

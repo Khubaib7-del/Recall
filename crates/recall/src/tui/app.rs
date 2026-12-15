@@ -43,6 +43,13 @@ pub const REVEAL_HOLD_MS: u64 = 400;
 pub const REVEAL_TOTAL_MS: u64 = REVEAL_STEP_MS * REVEAL_STAGES as u64 + REVEAL_HOLD_MS;
 /// Cursor blink half-period.
 pub const BLINK_INTERVAL_MS: u64 = 500;
+/// Cells reserved for the clickable Send button on the composer border.
+pub const SEND_BUTTON_WIDTH: u16 = 8;
+
+/// Whether a terminal cell lies inside a rectangle.
+pub fn rect_contains(rect: ratatui::layout::Rect, column: u16, row: u16) -> bool {
+    column >= rect.x && column < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
+}
 
 pub const HOME_OPTIONS: [&str; 10] = [
     "Continue in current folder",
@@ -74,6 +81,8 @@ pub enum Key {
     Enter,
     /// Enter with Alt (or Shift where the terminal reports it): newline.
     AltEnter,
+    /// Enter with Ctrl where the terminal reports it: explicit send.
+    CtrlEnter,
     Esc,
     Up,
     Down,
@@ -93,6 +102,8 @@ pub enum Key {
     CtrlB,
     CtrlF,
     CtrlE,
+    /// Explicit send that does not depend on Alt being reported.
+    CtrlS,
     CtrlN,
     CtrlO,
     CtrlA,
@@ -222,6 +233,13 @@ pub enum AppEvent {
     },
     /// Recent-project references for the home screen.
     RecentLoaded(Vec<RecentProject>),
+    /// Durable checkpoints loaded for the recovery prompt.
+    RecoveriesLoaded {
+        entries: Vec<crate::checkpoint::RecoveryInspection>,
+        error: Option<String>,
+    },
+    /// One checkpoint after inspection or reconciliation.
+    RecoveryUpdated(Box<crate::checkpoint::RecoveryInspection>),
 }
 
 /// The consent prompt shown while a run waits for provider authorization.
@@ -232,6 +250,9 @@ pub struct ApprovalPrompt {
     pub selected: usize,
     /// First visible detail line when the wrapped content does not fit.
     pub scroll: usize,
+    /// Enter and letter shortcuts only act after explicit navigation: a split
+    /// paste arriving as a key stream cannot approve sharing by itself.
+    pub armed: bool,
 }
 
 impl ApprovalPrompt {
@@ -985,6 +1006,66 @@ impl IsolationPrompt {
     }
 }
 
+/// The owner-facing recovery prompt for this workspace's interrupted tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryPrompt {
+    pub entries: Vec<crate::checkpoint::RecoveryInspection>,
+    pub selected: usize,
+    /// Full details for the selected entry (Inspect).
+    pub details: bool,
+    pub scroll: usize,
+    pub bar: ActionBar,
+    /// Enter and letter shortcuts act only after explicit navigation, so a
+    /// pasted key stream cannot reconcile anything by itself.
+    pub armed: bool,
+    /// A reconcile request is in flight.
+    pub busy: bool,
+}
+
+impl RecoveryPrompt {
+    pub fn new(entries: Vec<crate::checkpoint::RecoveryInspection>) -> Self {
+        let mut prompt = Self {
+            entries,
+            selected: 0,
+            details: false,
+            scroll: 0,
+            bar: ActionBar::default(),
+            armed: false,
+            busy: false,
+        };
+        prompt.refresh_bar();
+        prompt
+    }
+
+    pub fn selected_entry(&self) -> Option<&crate::checkpoint::RecoveryInspection> {
+        self.entries.get(self.selected)
+    }
+
+    pub fn refresh_bar(&mut self) {
+        let buttons = match self.selected_entry() {
+            None => vec![ActionButton::disabled(
+                ApprovalAction::Inspect,
+                "nothing selected",
+            )],
+            Some(entry) => vec![
+                ActionButton::enabled(ApprovalAction::Inspect),
+                if self.busy {
+                    ActionButton::disabled(ApprovalAction::Resume, "reconciling")
+                } else if entry.can_resume() {
+                    ActionButton::enabled(ApprovalAction::Resume)
+                } else {
+                    ActionButton::disabled(
+                        ApprovalAction::Resume,
+                        "nothing to resume - re-run the request",
+                    )
+                },
+                ActionButton::enabled(ApprovalAction::Dismiss),
+            ],
+        };
+        self.bar.refresh(buttons);
+    }
+}
+
 /// The shared action for a verification decision.
 fn verification_action(choice: VerificationChoice) -> ApprovalAction {
     match choice {
@@ -1213,6 +1294,17 @@ pub enum Effect {
         name: String,
         root: String,
     },
+    /// Read the durable checkpoints of this workspace.
+    DiscoverRecoveries {
+        workspace_id: String,
+        workspace_root: std::path::PathBuf,
+    },
+    /// Establish the truth of one interrupted write and record it. Never
+    /// writes to the workspace.
+    ReconcileRecovery {
+        run_id: String,
+        workspace_root: std::path::PathBuf,
+    },
 }
 
 /// Focusable controls on the authentication screen, in tab order.
@@ -1372,9 +1464,22 @@ pub struct AppState {
     /// Keyboard focus: the sidebar captures keys while it is open unless the
     /// user clicked back into the composer.
     pub composer_focused: bool,
-    /// Deliberate multiline draft mode: Enter adds a line, Alt+Enter sends.
-    /// A split paste can never submit the first line while it is on.
+    /// Deliberate multiline draft mode: Enter adds a line, Ctrl+S (or
+    /// Alt+Enter) sends. On by default on Windows; Ctrl+E toggles it. A split
+    /// paste can never submit the first line while it is on.
     pub multiline_draft: bool,
+    /// Pointer is over the visible Send button.
+    pub send_hover: bool,
+    /// Launch-relative time the in-flight provider request started.
+    pub request_started_ms: Option<u64>,
+    /// Measured duration of the last request that failed or was cancelled, so
+    /// the elapsed time is reconciled instead of silently disappearing.
+    pub last_request_elapsed_ms: Option<u64>,
+    /// Latest engine progress report for the active run.
+    pub agent_progress: Option<crate::agent::ProgressUpdate>,
+    /// Launch-relative time of the last engine event or streamed delta, for
+    /// the delay notice.
+    pub agent_last_event_ms: u64,
     /// A repair announcement that belongs after the failed tool's result
     /// line, so the activity log stays chronological.
     pub pending_repair: Option<String>,
@@ -1445,6 +1550,8 @@ pub struct AppState {
     pub verification: Option<VerificationPrompt>,
     /// Pending separate opt-in for unconfined execution.
     pub isolation: Option<IsolationPrompt>,
+    /// Pending recovery prompt for interrupted tasks.
+    pub recovery: Option<RecoveryPrompt>,
     /// The last verification result, for display.
     pub last_verification: Option<VerificationReport>,
     /// Evidence references from the last completed agent run, in order.
@@ -1758,6 +1865,11 @@ impl AppState {
             sidebar_rename_id: None,
             composer_focused: true,
             multiline_draft: false,
+            send_hover: false,
+            request_started_ms: None,
+            last_request_elapsed_ms: None,
+            agent_progress: None,
+            agent_last_event_ms: 0,
             pending_repair: None,
             active_session: None,
             parked_draft: None,
@@ -1791,6 +1903,7 @@ impl AppState {
             patch_review: None,
             verification: None,
             isolation: None,
+            recovery: None,
             last_verification: None,
             last_agent_evidence: Vec::new(),
             agent_state: None,
@@ -1804,6 +1917,16 @@ impl AppState {
     /// Show a notification. Presentation only: never a transcript entry.
     pub fn notify(&mut self, kind: NoticeKind, text: impl Into<String>) {
         self.notice = Some(Notice::new(kind, text, self.elapsed_ms));
+    }
+
+    /// Apply the platform's safe composition default once at startup.
+    ///
+    /// Windows terminals deliver Win+V style pastes as a character and Enter
+    /// key stream, so Enter must not send there by default. Ctrl+E still
+    /// toggles the single-line binding, and an explicit send (Ctrl+S,
+    /// Ctrl+Enter, Alt+Enter or the Send button) always works.
+    pub fn apply_terminal_defaults(&mut self) {
+        self.multiline_draft = cfg!(windows);
     }
 
     pub fn notice_text(&self) -> Option<&str> {
@@ -1851,6 +1974,19 @@ impl AppState {
     /// Whether the empty-state home composition is showing.
     pub fn at_home(&self) -> bool {
         self.transcript.is_empty() && self.composer.is_empty()
+    }
+
+    /// The visible Send button: the right end of the composer's bottom border.
+    /// Rendering and hit-testing both use this one rectangle.
+    pub fn send_button_rect(&self) -> ratatui::layout::Rect {
+        let composer = self.composer_rect();
+        let width = SEND_BUTTON_WIDTH.min(composer.width.saturating_sub(2));
+        ratatui::layout::Rect::new(
+            composer.x + composer.width.saturating_sub(1 + width),
+            composer.y + composer.height.saturating_sub(1),
+            width,
+            1,
+        )
     }
 
     /// The composer rectangle in the current state: part of the home
@@ -2052,6 +2188,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                 Screen::Chat if state.isolation.is_some() => {}
                 Screen::Chat if state.verification.is_some() => {}
                 Screen::Chat if state.patch_review.is_some() => {}
+                Screen::Chat if state.recovery.is_some() => {}
                 Screen::Chat if state.preferences_open => {}
                 Screen::Chat if state.palette_open => state.palette_query.insert(&text),
                 Screen::Chat => state.composer.insert(&text),
@@ -2115,6 +2252,16 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     } else if let Some(prompt) = &mut state.isolation {
                         let hover = modal_action_at(&prompt.bar, width, height, column, row);
                         prompt.bar.set_hover(hover);
+                    } else if let Some(prompt) = &mut state.recovery {
+                        let rect =
+                            layout::recovery_rect(ratatui::layout::Rect::new(0, 0, width, height));
+                        let hover = crate::tui::actions::action_at(
+                            &prompt.bar.buttons,
+                            layout::recovery_bar_rect(rect),
+                            column,
+                            row,
+                        );
+                        prompt.bar.set_hover(hover);
                     } else if state.preferences_open {
                         let rects = state.workspace_rects();
                         state.preferences_hover = layout::preferences_row_at(
@@ -2127,6 +2274,13 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                         state.sidebar_hover =
                             crate::tui::render::sidebar::session_row_at(state, column, row);
                     }
+                    let no_modal = state.patch_review.is_none()
+                        && state.verification.is_none()
+                        && state.isolation.is_none()
+                        && state.approval.is_none()
+                        && !state.preferences_open;
+                    state.send_hover =
+                        no_modal && rect_contains(state.send_button_rect(), column, row);
                 }
                 _ => {}
             }
@@ -2220,6 +2374,9 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                     Vec::new()
                 }
                 Screen::Chat => {
+                    if state.recovery.is_some() {
+                        return recovery_mouse(state, column, row);
+                    }
                     if state.patch_review.is_some() {
                         return patch_review_mouse(state, column, row);
                     }
@@ -2327,6 +2484,12 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                             state.composer_focused = true;
                         }
                     }
+                    if rect_contains(state.send_button_rect(), column, row) {
+                        // The visible button is an explicit send, exactly like
+                        // the keyboard one.
+                        state.composer_focused = true;
+                        return chat_send(state);
+                    }
                     if composer_pointer(state, column, row, false) {
                         state.composer_focused = true;
                         return Vec::new();
@@ -2392,6 +2555,51 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
         AppEvent::SessionsLoaded(sessions) => {
             state.sessions = sessions;
             normalize_sidebar(state);
+            Vec::new()
+        }
+        AppEvent::RecoveriesLoaded { entries, error } => {
+            if let Some(error) = error {
+                state.notify(
+                    NoticeKind::Warning,
+                    format!("Recovery unavailable: {error}"),
+                );
+            } else if entries.is_empty() {
+                state.notify(NoticeKind::Info, "No interrupted tasks for this workspace.");
+            } else {
+                state.recovery = Some(RecoveryPrompt::new(entries));
+            }
+            Vec::new()
+        }
+        AppEvent::RecoveryUpdated(inspection) => {
+            let inspection = *inspection;
+            if let Some(prompt) = &mut state.recovery {
+                prompt.busy = false;
+                if let Some(entry) = prompt
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.run_id == inspection.run_id)
+                {
+                    *entry = inspection.clone();
+                }
+                prompt.refresh_bar();
+            }
+            let kind = match inspection.status {
+                crate::checkpoint::RecoveryStatus::AlreadyApplied => NoticeKind::Success,
+                crate::checkpoint::RecoveryStatus::NeedsReconciliation
+                | crate::checkpoint::RecoveryStatus::Corrupt
+                | crate::checkpoint::RecoveryStatus::Stale => NoticeKind::Warning,
+                crate::checkpoint::RecoveryStatus::Failed
+                | crate::checkpoint::RecoveryStatus::Cancelled => NoticeKind::Info,
+                _ => NoticeKind::Info,
+            };
+            state.notify(
+                kind,
+                format!(
+                    "Recovery · {} · {}",
+                    inspection.proposal_id,
+                    inspection.status.label()
+                ),
+            );
             Vec::new()
         }
         AppEvent::SessionRestored { session, messages } => {
@@ -4019,7 +4227,10 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
     // Commands stay available while a request runs (quit, status, cancel by
     // /new's refusal); only ordinary messages wait for the active request.
     let trimmed = text.trim();
-    if trimmed.starts_with('/') {
+    // A command is one deliberate line. A pasted block that happens to start
+    // with "/" is message text, never a command whose arguments are silently
+    // dropped.
+    if trimmed.starts_with('/') && !trimmed.contains('\n') {
         state.composer.clear();
         return execute_command(state, trimmed);
     }
@@ -4034,6 +4245,10 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
     let request_id = state.next_request_id;
     state.next_request_id += 1;
     state.turn_id += 1;
+    state.request_started_ms = Some(state.elapsed_ms);
+    state.last_request_elapsed_ms = None;
+    state.agent_last_event_ms = state.elapsed_ms;
+    state.agent_progress = None;
     // With an authorized project, an ordinary question runs through the
     // engine agent loop (the model decides whether tools are useful).
     // Without one, it stays a plain chat request.
@@ -4285,6 +4500,22 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
         Some("/files") => files_command(state, text),
         Some("/read") => read_command(state, text),
         Some("/search-code") => search_code_command(state, text),
+        Some("/recover") => {
+            if state.history_mode == crate::session_store::HistoryMode::SessionOnly {
+                state.notify(
+                    NoticeKind::Info,
+                    "History is off: no checkpoints were stored, so there is nothing to recover.",
+                );
+                Vec::new()
+            } else if state.recovery.is_some() {
+                Vec::new()
+            } else {
+                vec![Effect::DiscoverRecoveries {
+                    workspace_id: state.project_id.clone(),
+                    workspace_root: state.project_dir.clone(),
+                }]
+            }
+        }
         Some("/evidence") => {
             match &state.last_agent_run {
                 None => state.notify(
@@ -4473,7 +4704,7 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
                 help.push_str(command.name);
                 help.push(' ');
             }
-            help.push_str("| Enter send · Alt+Enter/Shift+Enter newline · Esc cancel or close popup · Ctrl+K palette · Ctrl+N new chat · Ctrl+B sidebar · PgUp/PgDn scroll · Ctrl+L latest · Ctrl+V paste · Ctrl+Z undo · /copy copies the last code block");
+            help.push_str("| Enter newline in multiline mode · Ctrl+S sends · Alt+Enter/Shift+Enter newline · Ctrl+E toggles multiline · Esc cancel or close popup · Ctrl+K palette · Ctrl+N new chat · Ctrl+B sidebar · PgUp/PgDn scroll · Ctrl+L latest · Ctrl+V paste · Ctrl+Z undo · /copy copies the last code block");
             state.notify(NoticeKind::Info, help);
             Vec::new()
         }
@@ -4900,10 +5131,194 @@ fn activity_entry(state: &mut AppState, request_id: u64) -> &mut TranscriptEntry
     }
 }
 
+fn recovery_key(state: &mut AppState, key: Key) -> Vec<Effect> {
+    let Some(mut prompt) = state.recovery.clone() else {
+        return Vec::new();
+    };
+    if prompt.busy {
+        // The request is in flight; Esc only hides the prompt.
+        if key == Key::Esc {
+            state.recovery = None;
+        }
+        return Vec::new();
+    }
+    // A pasted key stream cannot reconcile a write: shortcuts and Enter only
+    // act after explicit navigation.
+    if !prompt.armed
+        && matches!(
+            key,
+            Key::Enter | Key::Char('i') | Key::Char('r') | Key::Char('d')
+        )
+    {
+        state.recovery = Some(prompt);
+        state.notify(
+            NoticeKind::Info,
+            "Use Tab or the arrows to choose an action first; Enter activates the focused one.",
+        );
+        return Vec::new();
+    }
+    match key {
+        Key::Esc => {
+            state.recovery = None;
+            Vec::new()
+        }
+        Key::Up => {
+            prompt.armed = true;
+            prompt.selected = prompt.selected.saturating_sub(1);
+            prompt.details = false;
+            prompt.scroll = 0;
+            prompt.refresh_bar();
+            state.recovery = Some(prompt);
+            Vec::new()
+        }
+        Key::Down => {
+            prompt.armed = true;
+            prompt.selected = (prompt.selected + 1).min(prompt.entries.len().saturating_sub(1));
+            prompt.details = false;
+            prompt.scroll = 0;
+            prompt.refresh_bar();
+            state.recovery = Some(prompt);
+            Vec::new()
+        }
+        Key::Left | Key::Right | Key::Tab | Key::BackTab => {
+            prompt.armed = true;
+            prompt
+                .bar
+                .move_by(if matches!(key, Key::Left | Key::BackTab) {
+                    -1
+                } else {
+                    1
+                });
+            state.recovery = Some(prompt);
+            Vec::new()
+        }
+        Key::PageUp => {
+            prompt.scroll = prompt.scroll.saturating_sub(8);
+            state.recovery = Some(prompt);
+            Vec::new()
+        }
+        Key::PageDown => {
+            prompt.scroll = prompt.scroll.saturating_add(8);
+            state.recovery = Some(prompt);
+            Vec::new()
+        }
+        Key::Char('i') => recovery_activate(state, prompt, ApprovalAction::Inspect),
+        Key::Char('r') => recovery_activate(state, prompt, ApprovalAction::Resume),
+        Key::Char('d') => recovery_activate(state, prompt, ApprovalAction::Dismiss),
+        Key::Enter => match prompt.bar.focused_action() {
+            Some(action) => recovery_activate(state, prompt, action),
+            None => {
+                state.recovery = Some(prompt);
+                Vec::new()
+            }
+        },
+        _ => {
+            state.recovery = Some(prompt);
+            Vec::new()
+        }
+    }
+}
+
+/// One explicit recovery action. Resume only reconciles; it never writes to
+/// the workspace and never repeats an effect.
+fn recovery_activate(
+    state: &mut AppState,
+    mut prompt: RecoveryPrompt,
+    action: ApprovalAction,
+) -> Vec<Effect> {
+    match action {
+        ApprovalAction::Inspect => {
+            prompt.details = true;
+            prompt.scroll = 0;
+            state.recovery = Some(prompt);
+            Vec::new()
+        }
+        ApprovalAction::Dismiss => {
+            if prompt.selected < prompt.entries.len() {
+                prompt.entries.remove(prompt.selected);
+            }
+            prompt.selected = prompt.selected.min(prompt.entries.len().saturating_sub(1));
+            prompt.details = false;
+            prompt.refresh_bar();
+            if prompt.entries.is_empty() {
+                state.recovery = None;
+                state.notify(NoticeKind::Info, "Recovery list dismissed.");
+            } else {
+                state.recovery = Some(prompt);
+            }
+            Vec::new()
+        }
+        ApprovalAction::Resume => {
+            let Some(entry) = prompt.selected_entry().cloned() else {
+                state.recovery = Some(prompt);
+                return Vec::new();
+            };
+            prompt.busy = true;
+            prompt.details = true;
+            prompt.refresh_bar();
+            state.recovery = Some(prompt);
+            vec![Effect::ReconcileRecovery {
+                run_id: entry.run_id,
+                workspace_root: state.project_dir.clone(),
+            }]
+        }
+        _ => {
+            state.recovery = Some(prompt);
+            Vec::new()
+        }
+    }
+}
+
+fn recovery_mouse(state: &mut AppState, column: u16, row: u16) -> Vec<Effect> {
+    let Some(mut prompt) = state.recovery.clone() else {
+        return Vec::new();
+    };
+    let rect = layout::recovery_rect(ratatui::layout::Rect::new(0, 0, state.width, state.height));
+    let bar = layout::recovery_bar_rect(rect);
+    if let Some(index) = crate::tui::actions::action_at(&prompt.bar.buttons, bar, column, row) {
+        prompt.bar.focus = index;
+        prompt.armed = true;
+        let action = prompt.bar.focused_action();
+        state.recovery = Some(prompt);
+        if let (Some(action), Some(current)) = (action, state.recovery.clone()) {
+            return recovery_activate(state, current, action);
+        }
+        return Vec::new();
+    }
+    if let Some(index) = layout::recovery_row_at(rect, prompt.entries.len(), column, row) {
+        prompt.selected = index;
+        prompt.details = false;
+        prompt.scroll = 0;
+        prompt.armed = true;
+        prompt.refresh_bar();
+        state.recovery = Some(prompt);
+    }
+    Vec::new()
+}
+
 fn approval_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     let Some(mut prompt) = state.approval.clone() else {
         return Vec::new();
     };
+    // Decisions never come from a pasted key stream: Enter and the letter
+    // shortcuts only act after explicit navigation (Tab, arrows or a click).
+    let shortcut = matches!(
+        key,
+        Key::Enter
+            | Key::Char('y')
+            | Key::Char('Y')
+            | Key::Char('1')
+            | Key::Char('2')
+            | Key::Char('3')
+    );
+    if shortcut && !prompt.armed {
+        state.approval = Some(prompt);
+        state.notify(
+            NoticeKind::Info,
+            "Use Tab or the arrows to choose an action first; Enter activates the focused one.",
+        );
+        return Vec::new();
+    }
     match key {
         Key::Esc | Key::Char('n') | Key::Char('N') => {
             resolve_approval(state, ApprovalDecision::Deny)
@@ -4913,11 +5328,13 @@ fn approval_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             resolve_approval(state, decision)
         }
         Key::Left | Key::Up | Key::BackTab => {
+            prompt.armed = true;
             prompt.selected = prompt.selected.saturating_sub(1);
             state.approval = Some(prompt);
             Vec::new()
         }
         Key::Right | Key::Down | Key::Tab => {
+            prompt.armed = true;
             prompt.selected = (prompt.selected + 1).min(2);
             state.approval = Some(prompt);
             Vec::new()
@@ -5504,7 +5921,13 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
     if state.agent_active != Some(request_id) {
         return Vec::new();
     }
+    // Any event is fresh evidence of progress for the delay notice.
+    state.agent_last_event_ms = state.elapsed_ms;
     match event {
+        AgentEvent::Progress(update) => {
+            state.agent_progress = Some(*update);
+            Vec::new()
+        }
         AgentEvent::State(agent_state) => {
             use crate::agent::AgentState;
             state.agent_state = Some(agent_state);
@@ -5604,6 +6027,7 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
                 request: *request,
                 selected: 0,
                 scroll: 0,
+                armed: false,
             });
             Vec::new()
         }
@@ -5737,6 +6161,9 @@ fn verification_update(
 
 fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -> Vec<Effect> {
     state.agent_active = None;
+    state.last_request_elapsed_ms = Some(outcome.stats.total_ms);
+    state.request_started_ms = None;
+    state.agent_progress = None;
     state.approval = None;
     state.patch_review = None;
     state.verification = None;
@@ -5815,17 +6242,36 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
             crate::agent::TaskOutcome::Failed => NoticeKind::Error,
             crate::agent::TaskOutcome::Blocked
             | crate::agent::TaskOutcome::VerificationFailed
-            | crate::agent::TaskOutcome::PartiallyCompleted => NoticeKind::Warning,
+            | crate::agent::TaskOutcome::PartiallyCompleted
+            | crate::agent::TaskOutcome::NoChanges => NoticeKind::Warning,
             _ => NoticeKind::Info,
         };
-        state.notify(
-            kind,
-            format!(
+        let text = match outcome.task {
+            crate::agent::TaskOutcome::NoChanges => String::from(
+                "no changes made · the model inspected the project but proposed no edit. \
+                 Next: make the request more specific, or ask it to explain what it found.",
+            ),
+            _ => format!(
                 "{} · the model turn {}.",
                 outcome.task.label(),
                 outcome.stop.label()
             ),
-        );
+        };
+        state.notify(kind, text);
+    }
+    // Keep the request editable for a retry: a run that changed nothing puts
+    // the question back into an empty composer instead of losing it.
+    if matches!(outcome.task, crate::agent::TaskOutcome::NoChanges) && state.composer.is_empty() {
+        if let Some(question) = state
+            .transcript
+            .iter()
+            .rev()
+            .find(|entry| entry.role == ChatRole::User && !entry.text.is_empty())
+            .map(|entry| entry.text.clone())
+        {
+            state.composer.insert(&question);
+            state.composer.draft_end();
+        }
     }
     state.chat_phase = match &outcome.stop {
         AgentStopReason::Completed => ChatPhase::Completed {
@@ -5889,6 +6335,24 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
                 NoticeKind::Warning,
                 "The answer cites no observed project evidence; treat it as unverified.",
             );
+        }
+    }
+    // An empty streamed placeholder is not an answer: remove it instead of
+    // leaving a blank assistant bubble under a completed label.
+    if outcome
+        .answer
+        .as_ref()
+        .map(|answer| answer.text.trim().is_empty())
+        .unwrap_or(true)
+    {
+        if let Some(index) = state
+            .transcript
+            .iter()
+            .rposition(|entry| entry.role == ChatRole::Assistant && entry.owned_by(request_id))
+        {
+            if state.transcript[index].text.trim().is_empty() {
+                state.transcript.remove(index);
+            }
         }
     }
     match &outcome.stop {
@@ -5958,6 +6422,11 @@ fn cancel_active(state: &mut AppState, reason: CancelReason) -> Vec<Effect> {
     state.patch_review = None;
     state.verification = None;
     state.isolation = None;
+    // Reconcile the elapsed time of the cancelled wait instead of dropping it.
+    state.last_request_elapsed_ms = state
+        .request_started_ms
+        .map(|started| state.elapsed_ms.saturating_sub(started));
+    state.request_started_ms = None;
     state.chat_phase = ChatPhase::Cancelled { request_id, reason };
     // Only the entry this request owns: an earlier completed answer keeps its
     // state no matter where it sits in the transcript.
@@ -6173,6 +6642,9 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     if state.approval.is_some() {
         return approval_key(state, key);
     }
+    if state.recovery.is_some() {
+        return recovery_key(state, key);
+    }
     if state.preferences_open {
         return preferences_key(state, key);
     }
@@ -6286,32 +6758,38 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             }
         }
         Key::Enter => {
+            if state.multiline_draft {
+                // Safe composition: Enter only ever adds a line, so a paste
+                // that arrives as characters plus Enter cannot submit its
+                // first line and cannot run a pasted slash command. Slash
+                // commands stay available through an explicit send (Ctrl+S,
+                // Ctrl+Enter, Alt+Enter or the Send button).
+                state.composer.newline();
+                return Vec::new();
+            }
             if !suggestions.is_empty() && !state.suggestions_dismissed {
                 let text = state.composer.text();
                 // An exact command name always runs as typed, even when it is
                 // a prefix of a longer registered command (/search vs
                 // /search-code).
-                if commands::find(&text).is_some() {
+                if text.trim() == text && commands::find(&text).is_some() {
                     state.composer.clear();
                     return execute_command(state, &text);
                 }
                 complete_slash(state);
                 return Vec::new();
             }
-            if state.multiline_draft {
-                // Deliberate multiline mode: a pasted block that arrives as
-                // characters and Enter can never send the first line.
-                state.composer.newline();
-                return Vec::new();
-            }
             chat_send(state)
         }
+        // The explicit send key: reliable even where Alt+Enter is not
+        // reported distinctly by the terminal.
+        Key::CtrlS | Key::CtrlEnter => chat_send(state),
         Key::CtrlE => {
             state.multiline_draft = !state.multiline_draft;
             state.notify(
                 NoticeKind::Info,
                 if state.multiline_draft {
-                    "Multiline draft: Enter adds a line, Alt+Enter sends."
+                    "Multiline draft: Enter adds a line, Ctrl+S or Alt+Enter sends."
                 } else {
                     "Single-line draft: Enter sends, Alt+Enter adds a line."
                 },
@@ -7036,6 +7514,53 @@ mod tests {
         // Ctrl+E returns to the single-line binding.
         reduce(&mut app, AppEvent::Key(Key::CtrlE));
         assert!(!app.multiline_draft);
+    }
+
+    #[test]
+    fn safe_composition_is_the_windows_default() {
+        let mut app = chat_state();
+        assert!(
+            !app.multiline_draft,
+            "the raw default is the legacy binding"
+        );
+        app.apply_terminal_defaults();
+        assert_eq!(
+            app.multiline_draft,
+            cfg!(windows),
+            "Windows terminals deliver split pastes as key streams"
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_and_ctrl_s_send_in_either_mode() {
+        for multiline in [true, false] {
+            for key in [Key::CtrlS, Key::CtrlEnter] {
+                let mut app = chat_state();
+                app.multiline_draft = multiline;
+                app.composer.insert("hello");
+                let effects = reduce(&mut app, AppEvent::Key(key));
+                assert!(
+                    effects
+                        .iter()
+                        .any(|effect| matches!(effect, Effect::SendChat { .. })),
+                    "multiline={multiline} key={key:?}: {effects:?}"
+                );
+                assert!(app.composer.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_enter_never_runs_a_slash_command() {
+        let mut app = chat_state();
+        app.multiline_draft = true;
+        for character in "/status".chars() {
+            reduce(&mut app, AppEvent::Key(Key::Char(character)));
+        }
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(app.composer.text(), "/status\n");
+        assert!(app.notice.is_none());
     }
 
     #[test]
@@ -8201,6 +8726,145 @@ mod tests {
             stats: crate::agent::AgentStats::default(),
             partial_text: String::new(),
         }
+    }
+
+    fn recovery_entry(
+        run_id: &str,
+        status: crate::checkpoint::RecoveryStatus,
+    ) -> crate::checkpoint::RecoveryInspection {
+        crate::checkpoint::RecoveryInspection {
+            run_id: run_id.to_string(),
+            proposal_id: format!("proposal-{run_id}"),
+            phase: crate::checkpoint::CheckpointPhase::Applying,
+            status,
+            last_completed: String::from("write started; completion unknown"),
+            patches: Vec::new(),
+            receipts: Vec::new(),
+            note: String::from("every approved byte is already on disk"),
+        }
+    }
+
+    #[test]
+    fn recover_command_discovers_and_lists_checkpoints() {
+        use crate::checkpoint::RecoveryStatus;
+        let mut app = chat_state();
+        let effects = send_message(&mut app, "/recover");
+        assert!(
+            matches!(&effects[0], Effect::DiscoverRecoveries { workspace_id, .. } if !workspace_id.is_empty()),
+            "{effects:?}"
+        );
+        reduce(
+            &mut app,
+            AppEvent::RecoveriesLoaded {
+                entries: vec![
+                    recovery_entry("run-1", RecoveryStatus::NeedsReconciliation),
+                    recovery_entry("run-2", RecoveryStatus::AlreadyApplied),
+                ],
+                error: None,
+            },
+        );
+        let prompt = app.recovery.as_ref().expect("the prompt opened");
+        assert_eq!(prompt.entries.len(), 2);
+        assert_eq!(prompt.selected, 0);
+        assert!(!prompt.armed, "a new prompt starts unarmed");
+    }
+
+    #[test]
+    fn a_pasted_key_stream_cannot_resume_a_recovery() {
+        use crate::checkpoint::RecoveryStatus;
+        let mut app = chat_state();
+        app.recovery = Some(RecoveryPrompt::new(vec![recovery_entry(
+            "run-1",
+            RecoveryStatus::NeedsReconciliation,
+        )]));
+        // A split paste's text never reaches the composer through the modal.
+        reduce(&mut app, AppEvent::Paste(String::from("r")));
+        assert!(app.composer.is_empty());
+        // The shortcut and Enter do nothing before explicit navigation.
+        let effects = reduce(&mut app, AppEvent::Key(Key::Char('r')));
+        assert!(effects.is_empty(), "{effects:?}");
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(effects.is_empty(), "{effects:?}");
+        // Tab arms the bar and moves to Resume; Enter then requests it.
+        reduce(&mut app, AppEvent::Key(Key::Tab));
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(
+            matches!(&effects[0], Effect::ReconcileRecovery { run_id, .. } if run_id == "run-1"),
+            "{effects:?}"
+        );
+        assert!(app.recovery.as_ref().unwrap().busy);
+    }
+
+    #[test]
+    fn recovery_actions_inspect_dismiss_and_update() {
+        use crate::checkpoint::RecoveryStatus;
+        let mut app = chat_state();
+        app.recovery = Some(RecoveryPrompt::new(vec![
+            recovery_entry("run-1", RecoveryStatus::AlreadyApplied),
+            recovery_entry("run-2", RecoveryStatus::Cancelled),
+        ]));
+        // Inspect opens the details of the selected entry.
+        reduce(&mut app, AppEvent::Key(Key::Right));
+        reduce(&mut app, AppEvent::Key(Key::Left));
+        reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(app.recovery.as_ref().unwrap().details);
+        // Dismiss removes only the selected entry.
+        reduce(&mut app, AppEvent::Key(Key::Char('d')));
+        let prompt = app.recovery.as_ref().unwrap();
+        assert_eq!(prompt.entries.len(), 1);
+        assert_eq!(prompt.entries[0].run_id, "run-2");
+        // A reconcile result replaces the entry and clears the busy flag.
+        let mut updated = recovery_entry("run-2", RecoveryStatus::AlreadyApplied);
+        updated.receipts = vec![crate::checkpoint::PatchReceipt {
+            path: String::from("src/lib.rs"),
+            new_digest: String::from("digest"),
+        }];
+        reduce(&mut app, AppEvent::RecoveryUpdated(Box::new(updated)));
+        let prompt = app.recovery.as_ref().unwrap();
+        assert!(!prompt.busy);
+        assert_eq!(prompt.entries[0].status, RecoveryStatus::AlreadyApplied);
+        assert_eq!(prompt.entries[0].receipts.len(), 1);
+    }
+
+    #[test]
+    fn no_changes_restores_the_request_and_warns() {
+        let mut app = agent_state(31);
+        app.transcript.push(TranscriptEntry::owned(
+            ChatRole::User,
+            "Fix the failing test",
+            31,
+        ));
+        app.composer.clear();
+        let mut outcome = answer_outcome("I only read the files.");
+        outcome.task = crate::agent::TaskOutcome::NoChanges;
+        feed_agent(&mut app, 31, AgentEvent::Finished(Box::new(outcome)));
+        assert_eq!(app.composer.text(), "Fix the failing test");
+        let notice = app.notice.as_ref().expect("a warning notice");
+        assert_eq!(notice.kind, NoticeKind::Warning);
+        assert!(notice.text.contains("no changes made"), "{}", notice.text);
+        assert_eq!(
+            app.last_task_outcome,
+            Some(crate::agent::TaskOutcome::NoChanges)
+        );
+    }
+
+    #[test]
+    fn a_new_draft_is_not_clobbered_by_a_no_changes_run() {
+        let mut app = agent_state(32);
+        app.transcript.push(TranscriptEntry::owned(
+            ChatRole::User,
+            "Fix the failing test",
+            32,
+        ));
+        app.composer.insert("something the owner typed meanwhile");
+        let mut outcome = answer_outcome("I only read the files.");
+        outcome.task = crate::agent::TaskOutcome::NoChanges;
+        feed_agent(&mut app, 32, AgentEvent::Finished(Box::new(outcome)));
+        assert_eq!(
+            app.composer.text(),
+            "something the owner typed meanwhile",
+            "the owner's new draft wins"
+        );
     }
 
     #[test]
@@ -9593,6 +10257,7 @@ mod tests {
             request,
             selected: 0,
             scroll: 0,
+            armed: false,
         });
         let max = app
             .approval

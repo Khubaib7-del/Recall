@@ -60,6 +60,20 @@ impl TimeoutPolicy {
             shutdown: Duration::from_millis(500),
         }
     }
+
+    /// Generous budgets for tests whose subject is content, ordering or
+    /// cancellation rather than the timeout itself. A loaded scheduler must
+    /// not turn them into timeout tests; the timeout behavior has its own
+    /// strict tests on [`Self::fast`].
+    pub fn test() -> Self {
+        Self {
+            connect: Duration::from_secs(10),
+            first_response: Duration::from_secs(10),
+            inactivity: Duration::from_secs(10),
+            overall: Duration::from_secs(60),
+            shutdown: Duration::from_secs(2),
+        }
+    }
 }
 
 /// One incremental item from the chat stream.

@@ -253,6 +253,14 @@ cargo test --locked -p recall-agent --test read_to_edit
 # The full agent path with a scripted provider and a real compiler
 cargo test --locked -p recall-agent --lib -- acceptance_a_verified_rust_edit a_failed_verification
 
+# Recovery: the checkpoint engine, the blocked-write regression and the
+# independent-process restart acceptance (proposal, verification, application,
+# completed, corrupted, unavailable storage, changed workspace, stale source,
+# cancelled, repeated twice, history disabled)
+cargo test --locked -p recall-agent --lib checkpoint
+cargo test --locked -p recall-agent --test read_to_edit -- checkpoint
+cargo test --locked -p recall-agent --test recovery_restart
+
 # Formatting, lints and the whole workspace
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings

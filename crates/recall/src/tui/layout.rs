@@ -627,6 +627,45 @@ pub fn patch_rect(area: Rect) -> Rect {
     }
 }
 
+/// The recovery prompt: a centered panel over the workspace.
+pub fn recovery_rect(area: Rect) -> Rect {
+    let width = PATCH_WIDTH.min(area.width.saturating_sub(2)).max(24);
+    let height = area.height.saturating_sub(4).clamp(8, 30);
+    Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    }
+}
+
+/// Rows of the entry list above the details and the action bar.
+pub fn recovery_list_rows(rect: Rect) -> usize {
+    (rect.height.saturating_sub(4) as usize / 3).max(1)
+}
+
+/// The list entry under a pointer position.
+pub fn recovery_row_at(rect: Rect, entries: usize, column: u16, row: u16) -> Option<usize> {
+    let inner_x = rect.x + 1;
+    let inner_right = rect.x + rect.width.saturating_sub(1);
+    let first_row = rect.y + 2;
+    if column < inner_x || column >= inner_right || row < first_row {
+        return None;
+    }
+    let index = (row - first_row) as usize;
+    (index < entries.min(recovery_list_rows(rect))).then_some(index)
+}
+
+/// Where the action bar is drawn inside the recovery panel.
+pub fn recovery_bar_rect(rect: Rect) -> Rect {
+    Rect {
+        x: rect.x + 1,
+        y: rect.y + rect.height.saturating_sub(2),
+        width: rect.width.saturating_sub(2),
+        height: 1,
+    }
+}
+
 /// Rows available for review lines (borders and two footer rows are fixed).
 pub fn patch_visible_rows(width: u16, height: u16) -> usize {
     patch_rect(Rect::new(0, 0, width, height))
