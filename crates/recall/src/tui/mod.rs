@@ -127,6 +127,10 @@ struct Worker {
     /// Shared across runs so a session execution approval outlives one run.
     execution_authority: crate::process_runtime::ExecutionAuthority,
     execution_gate: crate::process_runtime::ExecutionGate,
+    /// Root for recovery checkpoints; `None` in tests and history-off sessions.
+    checkpoint_root: Option<std::path::PathBuf>,
+    /// Mirrors the current history mode: checkpoints are conversation history.
+    checkpoints_enabled: bool,
 }
 
 impl Worker {
@@ -149,6 +153,8 @@ impl Worker {
             isolation: None,
             execution_authority: crate::process_runtime::ExecutionAuthority::new(),
             execution_gate: crate::process_runtime::ExecutionGate::new(1),
+            checkpoint_root: None,
+            checkpoints_enabled: true,
         }
     }
 
@@ -406,6 +412,10 @@ impl Worker {
         self.isolation = Some((request_id, isolation_tx));
         let execution_authority = self.execution_authority.clone();
         let execution_gate = self.execution_gate.clone();
+        let checkpoint_dir = self
+            .checkpoint_root
+            .clone()
+            .filter(|_| self.checkpoints_enabled);
         let ui = self.ui.clone();
         let transport = SubqAgentTransport::new(self.transport.clone(), key);
         self.runtime
@@ -448,6 +458,7 @@ impl Worker {
                             })
                             .collect(),
                         limits: AgentLimits::defaults(),
+                        checkpoint_dir: checkpoint_dir.clone(),
                     };
                     (config, scope)
                 });
@@ -1094,6 +1105,9 @@ fn apply(
     clipboard: &mut dyn crate::tui::clipboard::Clipboard,
     store: &mut SessionStore,
 ) {
+    // Checkpoints are conversation history: nothing is persisted when the
+    // owner switched history off mid-session.
+    worker.checkpoints_enabled = state.history_mode == HistoryMode::Local;
     // A real provider outcome is what verifies or rejects a credential; the
     // header must never keep saying "unverified" after a successful reply.
     if let AppEvent::ChatFinished { outcome, .. } = &event {
@@ -1171,6 +1185,7 @@ pub fn run(theme: Theme, options: LaunchOptions) -> io::Result<()> {
     // Saved preferences, overridden by explicit environment values.
     let preferences = preferences::Preferences::resolve();
     let mut state = AppState::new(preferences.reduced_motion, size.width, size.height);
+    state.apply_terminal_defaults();
     state.history_mode = preferences.history;
     state.startup = preferences.startup;
     state.connection = connection_from(&auth);
@@ -1674,6 +1689,12 @@ mod tests {
             TimeoutPolicy::fast(),
         );
         let mut worker = Worker::new(transport, ui_sender);
+        // Recovery checkpoints live beside run records in the private data dir.
+        worker.checkpoint_root = Some(
+            crate::platform::PlatformPaths::resolve()
+                .runs_dir()
+                .join("checkpoints"),
+        );
         let (first_tx, first_rx) = watch::channel(false);
         worker.cancel = Some(first_tx);
         worker.cancel_active();

@@ -43,6 +43,13 @@ pub const REVEAL_HOLD_MS: u64 = 400;
 pub const REVEAL_TOTAL_MS: u64 = REVEAL_STEP_MS * REVEAL_STAGES as u64 + REVEAL_HOLD_MS;
 /// Cursor blink half-period.
 pub const BLINK_INTERVAL_MS: u64 = 500;
+/// Cells reserved for the clickable Send button on the composer border.
+pub const SEND_BUTTON_WIDTH: u16 = 8;
+
+/// Whether a terminal cell lies inside a rectangle.
+pub fn rect_contains(rect: ratatui::layout::Rect, column: u16, row: u16) -> bool {
+    column >= rect.x && column < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
+}
 
 pub const HOME_OPTIONS: [&str; 10] = [
     "Continue in current folder",
@@ -74,6 +81,8 @@ pub enum Key {
     Enter,
     /// Enter with Alt (or Shift where the terminal reports it): newline.
     AltEnter,
+    /// Enter with Ctrl where the terminal reports it: explicit send.
+    CtrlEnter,
     Esc,
     Up,
     Down,
@@ -93,6 +102,8 @@ pub enum Key {
     CtrlB,
     CtrlF,
     CtrlE,
+    /// Explicit send that does not depend on Alt being reported.
+    CtrlS,
     CtrlN,
     CtrlO,
     CtrlA,
@@ -232,6 +243,9 @@ pub struct ApprovalPrompt {
     pub selected: usize,
     /// First visible detail line when the wrapped content does not fit.
     pub scroll: usize,
+    /// Enter and letter shortcuts only act after explicit navigation: a split
+    /// paste arriving as a key stream cannot approve sharing by itself.
+    pub armed: bool,
 }
 
 impl ApprovalPrompt {
@@ -1372,9 +1386,22 @@ pub struct AppState {
     /// Keyboard focus: the sidebar captures keys while it is open unless the
     /// user clicked back into the composer.
     pub composer_focused: bool,
-    /// Deliberate multiline draft mode: Enter adds a line, Alt+Enter sends.
-    /// A split paste can never submit the first line while it is on.
+    /// Deliberate multiline draft mode: Enter adds a line, Ctrl+S (or
+    /// Alt+Enter) sends. On by default on Windows; Ctrl+E toggles it. A split
+    /// paste can never submit the first line while it is on.
     pub multiline_draft: bool,
+    /// Pointer is over the visible Send button.
+    pub send_hover: bool,
+    /// Launch-relative time the in-flight provider request started.
+    pub request_started_ms: Option<u64>,
+    /// Measured duration of the last request that failed or was cancelled, so
+    /// the elapsed time is reconciled instead of silently disappearing.
+    pub last_request_elapsed_ms: Option<u64>,
+    /// Latest engine progress report for the active run.
+    pub agent_progress: Option<crate::agent::ProgressUpdate>,
+    /// Launch-relative time of the last engine event or streamed delta, for
+    /// the delay notice.
+    pub agent_last_event_ms: u64,
     /// A repair announcement that belongs after the failed tool's result
     /// line, so the activity log stays chronological.
     pub pending_repair: Option<String>,
@@ -1758,6 +1785,11 @@ impl AppState {
             sidebar_rename_id: None,
             composer_focused: true,
             multiline_draft: false,
+            send_hover: false,
+            request_started_ms: None,
+            last_request_elapsed_ms: None,
+            agent_progress: None,
+            agent_last_event_ms: 0,
             pending_repair: None,
             active_session: None,
             parked_draft: None,
@@ -1806,6 +1838,16 @@ impl AppState {
         self.notice = Some(Notice::new(kind, text, self.elapsed_ms));
     }
 
+    /// Apply the platform's safe composition default once at startup.
+    ///
+    /// Windows terminals deliver Win+V style pastes as a character and Enter
+    /// key stream, so Enter must not send there by default. Ctrl+E still
+    /// toggles the single-line binding, and an explicit send (Ctrl+S,
+    /// Ctrl+Enter, Alt+Enter or the Send button) always works.
+    pub fn apply_terminal_defaults(&mut self) {
+        self.multiline_draft = cfg!(windows);
+    }
+
     pub fn notice_text(&self) -> Option<&str> {
         self.notice.as_ref().map(|notice| notice.text.as_str())
     }
@@ -1851,6 +1893,19 @@ impl AppState {
     /// Whether the empty-state home composition is showing.
     pub fn at_home(&self) -> bool {
         self.transcript.is_empty() && self.composer.is_empty()
+    }
+
+    /// The visible Send button: the right end of the composer's bottom border.
+    /// Rendering and hit-testing both use this one rectangle.
+    pub fn send_button_rect(&self) -> ratatui::layout::Rect {
+        let composer = self.composer_rect();
+        let width = SEND_BUTTON_WIDTH.min(composer.width.saturating_sub(2));
+        ratatui::layout::Rect::new(
+            composer.x + composer.width.saturating_sub(1 + width),
+            composer.y + composer.height.saturating_sub(1),
+            width,
+            1,
+        )
     }
 
     /// The composer rectangle in the current state: part of the home
@@ -2127,6 +2182,13 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                         state.sidebar_hover =
                             crate::tui::render::sidebar::session_row_at(state, column, row);
                     }
+                    let no_modal = state.patch_review.is_none()
+                        && state.verification.is_none()
+                        && state.isolation.is_none()
+                        && state.approval.is_none()
+                        && !state.preferences_open;
+                    state.send_hover =
+                        no_modal && rect_contains(state.send_button_rect(), column, row);
                 }
                 _ => {}
             }
@@ -2326,6 +2388,12 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                             state.sidebar_open = false;
                             state.composer_focused = true;
                         }
+                    }
+                    if rect_contains(state.send_button_rect(), column, row) {
+                        // The visible button is an explicit send, exactly like
+                        // the keyboard one.
+                        state.composer_focused = true;
+                        return chat_send(state);
                     }
                     if composer_pointer(state, column, row, false) {
                         state.composer_focused = true;
@@ -4019,7 +4087,10 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
     // Commands stay available while a request runs (quit, status, cancel by
     // /new's refusal); only ordinary messages wait for the active request.
     let trimmed = text.trim();
-    if trimmed.starts_with('/') {
+    // A command is one deliberate line. A pasted block that happens to start
+    // with "/" is message text, never a command whose arguments are silently
+    // dropped.
+    if trimmed.starts_with('/') && !trimmed.contains('\n') {
         state.composer.clear();
         return execute_command(state, trimmed);
     }
@@ -4034,6 +4105,10 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
     let request_id = state.next_request_id;
     state.next_request_id += 1;
     state.turn_id += 1;
+    state.request_started_ms = Some(state.elapsed_ms);
+    state.last_request_elapsed_ms = None;
+    state.agent_last_event_ms = state.elapsed_ms;
+    state.agent_progress = None;
     // With an authorized project, an ordinary question runs through the
     // engine agent loop (the model decides whether tools are useful).
     // Without one, it stays a plain chat request.
@@ -4473,7 +4548,7 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
                 help.push_str(command.name);
                 help.push(' ');
             }
-            help.push_str("| Enter send · Alt+Enter/Shift+Enter newline · Esc cancel or close popup · Ctrl+K palette · Ctrl+N new chat · Ctrl+B sidebar · PgUp/PgDn scroll · Ctrl+L latest · Ctrl+V paste · Ctrl+Z undo · /copy copies the last code block");
+            help.push_str("| Enter newline in multiline mode · Ctrl+S sends · Alt+Enter/Shift+Enter newline · Ctrl+E toggles multiline · Esc cancel or close popup · Ctrl+K palette · Ctrl+N new chat · Ctrl+B sidebar · PgUp/PgDn scroll · Ctrl+L latest · Ctrl+V paste · Ctrl+Z undo · /copy copies the last code block");
             state.notify(NoticeKind::Info, help);
             Vec::new()
         }
@@ -4904,6 +4979,25 @@ fn approval_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     let Some(mut prompt) = state.approval.clone() else {
         return Vec::new();
     };
+    // Decisions never come from a pasted key stream: Enter and the letter
+    // shortcuts only act after explicit navigation (Tab, arrows or a click).
+    let shortcut = matches!(
+        key,
+        Key::Enter
+            | Key::Char('y')
+            | Key::Char('Y')
+            | Key::Char('1')
+            | Key::Char('2')
+            | Key::Char('3')
+    );
+    if shortcut && !prompt.armed {
+        state.approval = Some(prompt);
+        state.notify(
+            NoticeKind::Info,
+            "Use Tab or the arrows to choose an action first; Enter activates the focused one.",
+        );
+        return Vec::new();
+    }
     match key {
         Key::Esc | Key::Char('n') | Key::Char('N') => {
             resolve_approval(state, ApprovalDecision::Deny)
@@ -4913,11 +5007,13 @@ fn approval_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             resolve_approval(state, decision)
         }
         Key::Left | Key::Up | Key::BackTab => {
+            prompt.armed = true;
             prompt.selected = prompt.selected.saturating_sub(1);
             state.approval = Some(prompt);
             Vec::new()
         }
         Key::Right | Key::Down | Key::Tab => {
+            prompt.armed = true;
             prompt.selected = (prompt.selected + 1).min(2);
             state.approval = Some(prompt);
             Vec::new()
@@ -5504,7 +5600,13 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
     if state.agent_active != Some(request_id) {
         return Vec::new();
     }
+    // Any event is fresh evidence of progress for the delay notice.
+    state.agent_last_event_ms = state.elapsed_ms;
     match event {
+        AgentEvent::Progress(update) => {
+            state.agent_progress = Some(*update);
+            Vec::new()
+        }
         AgentEvent::State(agent_state) => {
             use crate::agent::AgentState;
             state.agent_state = Some(agent_state);
@@ -5604,6 +5706,7 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
                 request: *request,
                 selected: 0,
                 scroll: 0,
+                armed: false,
             });
             Vec::new()
         }
@@ -5737,6 +5840,9 @@ fn verification_update(
 
 fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -> Vec<Effect> {
     state.agent_active = None;
+    state.last_request_elapsed_ms = Some(outcome.stats.total_ms);
+    state.request_started_ms = None;
+    state.agent_progress = None;
     state.approval = None;
     state.patch_review = None;
     state.verification = None;
@@ -5815,17 +5921,36 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
             crate::agent::TaskOutcome::Failed => NoticeKind::Error,
             crate::agent::TaskOutcome::Blocked
             | crate::agent::TaskOutcome::VerificationFailed
-            | crate::agent::TaskOutcome::PartiallyCompleted => NoticeKind::Warning,
+            | crate::agent::TaskOutcome::PartiallyCompleted
+            | crate::agent::TaskOutcome::NoChanges => NoticeKind::Warning,
             _ => NoticeKind::Info,
         };
-        state.notify(
-            kind,
-            format!(
+        let text = match outcome.task {
+            crate::agent::TaskOutcome::NoChanges => String::from(
+                "no changes made · the model inspected the project but proposed no edit. \
+                 Next: make the request more specific, or ask it to explain what it found.",
+            ),
+            _ => format!(
                 "{} · the model turn {}.",
                 outcome.task.label(),
                 outcome.stop.label()
             ),
-        );
+        };
+        state.notify(kind, text);
+    }
+    // Keep the request editable for a retry: a run that changed nothing puts
+    // the question back into an empty composer instead of losing it.
+    if matches!(outcome.task, crate::agent::TaskOutcome::NoChanges) && state.composer.is_empty() {
+        if let Some(question) = state
+            .transcript
+            .iter()
+            .rev()
+            .find(|entry| entry.role == ChatRole::User && !entry.text.is_empty())
+            .map(|entry| entry.text.clone())
+        {
+            state.composer.insert(&question);
+            state.composer.draft_end();
+        }
     }
     state.chat_phase = match &outcome.stop {
         AgentStopReason::Completed => ChatPhase::Completed {
@@ -5889,6 +6014,24 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
                 NoticeKind::Warning,
                 "The answer cites no observed project evidence; treat it as unverified.",
             );
+        }
+    }
+    // An empty streamed placeholder is not an answer: remove it instead of
+    // leaving a blank assistant bubble under a completed label.
+    if outcome
+        .answer
+        .as_ref()
+        .map(|answer| answer.text.trim().is_empty())
+        .unwrap_or(true)
+    {
+        if let Some(index) = state
+            .transcript
+            .iter()
+            .rposition(|entry| entry.role == ChatRole::Assistant && entry.owned_by(request_id))
+        {
+            if state.transcript[index].text.trim().is_empty() {
+                state.transcript.remove(index);
+            }
         }
     }
     match &outcome.stop {
@@ -5958,6 +6101,11 @@ fn cancel_active(state: &mut AppState, reason: CancelReason) -> Vec<Effect> {
     state.patch_review = None;
     state.verification = None;
     state.isolation = None;
+    // Reconcile the elapsed time of the cancelled wait instead of dropping it.
+    state.last_request_elapsed_ms = state
+        .request_started_ms
+        .map(|started| state.elapsed_ms.saturating_sub(started));
+    state.request_started_ms = None;
     state.chat_phase = ChatPhase::Cancelled { request_id, reason };
     // Only the entry this request owns: an earlier completed answer keeps its
     // state no matter where it sits in the transcript.
@@ -6286,32 +6434,38 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             }
         }
         Key::Enter => {
+            if state.multiline_draft {
+                // Safe composition: Enter only ever adds a line, so a paste
+                // that arrives as characters plus Enter cannot submit its
+                // first line and cannot run a pasted slash command. Slash
+                // commands stay available through an explicit send (Ctrl+S,
+                // Ctrl+Enter, Alt+Enter or the Send button).
+                state.composer.newline();
+                return Vec::new();
+            }
             if !suggestions.is_empty() && !state.suggestions_dismissed {
                 let text = state.composer.text();
                 // An exact command name always runs as typed, even when it is
                 // a prefix of a longer registered command (/search vs
                 // /search-code).
-                if commands::find(&text).is_some() {
+                if text.trim() == text && commands::find(&text).is_some() {
                     state.composer.clear();
                     return execute_command(state, &text);
                 }
                 complete_slash(state);
                 return Vec::new();
             }
-            if state.multiline_draft {
-                // Deliberate multiline mode: a pasted block that arrives as
-                // characters and Enter can never send the first line.
-                state.composer.newline();
-                return Vec::new();
-            }
             chat_send(state)
         }
+        // The explicit send key: reliable even where Alt+Enter is not
+        // reported distinctly by the terminal.
+        Key::CtrlS | Key::CtrlEnter => chat_send(state),
         Key::CtrlE => {
             state.multiline_draft = !state.multiline_draft;
             state.notify(
                 NoticeKind::Info,
                 if state.multiline_draft {
-                    "Multiline draft: Enter adds a line, Alt+Enter sends."
+                    "Multiline draft: Enter adds a line, Ctrl+S or Alt+Enter sends."
                 } else {
                     "Single-line draft: Enter sends, Alt+Enter adds a line."
                 },
@@ -7036,6 +7190,53 @@ mod tests {
         // Ctrl+E returns to the single-line binding.
         reduce(&mut app, AppEvent::Key(Key::CtrlE));
         assert!(!app.multiline_draft);
+    }
+
+    #[test]
+    fn safe_composition_is_the_windows_default() {
+        let mut app = chat_state();
+        assert!(
+            !app.multiline_draft,
+            "the raw default is the legacy binding"
+        );
+        app.apply_terminal_defaults();
+        assert_eq!(
+            app.multiline_draft,
+            cfg!(windows),
+            "Windows terminals deliver split pastes as key streams"
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_and_ctrl_s_send_in_either_mode() {
+        for multiline in [true, false] {
+            for key in [Key::CtrlS, Key::CtrlEnter] {
+                let mut app = chat_state();
+                app.multiline_draft = multiline;
+                app.composer.insert("hello");
+                let effects = reduce(&mut app, AppEvent::Key(key));
+                assert!(
+                    effects
+                        .iter()
+                        .any(|effect| matches!(effect, Effect::SendChat { .. })),
+                    "multiline={multiline} key={key:?}: {effects:?}"
+                );
+                assert!(app.composer.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_enter_never_runs_a_slash_command() {
+        let mut app = chat_state();
+        app.multiline_draft = true;
+        for character in "/status".chars() {
+            reduce(&mut app, AppEvent::Key(Key::Char(character)));
+        }
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(app.composer.text(), "/status\n");
+        assert!(app.notice.is_none());
     }
 
     #[test]
@@ -8201,6 +8402,47 @@ mod tests {
             stats: crate::agent::AgentStats::default(),
             partial_text: String::new(),
         }
+    }
+
+    #[test]
+    fn no_changes_restores_the_request_and_warns() {
+        let mut app = agent_state(31);
+        app.transcript.push(TranscriptEntry::owned(
+            ChatRole::User,
+            "Fix the failing test",
+            31,
+        ));
+        app.composer.clear();
+        let mut outcome = answer_outcome("I only read the files.");
+        outcome.task = crate::agent::TaskOutcome::NoChanges;
+        feed_agent(&mut app, 31, AgentEvent::Finished(Box::new(outcome)));
+        assert_eq!(app.composer.text(), "Fix the failing test");
+        let notice = app.notice.as_ref().expect("a warning notice");
+        assert_eq!(notice.kind, NoticeKind::Warning);
+        assert!(notice.text.contains("no changes made"), "{}", notice.text);
+        assert_eq!(
+            app.last_task_outcome,
+            Some(crate::agent::TaskOutcome::NoChanges)
+        );
+    }
+
+    #[test]
+    fn a_new_draft_is_not_clobbered_by_a_no_changes_run() {
+        let mut app = agent_state(32);
+        app.transcript.push(TranscriptEntry::owned(
+            ChatRole::User,
+            "Fix the failing test",
+            32,
+        ));
+        app.composer.insert("something the owner typed meanwhile");
+        let mut outcome = answer_outcome("I only read the files.");
+        outcome.task = crate::agent::TaskOutcome::NoChanges;
+        feed_agent(&mut app, 32, AgentEvent::Finished(Box::new(outcome)));
+        assert_eq!(
+            app.composer.text(),
+            "something the owner typed meanwhile",
+            "the owner's new draft wins"
+        );
     }
 
     #[test]
@@ -9593,6 +9835,7 @@ mod tests {
             request,
             selected: 0,
             scroll: 0,
+            armed: false,
         });
         let max = app
             .approval

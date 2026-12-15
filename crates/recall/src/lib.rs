@@ -11,6 +11,7 @@ pub mod async_transport;
 pub mod atlas;
 pub mod auth;
 pub mod chat;
+pub mod checkpoint;
 pub mod civil;
 pub mod comparison;
 pub mod demo;

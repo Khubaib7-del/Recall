@@ -200,16 +200,30 @@ pub fn agent_activity_label(state: crate::agent::AgentState) -> &'static str {
     }
 }
 
-/// One row of the activity indicator: a shimmering infinity mark, the state
-/// label and measured elapsed time. Only real engine states are shown.
+/// A waiting period with no new engine event for this long is called out.
+pub const DELAY_NOTICE_MS: u64 = 10_000;
+
+fn format_remaining(ms: u64) -> String {
+    let seconds = ms.div_ceil(1000);
+    if seconds >= 60 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// One row of the activity indicator: an animated silk mark, the measured
+/// state, the request number, the engine's last actual step, remaining time,
+/// a delay notice and the cancel affordance. Only real engine facts are shown.
 pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
+    let active = state.chat_phase.is_active();
     // Once a run ends, what is shown is what the task achieved - not the
     // model's turn lifecycle, which always says "Completed".
     let agent_label = match (state.agent_active, state.last_task_outcome) {
         (None, Some(task)) => Some(task.label()),
         _ => state.agent_state.map(agent_activity_label),
     };
-    let label = match agent_label {
+    let mut label = match agent_label {
         Some(label) => label,
         None => match &state.chat_phase {
             ChatPhase::Idle => return None,
@@ -221,8 +235,20 @@ pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
             ChatPhase::Failed { .. } => "Failed",
         },
     };
+    // Receiving real streamed text is a distinct measured state from waiting
+    // for the first response.
+    if active && matches!(state.chat_phase, ChatPhase::Generating { .. }) {
+        if let Some(crate::agent::AgentState::WaitingForProvider) = state.agent_state {
+            label = "Receiving answer";
+        }
+    }
     // Travelling shimmer between brand colors; blue only in the text accent.
-    let step = (state.elapsed_ms / 160) % 6;
+    // Reduced motion keeps the mark static and removes the waiting dots.
+    let step = if state.reduced_motion {
+        0
+    } else {
+        (state.elapsed_ms / 160) % 6
+    };
     let mark_color = match step {
         0 | 1 => theme.peach,
         2 | 3 => theme.assistant,
@@ -233,6 +259,12 @@ pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
         2 | 3 => theme.assistant,
         _ => theme.iris,
     };
+    let dots = if active && !state.reduced_motion {
+        ".".repeat(((state.elapsed_ms / 400) % 4) as usize)
+    } else {
+        String::new()
+    };
+    let muted = |text: String| Span::styled(text, Style::default().fg(theme.muted));
     let elapsed = match (&state.chat_phase, state.agent_started_ms) {
         // A running agent is timed from its submission, across requests.
         (_, Some(started)) => Some(format!(
@@ -249,14 +281,51 @@ pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
         (ChatPhase::Completed { elapsed_ms, .. }, None) => {
             Some(format!("  {:.1}s", *elapsed_ms as f64 / 1000.0))
         }
+        // A failed or cancelled wait still shows how long it actually took.
+        (ChatPhase::Cancelled { .. } | ChatPhase::Failed { .. }, None) => state
+            .last_request_elapsed_ms
+            .or(state
+                .request_started_ms
+                .map(|started| state.elapsed_ms.saturating_sub(started)))
+            .map(|ms| format!("  {:.1}s", ms as f64 / 1000.0)),
         _ => None,
     };
     let mut spans = vec![
-        Span::styled(" ∞ ", Style::default().fg(mark_color)),
+        Span::styled(format!(" ∞{dots} "), Style::default().fg(mark_color)),
         Span::styled(label, Style::default().fg(text_color)),
     ];
+    if let Some(progress) = &state.agent_progress {
+        if active {
+            spans.push(muted(format!("  request {}", progress.request)));
+            if let Some(remaining) = progress.remaining_ms {
+                // The report is a snapshot: subtract the quiet time since it
+                // arrived so the remaining time never freezes.
+                let quiet = state.elapsed_ms.saturating_sub(state.agent_last_event_ms);
+                spans.push(muted(format!(
+                    " · {} left",
+                    format_remaining(remaining.saturating_sub(quiet))
+                )));
+            }
+            if !progress.detail.is_empty() {
+                spans.push(muted(format!(" · {}", progress.detail)));
+            }
+        }
+    }
     if let Some(elapsed) = elapsed {
-        spans.push(Span::styled(elapsed, Style::default().fg(theme.muted)));
+        spans.push(muted(elapsed));
+    }
+    if active {
+        let quiet = state.elapsed_ms.saturating_sub(state.agent_last_event_ms);
+        if quiet >= DELAY_NOTICE_MS {
+            spans.push(Span::styled(
+                format!(
+                    " · delay: nothing new for {}s - the provider may be slow or stalled",
+                    quiet / 1000
+                ),
+                Style::default().fg(theme.rose),
+            ));
+        }
+        spans.push(muted(String::from(" · Esc cancels")));
     }
     if let ChatPhase::Failed { message, .. } = &state.chat_phase {
         spans.push(Span::styled(
@@ -420,6 +489,43 @@ fn draw_composer_at(
         Paragraph::new(composer_content(state, composer_layout, theme)),
         inner,
     );
+    draw_send_button(frame, state, theme, rect);
+}
+
+/// The visible Send control on the composer's bottom border. It is the same
+/// rectangle the mouse handler hit-tests, so what is drawn is what is clickable.
+fn draw_send_button(
+    frame: &mut Frame,
+    state: &AppState,
+    theme: &Theme,
+    composer: ratatui::layout::Rect,
+) {
+    let width = crate::tui::app::SEND_BUTTON_WIDTH.min(composer.width.saturating_sub(2));
+    if width == 0 || composer.height < 2 {
+        return;
+    }
+    let rect = ratatui::layout::Rect::new(
+        composer.x + composer.width.saturating_sub(1 + width),
+        composer.y + composer.height - 1,
+        width,
+        1,
+    );
+    let enabled = !state.composer.is_empty();
+    let style = match (enabled, state.send_hover) {
+        (true, true) => Style::default()
+            .fg(theme.ink)
+            .bg(theme.iris)
+            .add_modifier(Modifier::BOLD),
+        (true, false) => Style::default()
+            .fg(theme.ink)
+            .bg(theme.peach)
+            .add_modifier(Modifier::BOLD),
+        (false, _) => Style::default().fg(theme.muted).bg(theme.slate),
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled("[ Send ]", style))),
+        rect,
+    );
 }
 
 fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
@@ -428,9 +534,9 @@ fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
     } else if state.chat_phase.is_active() {
         "Esc cancel · PgUp/PgDn scroll · End jump to latest"
     } else if state.multiline_draft {
-        "multiline · Enter newline · Alt+Enter send · Ctrl+E single-line"
+        "multiline · Enter newline · Ctrl+S send · Ctrl+E single-line"
     } else {
-        "Enter send · Alt+Enter newline · Ctrl+E multiline · / commands · Ctrl+K palette"
+        "Enter send · Ctrl+S send · Alt+Enter newline · Ctrl+E multiline · / commands · Ctrl+K palette"
     };
     Line::from(Span::styled(
         format!(" {hint}"),
@@ -1025,6 +1131,95 @@ mod tests {
             .collect();
         assert!(text.contains("Waiting for response"));
         assert!(text.contains("1.5s"));
+    }
+
+    fn line_text(state: &AppState) -> String {
+        activity_line(state, &Theme::graphite())
+            .expect("activity")
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn activity_line_shows_the_request_number_progress_remaining_time_and_cancel() {
+        let mut state = chat_state();
+        state.chat_phase = ChatPhase::Waiting {
+            request_id: 2,
+            started_ms: 0,
+        };
+        state.elapsed_ms = 12_000;
+        state.agent_last_event_ms = 12_000;
+        state.agent_progress = Some(crate::agent::ProgressUpdate {
+            request: 2,
+            remaining_ms: Some(90_000),
+            detail: String::from("tool 2/10 · read src/main.rs"),
+        });
+        let text = line_text(&state);
+        assert!(text.contains("request 2"), "{text}");
+        assert!(text.contains("1m 30s left"), "{text}");
+        assert!(text.contains("tool 2/10"), "{text}");
+        assert!(text.contains("Esc cancels"), "{text}");
+        assert!(!text.contains("delay:"), "{text}");
+    }
+
+    #[test]
+    fn a_quiet_wait_shows_a_delay_notice_and_remaining_time_keeps_ticking() {
+        let mut state = chat_state();
+        state.chat_phase = ChatPhase::Waiting {
+            request_id: 1,
+            started_ms: 0,
+        };
+        state.agent_last_event_ms = 0;
+        state.agent_progress = Some(crate::agent::ProgressUpdate {
+            request: 1,
+            remaining_ms: Some(60_000),
+            detail: String::from("request 1 sent · awaiting the response"),
+        });
+        state.elapsed_ms = 15_000;
+        let text = line_text(&state);
+        assert!(text.contains("delay: nothing new for 15s"), "{text}");
+        // The deadline snapshot ages with the quiet time: 60s - 15s.
+        assert!(text.contains("45s left"), "{text}");
+    }
+
+    #[test]
+    fn reduced_motion_freezes_the_mark_but_keeps_the_state() {
+        let mut state = chat_state();
+        state.reduced_motion = true;
+        state.chat_phase = ChatPhase::Waiting {
+            request_id: 1,
+            started_ms: 0,
+        };
+        let mark = |state: &AppState| {
+            activity_line(state, &Theme::graphite())
+                .expect("activity")
+                .spans[0]
+                .content
+                .to_string()
+        };
+        state.elapsed_ms = 400;
+        let first = mark(&state);
+        state.elapsed_ms = 900;
+        let second = mark(&state);
+        assert_eq!(first, second, "no animation without motion");
+        assert_eq!(first, " ∞ ", "no animated dots either");
+        assert!(line_text(&state).contains("Waiting for response"));
+    }
+
+    #[test]
+    fn a_cancelled_wait_keeps_its_measured_elapsed_time() {
+        let mut state = chat_state();
+        state.chat_phase = ChatPhase::Cancelled {
+            request_id: 1,
+            reason: crate::tui::app::CancelReason::Escape,
+        };
+        state.last_request_elapsed_ms = Some(2_500);
+        state.elapsed_ms = 10_000;
+        let text = line_text(&state);
+        assert!(text.contains("Cancelled"), "{text}");
+        assert!(text.contains("2.5s"), "{text}");
     }
 
     fn buffer_rows(state: &AppState, width: u16, height: u16) -> Vec<Vec<ratatui::buffer::Cell>> {

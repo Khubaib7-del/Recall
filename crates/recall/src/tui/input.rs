@@ -20,6 +20,7 @@ pub fn map_key(key: KeyEvent) -> Key {
         KeyCode::Char('o') if control => Key::CtrlO,
         KeyCode::Char('f') if control => Key::CtrlF,
         KeyCode::Char('e') if control => Key::CtrlE,
+        KeyCode::Char('s') if control => Key::CtrlS,
         KeyCode::Char('a') if control => Key::CtrlA,
         KeyCode::Char('v') if control => Key::CtrlV,
         KeyCode::Char('x') if control => Key::CtrlX,
@@ -40,6 +41,7 @@ pub fn map_key(key: KeyEvent) -> Key {
         KeyCode::End if shift => Key::ShiftEnd,
         KeyCode::Backspace if control => Key::CtrlBackspace,
         KeyCode::Delete if control => Key::CtrlDelete,
+        KeyCode::Enter if control => Key::CtrlEnter,
         KeyCode::Enter if shift => Key::ShiftEnter,
         KeyCode::Char(character) => Key::Char(character),
         KeyCode::Enter

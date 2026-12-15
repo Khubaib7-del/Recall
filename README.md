@@ -179,11 +179,12 @@ Slash commands in the workspace: `/home` `/open` `/projects` `/explorer` `/accou
 
 Keyboard:
 
-- **Composer** - `Enter` send, `Alt+Enter` / `Shift+Enter` newline, `Ctrl+V` paste, `Ctrl+X` cut, `Ctrl+Z` undo, `Ctrl+Y` redo, `Ctrl+A` select all, `Shift+arrows` select, `Ctrl+arrows` words, `Ctrl+Home/End` draft boundaries.
+- **Composer** - `Ctrl+S` (or `Ctrl+Enter`) sends in either mode; on Windows the composer starts in safe multiline mode: `Enter` adds a line, `Ctrl+E` toggles the single-line binding (`Enter` sends, `Alt+Enter` adds a line), `Alt+Enter`/`Shift+Enter` add a line, and the clickable `[ Send ]` button on the composer border always sends. `Ctrl+V` paste, `Ctrl+X` cut, `Ctrl+Z` undo, `Ctrl+Y` redo, `Ctrl+A` select all, `Shift+arrows` select, `Ctrl+arrows` words, `Ctrl+Home/End` draft boundaries.
 - **Workspace** - `Ctrl+K` command palette, `Ctrl+O` open folder, `Ctrl+N` new chat, `Ctrl+B` sidebar, `PgUp/PgDn` scroll, `Ctrl+L` jump to latest, `Esc` cancel or close, `Ctrl+C` copy selection, else cancel, else quit with an empty draft.
 - **Sidebar** - `Up/Down` (`k`/`j`), `Enter` open, `r`/`F2` rename, `d`/`Delete` delete, `n` new chat, `/` or `Ctrl+F` search, `Esc` close.
 - **Edit review** - `Up/Down` select a patch, `y` apply, `n` reject, `a`/`r` decide all, `Enter` confirm (undecided patches are rejected), `Esc` reject all, `PgUp/PgDn`/wheel scroll, `Ctrl+C` cancel the run.
-- **Mouse** - wheel routes by pointer position (sidebar, composer or transcript); clicks open sidebar rows, the New chat entry, palette rows and code headers; the composer supports click, drag and double-click.
+- **Approvals** - clicks work on every option; from the keyboard, `Tab`/arrows arm and move between choices and `Enter` activates only the focused one. `Esc` declines. A pasted key stream cannot decide an approval.
+- **Mouse** - wheel routes by pointer position (sidebar, composer or transcript); clicks open sidebar rows, the New chat entry, palette rows and code headers; the composer supports click, drag and double-click, and the `[ Send ]` button is clickable.
 
 ## Architecture
 

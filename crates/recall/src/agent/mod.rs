@@ -183,6 +183,21 @@ pub enum AgentStopReason {
     NoProgress(String),
 }
 
+/// A measured progress snapshot for the client's activity line.
+///
+/// Only facts the engine actually knows: how many provider requests were
+/// attempted, the remaining run deadline and the last real step. It is never
+/// an estimate of completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressUpdate {
+    /// Provider requests attempted so far in this run (1 while the first is in flight).
+    pub request: usize,
+    /// Milliseconds left before the run deadline, when one exists.
+    pub remaining_ms: Option<u64>,
+    /// The last actual step, in plain words.
+    pub detail: String,
+}
+
 impl AgentStopReason {
     pub fn label(&self) -> &'static str {
         match self {
@@ -326,6 +341,8 @@ pub enum TaskOutcome {
     AwaitingInput,
     /// The run itself failed.
     Failed,
+    /// Changes were requested but the run ended without proposing any.
+    NoChanges,
     /// Changes were proposed but verification never passed.
     VerificationFailed,
     /// The owner cancelled.
@@ -340,6 +357,7 @@ impl TaskOutcome {
             TaskOutcome::Blocked => "task blocked",
             TaskOutcome::AwaitingInput => "awaiting your input",
             TaskOutcome::Failed => "task failed",
+            TaskOutcome::NoChanges => "no changes made",
             TaskOutcome::VerificationFailed => "verification failed",
             TaskOutcome::Cancelled => "task cancelled",
         }
@@ -357,6 +375,7 @@ fn derive_task_outcome(
     answer: Option<&AgentAnswer>,
     observations: &[Observation],
     last_verification: Option<VerificationOutcome>,
+    edit_intent: Option<&'static str>,
 ) -> TaskOutcome {
     match stop {
         AgentStopReason::Cancelled => TaskOutcome::Cancelled,
@@ -399,7 +418,11 @@ fn derive_task_outcome(
                 .collect();
             if edits.is_empty() {
                 // A read-only answer or ordinary conversation: nothing was
-                // promised to be written.
+                // promised to be written. But a request to change something
+                // that produced only reads made no changes - never "completed".
+                if edit_intent.is_some() {
+                    return TaskOutcome::NoChanges;
+                }
                 return TaskOutcome::Completed;
             }
             // The latest candidate is authoritative: an earlier failed
@@ -434,6 +457,76 @@ fn derive_task_outcome(
             }
         }
     }
+}
+
+/// Continuations allowed for a truncated or empty closing turn.
+const MAX_CONTINUATIONS: usize = 2;
+
+/// Imperative verbs that make a message a change request. The list is
+/// deliberately conservative: a match is evidence of intent, not of scope.
+const EDIT_VERBS: &[&str] = &[
+    "fix",
+    "change",
+    "edit",
+    "add",
+    "remove",
+    "delete",
+    "refactor",
+    "implement",
+    "update",
+    "rename",
+    "write",
+    "create",
+    "replace",
+    "modify",
+    "correct",
+    "move",
+    "split",
+    "extract",
+    "rewrite",
+    "patch",
+    "repair",
+    "clean up",
+];
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let boundary = |character: Option<char>| {
+        character.is_none_or(|character| !character.is_alphanumeric() && character != '_')
+    };
+    let mut start = 0;
+    while let Some(index) = haystack[start..].find(needle) {
+        let begin = start + index;
+        let end = begin + needle.len();
+        if boundary(haystack[..begin].chars().next_back())
+            && boundary(haystack[end..].chars().next())
+        {
+            return true;
+        }
+        start = begin + 1;
+    }
+    false
+}
+
+/// The change-request verb in a question, if the message asks for an edit.
+///
+/// A genuine question ("how do I fix X?", "where is the parser?") stays a
+/// question: only imperative requests count as edit intent.
+pub fn edit_intent(question: &str) -> Option<&'static str> {
+    let lower = question.trim().to_lowercase();
+    let interrogative = lower.ends_with('?')
+        && [
+            "how ", "what ", "where ", "why ", "which ", "who ", "when ", "does ", "do ", "is ",
+            "are ", "should ", "can i ",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix));
+    if interrogative {
+        return None;
+    }
+    EDIT_VERBS
+        .iter()
+        .find(|verb| contains_word(&lower, verb))
+        .copied()
 }
 
 /// What a run learned about the credential, from real provider responses.
@@ -475,7 +568,7 @@ impl AgentOutcome {
             AgentStopReason::BudgetExhausted(_) => AgentState::BudgetExhausted,
             _ => AgentState::Failed,
         };
-        let task = derive_task_outcome(&stop, None, &[], None);
+        let task = derive_task_outcome(&stop, None, &[], None, None);
         Self {
             run_id: run_id.into(),
             state,
@@ -545,6 +638,9 @@ pub enum AgentEvent {
     },
     /// Verification progress: approval prompt, stage results, final report.
     Verification(Box<VerificationUpdate>),
+    /// Progress reported mid-run: request number, remaining deadline and the
+    /// last actual step. Purely informational; it never changes a decision.
+    Progress(Box<ProgressUpdate>),
     Usage(Usage),
     /// Terminal event. Always last.
     Finished(Box<AgentOutcome>),
@@ -669,6 +765,9 @@ pub struct AgentConfig {
     pub workspace: WorkspaceSummary,
     pub history: Vec<HistoryMessage>,
     pub limits: AgentLimits,
+    /// Where versioned recovery checkpoints may be persisted. `None` disables
+    /// them; history-off sessions pass `None`.
+    pub checkpoint_dir: Option<std::path::PathBuf>,
 }
 
 /// Internal progress accumulator.
@@ -683,6 +782,9 @@ struct Progress {
     last_verification: Option<VerificationOutcome>,
     /// What the provider responses have said about the credential.
     credential: CredentialOutcome,
+    /// The change-request verb found in the question, if any. A run that only
+    /// read files after such a request made no changes - it did not complete it.
+    edit_intent: Option<&'static str>,
 }
 
 impl Progress {
@@ -693,6 +795,19 @@ impl Progress {
     fn deadline_exceeded(&self) -> bool {
         self.deadline
             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    }
+
+    /// A snapshot for the client's activity line, measured at this instant.
+    fn progress_update(&self, detail: impl Into<String>) -> ProgressUpdate {
+        ProgressUpdate {
+            request: self.stats.requests,
+            remaining_ms: self.deadline.map(|deadline| {
+                deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis() as u64
+            }),
+            detail: detail.into(),
+        }
     }
 
     /// Human review time is not active work: the run deadline is extended by
@@ -734,6 +849,7 @@ impl Progress {
             answer.as_ref(),
             &self.observations,
             self.last_verification,
+            self.edit_intent,
         );
         let outcome = AgentOutcome {
             run_id: std::mem::take(&mut self.run_id),
@@ -795,7 +911,12 @@ pub async fn run_agent<T: AgentTransport>(
         started: std::time::Instant::now(),
         last_verification: None,
         credential: CredentialOutcome::Unknown,
+        edit_intent: edit_intent(&config.question),
     };
+    // Bounded continuations of a truncated or empty closing turn.
+    let mut continuations = 0usize;
+    // Text received before a continuation, joined with the final part.
+    let mut continued_text = String::new();
     let mut run_consent = RunConsent::new(&consent);
     let mut conversation = Conversation::new(
         &config.workspace,
@@ -885,6 +1006,14 @@ pub async fn run_agent<T: AgentTransport>(
             }
         }
         progress.stats.requests += 1;
+        emit(
+            events,
+            AgentEvent::Progress(Box::new(progress.progress_update(format!(
+                "request {} sent · awaiting the response",
+                progress.stats.requests
+            )))),
+        )
+        .await;
         let mut cancel_select = cancel.clone();
         // A cloned sender keeps the call future from borrowing `events`, so
         // the ending branches can still emit.
@@ -990,8 +1119,64 @@ pub async fn run_agent<T: AgentTransport>(
 
         if reply.tool_calls.is_empty() {
             // Closing turn: a final answer (or a question, or a refusal).
-            let answer =
-                resolve_answer(AnswerKind::Answer, reply.content.clone(), &progress.known());
+            let finish = reply.finish_reason.as_deref();
+            let empty = reply.content.trim().is_empty();
+            if finish == Some("content_filter") {
+                return progress
+                    .finish(
+                        events,
+                        AgentStopReason::Failed(String::from(
+                            "the provider filtered the reply (content_filter); nothing is shown as an answer",
+                        )),
+                        None,
+                    )
+                    .await;
+            }
+            // A truncated or empty turn is not a final answer. Nothing is
+            // claimed as completed; the draft stays in the conversation and a
+            // bounded continuation is attempted only within the run's budget.
+            if finish == Some("length") || empty {
+                let continuable = continuations < MAX_CONTINUATIONS;
+                if continuable
+                    && !*cancel.borrow()
+                    && !progress.deadline_exceeded()
+                    && progress.stats.requests < config.limits.max_requests
+                {
+                    continuations += 1;
+                    continued_text.push_str(&reply.content);
+                    let mut group = Vec::new();
+                    if !reply.content.is_empty() {
+                        group.push(AgentMessage::Assistant(reply.content.clone()));
+                    }
+                    group.push(AgentMessage::User(if finish == Some("length") {
+                        String::from(
+                            "[protocol] Your previous reply was cut off by the output limit. \
+                             Continue exactly where it stopped; do not repeat text already written.",
+                        )
+                    } else {
+                        String::from(
+                            "[protocol] Your previous reply was empty. Answer the user's request \
+                             or call a tool; do not return an empty reply.",
+                        )
+                    }));
+                    conversation.push_group(group);
+                    continue 'run;
+                }
+                let why = if finish == Some("length") {
+                    "the model's reply hit the output limit and could not be completed"
+                } else {
+                    "the model returned an empty reply"
+                };
+                progress.partial_text = format!("{continued_text}{}", reply.content);
+                return progress
+                    .finish(events, AgentStopReason::NoProgress(String::from(why)), None)
+                    .await;
+            }
+            let answer = resolve_answer(
+                AnswerKind::Answer,
+                format!("{continued_text}{}", reply.content),
+                &progress.known(),
+            );
             emit(events, AgentEvent::State(AgentState::GeneratingAnswer)).await;
             return progress
                 .finish(events, AgentStopReason::Completed, Some(answer))
@@ -1167,6 +1352,13 @@ pub async fn run_agent<T: AgentTransport>(
                 )
                 .await;
                 emit(events, AgentEvent::State(AgentState::AwaitingAuthorization)).await;
+                emit(
+                    events,
+                    AgentEvent::Progress(Box::new(
+                        progress.progress_update("awaiting your sharing approval"),
+                    )),
+                )
+                .await;
                 let mut cancel_wait = cancel.clone();
                 let approval_started = std::time::Instant::now();
                 let consent_deadline = tokio::time::Instant::now() + REVIEW_ALLOWANCE;
@@ -1314,6 +1506,8 @@ pub async fn run_agent<T: AgentTransport>(
                 &mut progress.last_verification,
                 &cancel,
                 &mut progress.deadline,
+                &config.run_id,
+                config.checkpoint_dir.as_deref(),
                 events,
             )
             .await;
@@ -1397,9 +1591,17 @@ pub async fn run_agent<T: AgentTransport>(
                 events,
                 AgentEvent::ToolFinished {
                     call_id: raw.id.clone(),
-                    activity,
+                    activity: activity.clone(),
                     evidence_id,
                 },
+            )
+            .await;
+            emit(
+                events,
+                AgentEvent::Progress(Box::new(progress.progress_update(format!(
+                    "{activity} · tool {}/{}",
+                    progress.stats.tool_calls, config.limits.max_tool_calls
+                )))),
             )
             .await;
         }
@@ -1412,6 +1614,177 @@ enum ApplyStep {
     Report(Box<edit::ApplyReport>),
     Cancelled,
     Deadline,
+}
+
+/// Durable checkpointing for one edit proposal.
+///
+/// Recording a proposal or verification is best-effort (nothing is written
+/// yet); recording the start of a write is not: if the intent cannot be
+/// persisted, the write does not happen.
+struct CheckpointLog {
+    store: Option<crate::checkpoint::CheckpointStore>,
+    run_id: String,
+}
+
+impl CheckpointLog {
+    fn for_proposal(
+        dir: Option<&std::path::Path>,
+        run_id: &str,
+        proposal: &edit::EditProposal,
+    ) -> Self {
+        let store = dir.and_then(|dir| crate::checkpoint::CheckpointStore::open(dir).ok());
+        Self {
+            store,
+            run_id: format!("{run_id}-{}", proposal.proposal_id),
+        }
+    }
+
+    fn begin(&self, workspace_id: &str, proposal: &edit::EditProposal, selection: &[usize]) {
+        let Some(store) = &self.store else { return };
+        if store.load_latest(&self.run_id).ok().flatten().is_some() {
+            return;
+        }
+        let patches = checkpoint_patches(proposal, selection);
+        let _ = store.begin(crate::checkpoint::CheckpointStart {
+            run_id: self.run_id.clone(),
+            workspace_id: workspace_id.to_string(),
+            workspace_digest: checkpoint_inputs_digest(workspace_id, proposal),
+            proposal_id: proposal.proposal_id.clone(),
+            candidate_digest: proposal.binding(),
+            patches,
+        });
+    }
+
+    fn verified(&self, report: &VerificationReport) {
+        let Some(store) = &self.store else { return };
+        let evidence = report.evidence.as_ref();
+        let snapshot_digest = crate::sha256::sha256_hex(
+            evidence
+                .map(|evidence| evidence.request_fingerprints.join("\n"))
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        let evidence_digest = crate::sha256::sha256_hex(
+            evidence
+                .map(|evidence| {
+                    format!(
+                        "{}\n{}",
+                        evidence.outcome.label(),
+                        evidence.receipt_identities.join("\n")
+                    )
+                })
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        let _ = store.transition(
+            &self.run_id,
+            crate::checkpoint::CheckpointChange::Verified {
+                snapshot_digest,
+                evidence_digest,
+                approval_digest: None,
+            },
+        );
+    }
+
+    /// Persist the write intent. Failure is returned: no durable intent, no
+    /// write.
+    fn applying(
+        &self,
+        operation_id: &str,
+        approval_digest: &str,
+        proposal: &edit::EditProposal,
+        selection: &[usize],
+    ) -> Result<(), String> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        if store.load_latest(&self.run_id).ok().flatten().is_none() {
+            self.begin(&proposal.workspace_id, proposal, selection);
+        }
+        // Bind the approval before the write starts.
+        store.transition(
+            &self.run_id,
+            crate::checkpoint::CheckpointChange::Approved {
+                approval_digest: approval_digest.to_string(),
+            },
+        )?;
+        store
+            .transition(
+                &self.run_id,
+                crate::checkpoint::CheckpointChange::Applying {
+                    operation_id: operation_id.to_string(),
+                    patches: checkpoint_patches(proposal, selection),
+                },
+            )
+            .map(|_| ())
+    }
+
+    fn applied(&self, report: &edit::ApplyReport) {
+        let Some(store) = &self.store else { return };
+        let receipts = report
+            .applied
+            .iter()
+            .map(|patch| crate::checkpoint::PatchReceipt {
+                path: patch.path.clone(),
+                new_digest: patch.digest.clone(),
+            })
+            .collect();
+        let _ = store.transition(
+            &self.run_id,
+            crate::checkpoint::CheckpointChange::Applied { receipts },
+        );
+    }
+
+    fn cancelled(&self) {
+        if let Some(store) = &self.store {
+            let _ = store.transition(&self.run_id, crate::checkpoint::CheckpointChange::Cancelled);
+        }
+    }
+
+    fn failed(&self, detail: &str) {
+        if let Some(store) = &self.store {
+            let _ = store.transition(
+                &self.run_id,
+                crate::checkpoint::CheckpointChange::Failed {
+                    detail: detail.to_string(),
+                },
+            );
+        }
+    }
+}
+
+/// The exact patches a recovery would need to resume the approved write.
+fn checkpoint_patches(
+    proposal: &edit::EditProposal,
+    selection: &[usize],
+) -> Vec<crate::checkpoint::CheckpointPatch> {
+    selection
+        .iter()
+        .filter_map(|index| {
+            let patch = proposal.patches.get(*index)?;
+            let bytes = proposal.proposed_bytes(*index)?;
+            Some(crate::checkpoint::CheckpointPatch {
+                path: patch.path.clone(),
+                kind: patch.kind.label().to_string(),
+                base_digest: patch.base_digest.clone(),
+                new_digest: patch.new_digest.clone(),
+                bytes: String::from_utf8_lossy(bytes).into_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Digest of the workspace inputs the candidate was prepared against. A
+/// recovery recomputes it from the current files: any difference is stale.
+fn checkpoint_inputs_digest(workspace_id: &str, proposal: &edit::EditProposal) -> String {
+    let mut text = workspace_id.to_string();
+    for patch in &proposal.patches {
+        text.push('\n');
+        text.push_str(&patch.path);
+        text.push('\0');
+        text.push_str(patch.base_digest.as_deref().unwrap_or("-"));
+    }
+    crate::sha256::sha256_hex(text.as_bytes())
 }
 
 /// Apply the reviewed subset, cancellable and deadline-bounded.
@@ -1828,6 +2201,8 @@ async fn handle_edit_candidate(
     last_verification: &mut Option<VerificationOutcome>,
     cancel: &watch::Receiver<bool>,
     deadline: &mut Option<tokio::time::Instant>,
+    run_id: &str,
+    checkpoint_dir: Option<&std::path::Path>,
     events: &mut Sender<AgentEvent>,
 ) -> EditStep {
     const MAX_FINAL_ROUNDS: usize = 3;
@@ -1906,6 +2281,15 @@ async fn handle_edit_candidate(
     )
     .await;
     emit(events, AgentEvent::State(AgentState::AwaitingPatchReview)).await;
+    // A durable record of the proposal before the owner reviews it: if this
+    // process dies during review, verification or application, recovery can
+    // say exactly what survived and what must not be repeated.
+    let checkpoint = CheckpointLog::for_proposal(checkpoint_dir, run_id, &proposal);
+    checkpoint.begin(
+        scope.workspace_id(),
+        &proposal,
+        &(0..proposal.patch_count()).collect::<Vec<_>>(),
+    );
     if *cancel.borrow() {
         return EditStep::Stop(AgentStopReason::Cancelled);
     }
@@ -1972,6 +2356,7 @@ async fn handle_edit_candidate(
     )
     .await;
     *last_verification = Some(report.outcome);
+    checkpoint.verified(&report);
     // Owner time spent approving stages is not active work.
     if let Some(evidence) = report.evidence.as_ref() {
         let waited = std::time::Duration::from_millis(evidence.approval_ms);
@@ -2093,6 +2478,7 @@ async fn handle_edit_candidate(
             )
             .await;
             *last_verification = Some(report.outcome);
+            checkpoint.verified(&report);
             if *cancel.borrow() || report.outcome == VerificationOutcome::Cancelled {
                 return EditStep::Stop(AgentStopReason::Cancelled);
             }
@@ -2166,9 +2552,40 @@ async fn handle_edit_candidate(
                 })
                 .collect(),
         };
+        // The durable write intent: operation identity bound to the approved
+        // binding and the exact subset. If it cannot be persisted, nothing is
+        // written - an unrecorded write could be repeated after a crash.
+        let operation_id = format!(
+            "apply-{}-{}",
+            proposal.proposal_id,
+            &crate::sha256::sha256_hex(format!("{binding}:{verified_selection:?}").as_bytes())
+                [..12]
+        );
+        if let Err(error) =
+            checkpoint.applying(&operation_id, &binding, &proposal, &verified_selection)
+        {
+            block_outcome(&mut outcome, &proposal, &report);
+            return EditStep::Continue {
+                outcome: Box::new(outcome),
+                note: Some(format!(
+                    "a recovery checkpoint could not be written ({error}); nothing was written"
+                )),
+            };
+        }
         match apply_approved(scope, &proposal, &apply_answer, cancel, *deadline).await {
             ApplyStep::Report(apply_report) => {
                 let apply_report = *apply_report;
+                if apply_report.is_success() {
+                    checkpoint.applied(&apply_report);
+                } else {
+                    checkpoint.failed(
+                        apply_report
+                            .failure
+                            .as_ref()
+                            .map(|failure| failure.label())
+                            .unwrap_or("the write failed"),
+                    );
+                }
                 if !apply_report.is_success() {
                     outcome.status = ToolStatus::Failed;
                     outcome.failure = apply_report.failure.clone();
@@ -2177,11 +2594,15 @@ async fn handle_edit_candidate(
                     edit.apply = Some(apply_report);
                 }
             }
-            ApplyStep::Cancelled => return EditStep::Stop(AgentStopReason::Cancelled),
+            ApplyStep::Cancelled => {
+                checkpoint.cancelled();
+                return EditStep::Stop(AgentStopReason::Cancelled);
+            }
             ApplyStep::Deadline => {
+                checkpoint.failed("the run deadline was reached during the write");
                 return EditStep::Stop(AgentStopReason::BudgetExhausted(String::from(
                     "run deadline reached",
-                )))
+                )));
             }
         }
         *baseline = None;

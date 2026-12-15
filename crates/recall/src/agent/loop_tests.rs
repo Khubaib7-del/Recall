@@ -137,6 +137,8 @@ fn verified_edit_call(
 enum ScriptedReply {
     /// Plain final answer.
     Answer(String),
+    /// A closing turn cut off by the output limit.
+    Truncated(String),
     /// Native tool calls.
     Calls(Vec<RawToolCall>),
     /// Structured-protocol JSON decision.
@@ -231,6 +233,12 @@ impl AgentTransport for ScriptedTransport {
                 finish_reason: Some(String::from("tool_calls")),
                 usage: Usage::default(),
             }),
+            ScriptedReply::Truncated(text) => Ok(AgentModelReply {
+                content: text,
+                tool_calls: Vec::new(),
+                finish_reason: Some(String::from("length")),
+                usage: Usage::default(),
+            }),
             ScriptedReply::Structured(json) => {
                 let (content, calls) = super::protocol::parse(&json)?;
                 if streaming && !content.is_empty() {
@@ -279,6 +287,7 @@ struct Harness {
     scope: Arc<AuthorizedScope>,
     cancel_tx: watch::Sender<bool>,
     cancel_rx: watch::Receiver<bool>,
+    question: Option<String>,
 }
 
 impl Harness {
@@ -291,13 +300,20 @@ impl Harness {
             scope,
             cancel_tx,
             cancel_rx,
+            question: None,
         }
+    }
+
+    /// Use a different user question (e.g. an explicit change request).
+    fn asking(mut self, question: &str) -> Self {
+        self.question = Some(question.to_string());
+        self
     }
 
     fn config(&self, limits: AgentLimits) -> AgentConfig {
         AgentConfig {
             run_id: String::from("run-test"),
-            question: question().to_string(),
+            question: self.question.as_deref().unwrap_or(question()).to_string(),
             workspace: WorkspaceSummary {
                 id: self.scope.workspace_id().to_string(),
                 name: String::from("demo"),
@@ -305,6 +321,7 @@ impl Harness {
             },
             history: Vec::new(),
             limits,
+            checkpoint_dir: None,
         }
     }
 
@@ -1500,6 +1517,7 @@ mod tests {
         },
         history: Vec::new(),
         limits: limits(),
+        checkpoint_dir: None,
     };
     let run = tokio::spawn(async move {
         run_agent(
@@ -1689,6 +1707,7 @@ mod tests {
         },
         history: Vec::new(),
         limits: limits(),
+        checkpoint_dir: None,
     };
     let run = tokio::spawn(async move {
         run_agent(
@@ -2153,4 +2172,155 @@ async fn a_cross_workspace_observation_reference_is_refused() {
     let error =
         resolve_edit_references(&mut edit_call, &[observation], &harness.scope).unwrap_err();
     assert!(error.contains("another workspace"), "{error}");
+}
+
+// ---- Closing-turn integrity and task outcomes (PR #34) ----
+
+#[tokio::test]
+async fn a_truncated_closing_turn_is_continued_and_the_text_is_joined() {
+    let harness = Harness::new("truncated");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Truncated(String::from("The answer starts here and ")),
+        ScriptedReply::Answer(String::from("continues here.")),
+    ]);
+    let (outcome, _events) = harness
+        .run_with(&transport, ProviderConsent::new(), Vec::new(), limits())
+        .await;
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    assert_eq!(outcome.stats.requests, 2);
+    assert_eq!(
+        outcome.answer.unwrap().text,
+        "The answer starts here and continues here."
+    );
+    // The continuation request carries the partial text and the instruction.
+    let requests = transport.requests();
+    assert!(requests[1].messages.iter().any(
+        |message| matches!(message, AgentMessage::Assistant(text) if text == "The answer starts here and ")
+    ));
+    assert!(requests[1]
+        .messages
+        .iter()
+        .any(|message| matches!(message, AgentMessage::User(text) if text.contains("cut off"))));
+}
+
+#[tokio::test]
+async fn a_reply_that_stays_truncated_stops_without_completing() {
+    let harness = Harness::new("truncated-stop");
+    let transport = ScriptedTransport::native(
+        (0..4)
+            .map(|_| ScriptedReply::Truncated(String::from("still going ")))
+            .collect(),
+    );
+    let (outcome, _events) = harness
+        .run_with(&transport, ProviderConsent::new(), Vec::new(), limits())
+        .await;
+    assert!(
+        matches!(outcome.stop, AgentStopReason::NoProgress(_)),
+        "{:?}",
+        outcome.stop
+    );
+    assert!(!outcome.task.is_success());
+    // The partial text is kept as evidence of what was actually received.
+    assert!(outcome.partial_text.contains("still going"));
+}
+
+#[tokio::test]
+async fn an_empty_closing_turn_is_repaired_and_never_completed_as_an_empty_answer() {
+    let harness = Harness::new("empty");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Answer(String::new()),
+        ScriptedReply::Answer(String::from("A real answer.")),
+    ]);
+    let (outcome, _events) = harness
+        .run_with(&transport, ProviderConsent::new(), Vec::new(), limits())
+        .await;
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    // A continuation, not a protocol repair: the turn was empty, not invalid.
+    assert_eq!(outcome.stats.requests, 2);
+    assert_eq!(outcome.answer.unwrap().text, "A real answer.");
+}
+
+#[tokio::test]
+async fn a_reply_that_stays_empty_stops_without_completing() {
+    let harness = Harness::new("empty-stop");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Answer(String::new()),
+        ScriptedReply::Answer(String::new()),
+        ScriptedReply::Answer(String::new()),
+    ]);
+    let (outcome, _events) = harness
+        .run_with(&transport, ProviderConsent::new(), Vec::new(), limits())
+        .await;
+    assert!(matches!(outcome.stop, AgentStopReason::NoProgress(_)));
+    assert!(!outcome.task.is_success());
+}
+
+#[tokio::test]
+async fn an_edit_request_with_only_reads_reports_no_changes() {
+    let harness = Harness::new("nochanges").asking("Fix the failing test in src/main.rs");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![read_call("src/main.rs")]),
+        ScriptedReply::Answer(String::from(
+            "The assertion expects the old value, so it fails.",
+        )),
+    ]);
+    let (outcome, _events) = harness
+        .run_with(&transport, session_consent(), Vec::new(), limits())
+        .await;
+    // The model turn closed normally, but the requested change did not happen.
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    assert_eq!(outcome.task, TaskOutcome::NoChanges);
+    assert!(!outcome.task.is_success());
+}
+
+#[tokio::test]
+async fn an_ordinary_question_after_reads_still_completes() {
+    let harness = Harness::new("qa");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![read_call("src/session_store.rs")]),
+        ScriptedReply::Answer(String::from(
+            "History is stored in src/session_store.rs [E1].",
+        )),
+    ]);
+    let (outcome, _events) = harness
+        .run_with(&transport, session_consent(), Vec::new(), limits())
+        .await;
+    assert_eq!(outcome.task, TaskOutcome::Completed);
+    assert!(outcome.task.is_success());
+}
+
+#[tokio::test]
+async fn progress_events_report_the_request_number_and_remaining_time() {
+    let harness = Harness::new("progress");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![read_call("src/main.rs")]),
+        ScriptedReply::Answer(String::from("done")),
+    ]);
+    let (_outcome, events) = harness
+        .run_with(&transport, session_consent(), Vec::new(), limits())
+        .await;
+    let updates: Vec<ProgressUpdate> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Progress(update) => Some((**update).clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        updates
+            .iter()
+            .any(|update| update.request == 1 && update.detail.contains("request 1")),
+        "{updates:?}"
+    );
+    assert!(
+        updates.iter().any(|update| update.request == 2),
+        "{updates:?}"
+    );
+    assert!(
+        updates
+            .iter()
+            .any(|update| update.detail.contains("tool 1/")),
+        "{updates:?}"
+    );
+    assert!(updates.iter().all(|update| update.remaining_ms.is_some()));
 }
