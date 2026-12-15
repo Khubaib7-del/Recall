@@ -679,10 +679,7 @@ impl CheckpointStore {
 
     /// Latest record of every run that belongs to this workspace identity.
     /// Unreadable runs are returned as errors instead of disappearing.
-    pub fn for_workspace(
-        &self,
-        workspace_id: &str,
-    ) -> Result<Vec<DiscoveredRun>, String> {
+    pub fn for_workspace(&self, workspace_id: &str) -> Result<Vec<DiscoveredRun>, String> {
         let mut out = Vec::new();
         for run in self.runs()? {
             match self.load_latest(&run) {
