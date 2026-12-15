@@ -9,7 +9,10 @@ use ratatui::layout::Rect;
 
 pub const WORKSPACE_HOME_OPTION_WIDTH: u16 = 40;
 pub const WORKSPACE_HOME_OPTION_GAP: u16 = 2;
-pub const LOGO_ROWS: u16 = 5;
+/// Widest the Silk mark is drawn on the workspace home.
+pub const HOME_MARK_MAX_WIDTH: u16 = 32;
+/// Below this width the mark is illegible; it is omitted instead.
+pub const HOME_MARK_MIN_WIDTH: u16 = 16;
 pub const AUTH_PANEL_WIDTH: u16 = 50;
 
 /// Columns of home actions: two on wide terminals, one otherwise.
@@ -21,20 +24,6 @@ pub fn workspace_home_columns(width: u16) -> usize {
     }
 }
 
-/// The mark is dropped on short terminals so every action stays reachable.
-pub fn workspace_home_logo_rows(height: u16) -> u16 {
-    if height >= 26 {
-        LOGO_ROWS
-    } else {
-        0
-    }
-}
-
-/// Rows above the action list: optional mark, title, directory, status.
-pub fn workspace_home_header_height(height: u16) -> u16 {
-    workspace_home_logo_rows(height) + 3
-}
-
 fn workspace_home_option_width(width: u16, columns: usize) -> u16 {
     let total = width.saturating_sub(4);
     let per =
@@ -42,22 +31,122 @@ fn workspace_home_option_width(width: u16, columns: usize) -> u16 {
     per.min(WORKSPACE_HOME_OPTION_WIDTH)
 }
 
-/// One row per action (row-major across columns), centered as a block.
-pub fn workspace_home_option_rects(width: u16, height: u16, count: usize) -> Vec<Rect> {
+/// The whole workspace-home composition, measured once from the terminal
+/// size. Rendering, mouse hit-testing and keyboard focus all consume it, so
+/// the mark, the text rows and the actions can never disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceHomeLayout {
+    /// The Silk mark; zero height when it does not fit and is omitted.
+    pub mark: Rect,
+    pub title: Rect,
+    pub directory: Rect,
+    pub status: Rect,
+    /// The project-selection prompt; drawn only when the location is broad.
+    pub prompt: Rect,
+    pub options: Vec<Rect>,
+    pub notice: Rect,
+    pub hint: Rect,
+}
+
+impl WorkspaceHomeLayout {
+    /// Whether the mark row is part of this layout.
+    pub fn has_mark(&self) -> bool {
+        self.mark.height > 0
+    }
+}
+
+/// Largest mark width whose measured height fits in `available` rows,
+/// or zero when even the minimum does not.
+fn home_mark_width(available: u16, max_width: u16) -> u16 {
+    if available == 0 {
+        return 0;
+    }
+    let widest = HOME_MARK_MAX_WIDTH.min(max_width);
+    if widest < HOME_MARK_MIN_WIDTH {
+        return 0;
+    }
+    (HOME_MARK_MIN_WIDTH..=widest)
+        .rev()
+        .find(|candidate| crate::tui::silk::large_height(*candidate as usize) as u16 <= available)
+        .unwrap_or(0)
+}
+
+pub fn workspace_home(area: Rect, count: usize) -> WorkspaceHomeLayout {
+    let width = area.width;
+    let height = area.height;
     let columns = workspace_home_columns(width);
     let option_width = workspace_home_option_width(width, columns);
     let total_width =
         option_width * columns as u16 + WORKSPACE_HOME_OPTION_GAP * (columns as u16 - 1);
     let x0 = width.saturating_sub(total_width) / 2;
-    let top = workspace_home_header_height(height);
-    (0..count)
+    let option_rows = count.div_ceil(columns) as u16;
+
+    // Rows above the hint: title, directory, status, prompt, the actions and
+    // one blank row under the mark.
+    let fixed = 4;
+    let space_above_hint = height.saturating_sub(1);
+    let available_for_mark = space_above_hint.saturating_sub(fixed + option_rows + 1);
+    let mark_width = home_mark_width(available_for_mark, width);
+    let mark_height = if mark_width == 0 {
+        0
+    } else {
+        crate::tui::silk::large_height(mark_width as usize) as u16
+    };
+    let gap = u16::from(mark_height > 0);
+    let content_height = mark_height + gap + fixed + option_rows;
+    // Vertically centered above the hint row.
+    let top = area.y + space_above_hint.saturating_sub(content_height) / 2;
+    let mark = Rect {
+        x: area.x + width.saturating_sub(mark_width) / 2,
+        y: top,
+        width: mark_width,
+        height: mark_height,
+    };
+    let title_y = top + mark_height + gap;
+    let row = |y: u16| Rect {
+        x: area.x,
+        y,
+        width,
+        height: 1,
+    };
+    let options_top = title_y + fixed;
+    let options = (0..count)
         .map(|index| Rect {
             x: x0 + (index % columns) as u16 * (option_width + WORKSPACE_HOME_OPTION_GAP),
-            y: top + (index / columns) as u16,
+            y: options_top + (index / columns) as u16,
             width: option_width,
             height: 1,
         })
-        .collect()
+        .collect();
+    WorkspaceHomeLayout {
+        mark,
+        title: row(title_y),
+        directory: row(title_y + 1),
+        status: row(title_y + 2),
+        prompt: row(title_y + 3),
+        options,
+        notice: Rect {
+            x: area.x,
+            y: area.y + height.saturating_sub(2),
+            width,
+            height: 1,
+        },
+        hint: row(area.y + height.saturating_sub(1)),
+    }
+}
+
+/// One row per action (row-major across columns), centered as a block.
+pub fn workspace_home_option_rects(width: u16, height: u16, count: usize) -> Vec<Rect> {
+    workspace_home(
+        Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        },
+        count,
+    )
+    .options
 }
 
 /// Which home action, if any, is under the pointer.
@@ -692,9 +781,73 @@ pub fn picker_rect(width: u16, height: u16) -> Rect {
     }
 }
 
-/// Listing rows inside the picker (border, path field, blank, footer).
+/// Clickable controls of the folder picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerButton {
+    /// Commit the folder on screen as the workspace.
+    Open,
+    /// Leave the picker without changing the workspace.
+    Cancel,
+}
+
+/// One geometry for the folder picker, shared by drawing and hit-testing:
+/// path field, listing, the fixed button row and the footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PickerLayout {
+    pub rect: Rect,
+    pub path: Rect,
+    pub list: Rect,
+    pub open: Rect,
+    pub cancel: Rect,
+    pub footer: Rect,
+}
+
+pub fn picker_layout(width: u16, height: u16) -> PickerLayout {
+    let rect = picker_rect(width, height);
+    let inner_x = rect.x + 1;
+    let inner_width = rect.width.saturating_sub(2);
+    let inner_top = rect.y + 1;
+    let footer_y = rect.y + rect.height.saturating_sub(2);
+    let buttons_y = footer_y.saturating_sub(1);
+    PickerLayout {
+        rect,
+        path: Rect {
+            x: inner_x,
+            y: inner_top,
+            width: inner_width,
+            height: 1,
+        },
+        // Under the path field and its blank row, above the buttons.
+        list: Rect {
+            x: inner_x,
+            y: inner_top + 2,
+            width: inner_width,
+            height: buttons_y.saturating_sub(inner_top + 2),
+        },
+        open: Rect {
+            x: inner_x,
+            y: buttons_y,
+            width: 21.min(inner_width),
+            height: 1,
+        },
+        cancel: Rect {
+            x: (inner_x + 22).min(inner_x + inner_width),
+            y: buttons_y,
+            width: 10.min(inner_width),
+            height: 1,
+        },
+        footer: Rect {
+            x: inner_x,
+            y: footer_y,
+            width: inner_width,
+            height: 1,
+        },
+    }
+}
+
+/// Listing rows inside the picker.
 pub fn picker_list_rows(width: u16, height: u16) -> usize {
-    picker_rect(width, height).height.saturating_sub(2 + 3) as usize
+    picker_layout(width, height).list.height as usize
 }
 
 /// Entry index under the pointer, accounting for scroll.
@@ -706,20 +859,29 @@ pub fn picker_row_at(
     column: u16,
     row: u16,
 ) -> Option<usize> {
-    let rect = picker_rect(width, height);
-    if column < rect.x + 1 || column >= rect.x + rect.width.saturating_sub(1) {
+    let list = picker_layout(width, height).list;
+    if column < list.x || column >= list.x + list.width {
         return None;
     }
-    let top = rect.y + 3;
-    if row < top {
+    if row < list.y || row >= list.y + list.height {
         return None;
     }
-    let offset = (row - top) as usize;
-    if offset >= picker_list_rows(width, height) {
-        return None;
-    }
-    let index = scroll + offset;
+    let index = scroll + (row - list.y) as usize;
     (index < entry_count).then_some(index)
+}
+
+/// Button under the pointer, if any.
+pub fn picker_button_at(width: u16, height: u16, column: u16, row: u16) -> Option<PickerButton> {
+    let layout = picker_layout(width, height);
+    for (rect, button) in [
+        (layout.open, PickerButton::Open),
+        (layout.cancel, PickerButton::Cancel),
+    ] {
+        if column >= rect.x && column < rect.x + rect.width && row == rect.y {
+            return Some(button);
+        }
+    }
+    None
 }
 
 // ---- Recent projects ----
@@ -836,9 +998,54 @@ mod tests {
     }
 
     #[test]
+    fn the_mark_is_measured_and_omitted_before_controls_are_clipped() {
+        let area = |width: u16, height: u16| Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        // Short terminal: no mark, every action still visible.
+        let short = workspace_home(area(61, 19), 10);
+        assert!(!short.has_mark());
+        assert!(short.options.iter().all(|rect| rect.y + rect.height < 19));
+        // Taller: the mark appears at exactly its measured height.
+        let roomy = workspace_home(area(100, 30), 10);
+        assert!(roomy.has_mark());
+        assert_eq!(
+            roomy.mark.height as usize,
+            crate::tui::silk::large_height(roomy.mark.width as usize)
+        );
+        assert!(roomy.mark.y + roomy.mark.height <= roomy.title.y);
+        assert!(roomy.title.y < roomy.directory.y);
+        assert!(roomy.directory.y < roomy.status.y);
+        assert!(roomy.status.y < roomy.prompt.y);
+        assert!(roomy.prompt.y < roomy.options[0].y);
+        // Around the old 25/26-row threshold nothing overlaps either way.
+        for height in [24u16, 25, 26, 27] {
+            let layout = workspace_home(area(80, height), 10);
+            let mut rows: Vec<u16> = Vec::new();
+            rows.extend(layout.options.iter().map(|rect| rect.y));
+            if layout.has_mark() {
+                rows.push(layout.mark.y);
+            }
+            rows.extend([
+                layout.title.y,
+                layout.directory.y,
+                layout.status.y,
+                layout.prompt.y,
+            ]);
+            let max_row = *rows.iter().max().unwrap();
+            assert!(max_row < height - 1, "{height}: overlaps the hint");
+        }
+    }
+
+    #[test]
     fn wide_terminals_use_two_columns_and_short_ones_one() {
         assert_eq!(workspace_home_columns(61), 1);
         assert_eq!(workspace_home_columns(80), 1);
+        assert_eq!(workspace_home_columns(89), 1);
+        assert_eq!(workspace_home_columns(90), 2);
         assert_eq!(workspace_home_columns(100), 2);
         assert_eq!(workspace_home_columns(140), 2);
         let narrow = workspace_home_option_rects(61, 19, 10);
@@ -846,13 +1053,11 @@ mod tests {
         let wide = workspace_home_option_rects(100, 30, 10);
         assert_eq!(wide[0].y, wide[1].y, "two actions share the first row");
         assert_eq!(wide[2].y, wide[0].y + 1);
-    }
-
-    #[test]
-    fn the_mark_is_dropped_on_short_terminals() {
-        assert_eq!(workspace_home_logo_rows(19), 0);
-        assert_eq!(workspace_home_logo_rows(24), 0);
-        assert_eq!(workspace_home_logo_rows(30), LOGO_ROWS);
+        // The 89/90 column threshold moves the actions into two columns.
+        let before = workspace_home_option_rects(89, 30, 10);
+        let after = workspace_home_option_rects(90, 30, 10);
+        assert_eq!(before[1].y, before[0].y + 1);
+        assert_eq!(after[1].y, after[0].y);
     }
 
     #[test]

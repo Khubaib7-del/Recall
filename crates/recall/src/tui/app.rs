@@ -75,6 +75,17 @@ pub fn home_action_enabled(state: &AppState, index: usize) -> bool {
     true
 }
 
+/// The visible label of one home action in the current state. Continue names
+/// the actual project; the fixed list stays the fallback.
+pub fn home_action_label(state: &AppState, index: usize) -> String {
+    match index {
+        0 if state.project_blocked.is_none() && !state.project.trim().is_empty() => {
+            format!("Continue in {}", state.project)
+        }
+        _ => HOME_OPTIONS[index].to_string(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Char(char),
@@ -1680,6 +1691,15 @@ impl PickerState {
         self.selected = ((self.selected as isize + delta).rem_euclid(len)) as usize;
     }
 
+    /// Wheel-style movement: clamps at both ends instead of wrapping.
+    pub fn scroll_selection(&mut self, delta: isize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let last = self.entries.len() as isize - 1;
+        self.selected = (self.selected as isize + delta).clamp(0, last) as usize;
+    }
+
     pub fn clamp_scroll(&mut self, rows: usize) {
         let rows = rows.max(1);
         if self.selected < self.scroll {
@@ -2080,8 +2100,15 @@ impl AppState {
     }
 }
 
-fn enter_home(state: &mut AppState) {
+pub(crate) fn enter_home(state: &mut AppState) {
     state.screen = Screen::Home;
+    // In a broad location (drive root, profile, system directory) only Open
+    // folder can start anything: focus it instead of a disabled Continue.
+    if !home_action_enabled(state, state.selected) {
+        state.selected = (0..HOME_OPTIONS.len())
+            .find(|index| home_action_enabled(state, *index))
+            .unwrap_or(0);
+    }
 }
 
 fn enter_offline(state: &mut AppState) {
@@ -2192,6 +2219,17 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                 Screen::Chat if state.preferences_open => {}
                 Screen::Chat if state.palette_open => state.palette_query.insert(&text),
                 Screen::Chat => state.composer.insert(&text),
+                // A pasted path is one insertion; it never navigates by itself.
+                Screen::Picker
+                    if state
+                        .picker
+                        .as_ref()
+                        .is_some_and(|picker| picker.editing_path) =>
+                {
+                    if let Some(picker) = &mut state.picker {
+                        picker.path_input.insert(&text);
+                    }
+                }
                 _ => {}
             }
             Vec::new()
@@ -2524,8 +2562,16 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             }
         }
         AppEvent::MouseScroll { column, row, up } => {
-            if state.screen == Screen::Chat {
-                route_wheel(state, column, row, up);
+            match state.screen {
+                Screen::Chat => route_wheel(state, column, row, up),
+                Screen::Picker => {
+                    let rows = layout::picker_list_rows(state.width, state.height);
+                    if let Some(picker) = &mut state.picker {
+                        picker.scroll_selection(if up { -3 } else { 3 });
+                        picker.clamp_scroll(rows);
+                    }
+                }
+                _ => {}
             }
             Vec::new()
         }
@@ -2983,6 +3029,16 @@ fn picker_key(state: &mut AppState, key: Key) -> Vec<Effect> {
                 picker.path_input.move_right();
                 Vec::new()
             }
+            Key::Home => {
+                picker.path_input.home();
+                Vec::new()
+            }
+            Key::End => {
+                picker.path_input.end();
+                Vec::new()
+            }
+            // Paste through the same clipboard path the composer uses.
+            Key::CtrlV => vec![Effect::ClipboardRead],
             Key::Char(character) => {
                 picker.path_input.insert(&character.to_string());
                 Vec::new()
@@ -3059,9 +3115,36 @@ fn picker_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     }
 }
 
-/// Mouse interaction for the folder picker: hover selects, double-click and
-/// parent/drive rows navigate, the action row opens on one click.
+/// Mouse interaction for the folder picker: the fixed buttons first, then
+/// hover selects, double-click and parent/drive rows navigate, the action row
+/// opens on one click.
 fn picker_mouse(state: &mut AppState, column: u16, row: u16) -> Vec<Effect> {
+    if let Some(button) = layout::picker_button_at(state.width, state.height, column, row) {
+        return match button {
+            layout::PickerButton::Open => {
+                let current = state
+                    .picker
+                    .as_ref()
+                    .map(|picker| picker.current.clone())
+                    .unwrap_or_default();
+                open_workspace(state, current)
+            }
+            layout::PickerButton::Cancel => {
+                state.picker = None;
+                state.screen = state.picker_return;
+                Vec::new()
+            }
+        };
+    }
+    // Clicking the path field starts editing it (paste target).
+    let path_field = layout::picker_layout(state.width, state.height).path;
+    if rect_contains(path_field, column, row) {
+        if let Some(picker) = &mut state.picker {
+            picker.editing_path = true;
+            picker.path_input = TextBuffer::with_text(&picker.current.to_string_lossy());
+        }
+        return Vec::new();
+    }
     let Some(picker) = &state.picker else {
         return Vec::new();
     };
@@ -9815,6 +9898,93 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.kind == PickerEntryKind::Action));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_picker_is_mouse_driven_and_commits_only_on_explicit_choice() {
+        let dir = temp_project("picker-mouse");
+        std::fs::create_dir_all(dir.join("child")).unwrap();
+        let mut app = chat_state();
+        open_picker(&mut app);
+        let effects = navigate_picker(&mut app, dir.clone());
+        let request_id = match &effects[0] {
+            Effect::ListDirectory { request_id, .. } => *request_id,
+            other => panic!("{other:?}"),
+        };
+        directory_listed(
+            &mut app,
+            request_id,
+            dir.clone(),
+            vec![(String::from("child"), true)],
+            None,
+        );
+
+        // Wheel scrolls the selection without changing the workspace.
+        let selected = app.picker.as_ref().unwrap().selected;
+        reduce(
+            &mut app,
+            AppEvent::MouseScroll {
+                column: 5,
+                row: 5,
+                up: false,
+            },
+        );
+        assert_ne!(app.picker.as_ref().unwrap().selected, selected);
+        assert!(app.pending_workspace.is_none());
+
+        // Clicking the path field starts editing; a paste only edits text.
+        let field = layout::picker_layout(app.width, app.height).path;
+        reduce(
+            &mut app,
+            AppEvent::Mouse {
+                column: field.x + 1,
+                row: field.y,
+                pressed: true,
+            },
+        );
+        assert!(app.picker.as_ref().unwrap().editing_path);
+        reduce(&mut app, AppEvent::Paste(String::from(r"D:\Projects")));
+        assert!(app
+            .picker
+            .as_ref()
+            .unwrap()
+            .path_input
+            .text()
+            .contains("Projects"));
+        assert!(
+            app.pending_workspace.is_none(),
+            "a paste never navigates or opens"
+        );
+
+        // Cancel leaves without touching the workspace.
+        let cancel = layout::picker_layout(app.width, app.height).cancel;
+        let effects = reduce(
+            &mut app,
+            AppEvent::Mouse {
+                column: cancel.x,
+                row: cancel.y,
+                pressed: true,
+            },
+        );
+        assert!(effects.is_empty());
+        assert!(app.picker.is_none());
+        assert!(app.pending_workspace.is_none());
+
+        // Open commits the folder on screen through the engine open.
+        let mut app = chat_state();
+        open_picker(&mut app);
+        navigate_picker(&mut app, dir.clone());
+        let open = layout::picker_layout(app.width, app.height).open;
+        let effects = reduce(
+            &mut app,
+            AppEvent::Mouse {
+                column: open.x + 2,
+                row: open.y,
+                pressed: true,
+            },
+        );
+        assert!(matches!(&effects[0], Effect::OpenWorkspace { path, .. } if path == &dir));
         std::fs::remove_dir_all(&dir).ok();
     }
 
