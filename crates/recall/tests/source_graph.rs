@@ -7,8 +7,8 @@
 use recall::project::{ProjectAccess, ProjectWorkspace};
 use recall::sha256::sha256_hex;
 use recall::source_graph::{
-    Confidence, DuplicateKind, EdgeKind, IndexStop, ParseStatus, SourceIndex, SourceIndexLimits,
-    Staleness, SymbolKind,
+    query, AtlasQuery, AtlasQueryLimits, AtlasSession, Confidence, DuplicateKind, EdgeKind,
+    IndexStop, ParseStatus, Resolution, SourceIndex, SourceIndexLimits, Staleness, SymbolKind,
 };
 use recall::tools::{AuthorizedScope, Cancellation};
 use std::path::{Path, PathBuf};
@@ -1068,4 +1068,255 @@ fn queries_are_bounded_and_reusable_lookup_is_useful() {
     let inspect = index.graph().node(&reusable[0].id).unwrap();
     assert_eq!(inspect.file, "src/text.rs");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- Atlas query layer: one cross-file project, every classification ----
+
+/// A small multi-file project with a real caller, a real test, an ambiguous
+/// name and a structurally similar second implementation.
+fn query_project(tag: &str) -> PathBuf {
+    let dir = temp_project(tag);
+    write(
+        &dir,
+        "src/lib.rs",
+        b"pub mod app;\npub mod math;\npub mod twin;\n",
+    );
+    write(
+        &dir,
+        "src/math.rs",
+        b"pub fn add(a: i32, b: i32) -> i32 {\n    let mut total = a;\n    let doubled = b * 2;\n    total += doubled;\n    if total > 100 {\n        total = 100;\n    }\n    total\n}\n\n#[test]\nfn adds() {\n    let value = add(1, 2);\n    assert_eq!(value, 3);\n}\n",
+    );
+    write(
+        &dir,
+        "src/app.rs",
+        b"use crate::math::add;\n\npub fn total() -> i32 { add(1, 2) }\n",
+    );
+    write(
+        &dir,
+        "src/twin.rs",
+        b"pub fn sum_pair(x: i32, y: i32) -> i32 {\n    let mut acc = x;\n    let scaled = y * 2;\n    acc += scaled;\n    if acc > 100 {\n        acc = 100;\n    }\n    acc\n}\npub fn shared() {}\n",
+    );
+    write(&dir, "src/other.rs", b"pub fn shared() {}\n");
+    dir
+}
+
+fn query_of(index: &SourceIndex, question: AtlasQuery) -> recall::source_graph::AtlasResult {
+    query::run(index, &question, &AtlasQueryLimits::defaults())
+}
+
+#[test]
+fn inspect_resolves_one_symbol_and_cites_real_callers_tests_and_files() {
+    let dir = query_project("query-inspect");
+    let (index, _) = index(&dir);
+    let result = query_of(
+        &index,
+        AtlasQuery::Inspect {
+            target: String::from("add"),
+            limit: 10,
+        },
+    );
+    assert_eq!(result.resolution, Resolution::Resolved);
+    assert_eq!(result.symbols.len(), 1);
+    assert_eq!(result.symbols[0].file, "src/math.rs");
+    assert!(
+        result
+            .callers
+            .iter()
+            .any(|caller| caller.other == "crate::app::total" && caller.file == "src/app.rs"),
+        "callers={:?}",
+        result.callers
+    );
+    assert!(
+        !result.tests.is_empty(),
+        "the test that calls add is linked: {:?}",
+        result.tests
+    );
+    assert!(result.impact_files.contains(&String::from("src/app.rs")));
+    assert!(result.impact_files.contains(&String::from("src/math.rs")));
+    // Every cited location is inside the workspace and has a real span.
+    for relation in result.callers.iter().chain(&result.tests) {
+        assert!(dir.join(&relation.file).is_file(), "{}", relation.file);
+        assert!(relation.span.start_line >= 1);
+        assert!(relation.span.end_line >= relation.span.start_line);
+    }
+    // The model text states the classification and cites paths.
+    let text = result.model_text();
+    assert!(text.contains("classification resolved"), "{text}");
+    assert!(text.contains("src/math.rs"), "{text}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_duplicated_name_is_ambiguous_and_never_guessed() {
+    let dir = query_project("query-ambiguous");
+    let (index, _) = index(&dir);
+    let result = query_of(
+        &index,
+        AtlasQuery::Inspect {
+            target: String::from("shared"),
+            limit: 10,
+        },
+    );
+    assert_eq!(result.resolution, Resolution::Ambiguous);
+    assert_eq!(result.symbols.len(), 2, "both definitions are listed");
+    assert!(
+        result.callers.is_empty(),
+        "nothing is attributed to neither one"
+    );
+    let files: Vec<&str> = result
+        .symbols
+        .iter()
+        .map(|symbol| symbol.file.as_str())
+        .collect();
+    assert!(files.contains(&"src/twin.rs") && files.contains(&"src/other.rs"));
+    assert!(result
+        .notes
+        .iter()
+        .any(|note| note.contains("none was chosen")));
+    // A qualified path is exact and picks one.
+    let exact = query_of(
+        &index,
+        AtlasQuery::Inspect {
+            target: String::from("crate::other::shared"),
+            limit: 10,
+        },
+    );
+    assert_eq!(exact.resolution, Resolution::Exact);
+    assert_eq!(exact.symbols.len(), 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn unknown_and_partial_names_report_none_and_heuristic() {
+    let dir = query_project("query-classify");
+    let (index, _) = index(&dir);
+    let none = query_of(
+        &index,
+        AtlasQuery::Callers {
+            target: String::from("no_such_symbol_anywhere"),
+            limit: 5,
+        },
+    );
+    assert_eq!(none.resolution, Resolution::None);
+    assert!(none.symbols.is_empty());
+    let heuristic = query_of(
+        &index,
+        AtlasQuery::Symbols {
+            text: String::from("sum_pai"),
+            limit: 5,
+        },
+    );
+    assert_eq!(heuristic.resolution, Resolution::Heuristic);
+    assert_eq!(heuristic.symbols.len(), 1);
+    assert_eq!(heuristic.symbols[0].qualified_path, "crate::twin::sum_pair");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn duplicate_and_reuse_queries_are_evidence_not_decisions() {
+    let dir = query_project("query-duplicates");
+    let (index, _) = index(&dir);
+    let duplicates = query_of(
+        &index,
+        AtlasQuery::Duplicates {
+            hint: Some(String::from("add")),
+            limit: 10,
+        },
+    );
+    assert_eq!(duplicates.resolution, Resolution::Heuristic);
+    assert!(
+        duplicates
+            .duplicates
+            .iter()
+            .any(|pair| pair.left.contains("add") || pair.right.contains("add")),
+        "{:?}",
+        duplicates.duplicates
+    );
+    for pair in &duplicates.duplicates {
+        assert!(pair.left_file.ends_with(".rs"), "{}", pair.left_file);
+        assert!(pair.right_file.ends_with(".rs"), "{}", pair.right_file);
+    }
+    let reuse = query_of(
+        &index,
+        AtlasQuery::Reuse {
+            hint: String::from("add"),
+            limit: 10,
+        },
+    );
+    assert!(reuse
+        .symbols
+        .iter()
+        .any(|symbol| symbol.qualified_path == "crate::math::add"));
+    assert!(!reuse.symbols.iter().any(|symbol| symbol.is_test));
+    assert!(reuse
+        .notes
+        .iter()
+        .any(|note| note.contains("read the cited")));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_session_keeps_its_index_current_after_edits_and_never_crosses_workspaces() {
+    let dir = query_project("query-session");
+    let scope = scope(&dir);
+    let mut session = AtlasSession::new(scope.workspace_id());
+    let first = session
+        .sync(&scope, &SourceIndexLimits::defaults(), &Cancellation::new())
+        .unwrap();
+    assert!(first.files_indexed > 0);
+    let second = session
+        .sync(&scope, &SourceIndexLimits::defaults(), &Cancellation::new())
+        .unwrap();
+    assert_eq!(second.files_indexed, 0, "nothing changed: nothing reparsed");
+    assert!(second.files_unchanged > 0);
+
+    // A new function appears; a targeted refresh sees exactly it.
+    write(
+        &dir,
+        "src/math.rs",
+        b"pub fn add(a: i32, b: i32) -> i32 { a + b }\npub fn square(x: i32) -> i32 { x * x }\n",
+    );
+    let refreshed = session
+        .refresh_paths(
+            &scope,
+            &[String::from("src/math.rs")],
+            &SourceIndexLimits::defaults(),
+            &Cancellation::new(),
+        )
+        .unwrap();
+    assert_eq!(refreshed.files_indexed, 1);
+    let (result, _) = session
+        .query(
+            &scope,
+            &AtlasQuery::Symbols {
+                text: String::from("square"),
+                limit: 5,
+            },
+            &SourceIndexLimits::defaults(),
+            &AtlasQueryLimits::defaults(),
+            &Cancellation::new(),
+        )
+        .unwrap();
+    assert_eq!(result.symbols.len(), 1);
+
+    // A deleted file disappears from the graph on the next sync.
+    std::fs::remove_file(dir.join("src/other.rs")).unwrap();
+    session
+        .sync(&scope, &SourceIndexLimits::defaults(), &Cancellation::new())
+        .unwrap();
+    assert!(session.index().file("src/other.rs").is_none());
+
+    // A scope from another workspace is refused, never mixed in.
+    let other_dir = query_project("query-session-other");
+    let other_scope = self::scope(&other_dir);
+    let error = session
+        .sync(
+            &other_scope,
+            &SourceIndexLimits::defaults(),
+            &Cancellation::new(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("belongs to workspace"));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&other_dir).ok();
 }
