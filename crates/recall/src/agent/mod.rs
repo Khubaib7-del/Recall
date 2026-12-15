@@ -7,6 +7,7 @@
 //! [`AgentTransport`]; their capabilities decide the decision protocol and the
 //! context budget, never the shape of this runtime.
 
+pub mod atlas;
 pub mod capabilities;
 pub mod consent;
 pub mod context;
@@ -622,6 +623,15 @@ pub enum AgentEvent {
     },
     /// Streamed assistant text for the current turn.
     AnswerDelta(String),
+    /// A nonempty streamed tool-call fragment arrived. Content-free by
+    /// construction: it carries the call's index, the tool name once it is
+    /// known and the accumulated argument byte count - never the arguments,
+    /// partial code or any other payload text.
+    ToolDelta {
+        index: usize,
+        name: Option<String>,
+        argument_bytes: usize,
+    },
     /// The run needs the user's consent before sending project content.
     ApprovalNeeded {
         request: Box<ApprovalRequest>,
@@ -768,6 +778,9 @@ pub struct AgentConfig {
     /// Where versioned recovery checkpoints may be persisted. `None` disables
     /// them; history-off sessions pass `None`.
     pub checkpoint_dir: Option<std::path::PathBuf>,
+    /// A shared Atlas graph session for this workspace, if the client keeps
+    /// one. Without it the run indexes privately and forgets the index.
+    pub atlas: Option<atlas::AtlasHandle>,
 }
 
 /// Internal progress accumulator.
@@ -899,6 +912,8 @@ pub async fn run_agent<T: AgentTransport>(
     events: &mut Sender<AgentEvent>,
 ) -> AgentOutcome {
     let profile = transport.profile().clone();
+    // The client's graph session, or a private one for this run.
+    let atlas_handle = config.atlas.clone().unwrap_or_else(atlas::new_handle);
     let mut progress = Progress {
         run_id: config.run_id.clone(),
         stats: AgentStats::default(),
@@ -1452,8 +1467,16 @@ pub async fn run_agent<T: AgentTransport>(
             let token = cancellation.clone();
             let scope_for_tool = Arc::clone(&scope);
             let request_for_tool = tool_request.clone();
+            let atlas_for_tool = atlas_handle.clone();
             let mut handle = tokio::task::spawn_blocking(move || {
-                request_for_tool.execute(&scope_for_tool, &token)
+                if matches!(
+                    request_for_tool.arguments(),
+                    crate::tools::ToolArguments::Atlas(_)
+                ) {
+                    atlas::execute(&request_for_tool, &atlas_for_tool, &scope_for_tool, &token)
+                } else {
+                    request_for_tool.execute(&scope_for_tool, &token)
+                }
             });
             let mut cancel_tool = cancel.clone();
             let tool_started = std::time::Instant::now();
@@ -1516,6 +1539,37 @@ pub async fn run_agent<T: AgentTransport>(
                 EditStep::Continue { outcome, note } => (*outcome, note),
                 EditStep::Stop(reason) => return progress.finish(events, reason, None).await,
             };
+            // An approved write changed the workspace: refresh the graph session
+            // for the next Atlas question in this run or session. Paths are
+            // re-read exactly; the next query would also self-heal, so a
+            // failed refresh is reported, never fatal.
+            if let Some(apply) = outcome.edit.as_ref().and_then(|edit| edit.apply.as_ref()) {
+                if apply.is_success() {
+                    let paths = atlas::applied_paths(apply);
+                    if !paths.is_empty() {
+                        let atlas_for_refresh = atlas_handle.clone();
+                        let scope_for_refresh = Arc::clone(&scope);
+                        let refresh_note = tokio::task::spawn_blocking(move || {
+                            atlas::refresh_after_apply(
+                                &atlas_for_refresh,
+                                &scope_for_refresh,
+                                &paths,
+                            )
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if let Some(note) = refresh_note {
+                            emit(
+                                events,
+                                AgentEvent::Progress(Box::new(progress.progress_update(format!(
+                                    "graph refresh failed ({note}); the next Atlas query reindexes"
+                                )))),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
             if is_authorization_failure(&outcome) {
                 authorization_streak += 1;
                 if authorization_streak >= 3 {
@@ -2412,7 +2466,9 @@ async fn handle_edit_candidate(
     if *cancel.borrow() {
         return EditStep::Stop(AgentStopReason::Cancelled);
     }
-    let review_started = std::time::Instant::now();
+    // Measured on the same clock as the run deadline: the wait is added back
+    // to it exactly, and tests can control that clock deterministically.
+    let review_started = tokio::time::Instant::now();
     let answer = match wait_patch(patches, &proposal, cancel).await {
         PromptWait::Answered(answer) => answer,
         PromptWait::Cancelled => return EditStep::Stop(AgentStopReason::Cancelled),
@@ -2543,7 +2599,7 @@ async fn handle_edit_candidate(
         )
         .await;
         emit(events, AgentEvent::State(AgentState::AwaitingFinalReview)).await;
-        let final_started = std::time::Instant::now();
+        let final_started = tokio::time::Instant::now();
         let answer = match wait_final(final_gate, &request, cancel).await {
             PromptWait::Answered(answer) => answer,
             PromptWait::Cancelled => return EditStep::Stop(AgentStopReason::Cancelled),

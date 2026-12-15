@@ -49,12 +49,12 @@ Statuses are explicit: **implemented** (in the code, tested), **experimental** (
 | Credential storage | Implemented | OS credential store or session-only; no plaintext fallback |
 | Offline evidence tooling | Implemented | Fixture demo, decision requests, bounded edit loop, three-arm comparison, durable journal |
 | Project tools (list/search/read) | Implemented | Read-only, capability-scoped filesystem access after explicit trust; runs fully offline |
-| Atlas source graph | Implemented (foundation) | Engine-owned Rust symbol graph: typed edges with confidence, incremental digest-based updates, duplicate candidates; read-only, in-memory, never uploaded |
-| Model-driven project Q&A | Implemented (offline-verified) | The engine agent loop decides which read-only tools to run, with separate consent before any project content goes to a provider; no live run is published |
+| Atlas source graph | Implemented | Engine-owned Rust symbol graph: typed edges with confidence, incremental digest-based updates, duplicate candidates, classified queries (exact/resolved/ambiguous/heuristic); read-only, in-memory, never uploaded |
+| Model-driven project Q&A | Implemented (offline-verified) | The engine agent loop decides which read-only tools to run - including Atlas graph tools for callers, dependencies, tests and impact - with separate consent before any project content goes to a provider; no live run is published |
 | Owner-approved file edits | Implemented (offline-verified) | The agent proposes bounded create/update patches; the exact diff is reviewed patch by patch and written only after approval, with drift checks and rollback |
 | Compiler- and test-verified edits | Implemented (offline-verified) | Selected patches are compiled and tested in a disposable project snapshot before application; only a passing result earns a verified label, and the final write still needs its own approval (ADR 0020, [guide](docs/VERIFICATION.md)) |
 | Contained verification processes | Implemented | Process-tree containment, hard limits, typed execution approvals and isolation policy (ADR 0022), wired into the agent loop |
-| Workspace management | Implemented | Workspace home, in-session project switching, folder picker, recent projects, account screen, Files explorer |
+| Workspace management | Implemented | Workspace home with a measured Silk mark, in-session project switching, mouse-driven folder picker with fixed buttons, recent projects, account screen, Files explorer |
 | Live model evidence | Experimental | Needs your own `SUBQ_API_KEY`; no live receipt is published |
 | Sandboxing, Atlas graph memory, skills, MCP, routing, desktop | Planned | See the [roadmap](docs/ROADMAP.md) |
 
@@ -106,10 +106,11 @@ recall chat --plain  # line-based REPL
 recall demo          # offline fixture report, no network
 recall project list  # list files of the project in the current directory
 recall atlas stats   # source-graph statistics (offline, read-only)
+recall longcontext   # measured graph vs full-context demonstration
 recall support       # platform support matrix
 ```
 
-The workspace home offers Continue in current folder, Open folder, Recent projects, New conversation, Resume conversation, Manage connection, Settings, Help, Offline demo and Quit. A saved credential is reused silently; broad locations (home, drive root, system directories) disable workspace actions and explain why. Nothing calls a model at startup.
+The workspace home offers Continue in <project>, Open folder, Recent projects, New conversation, Resume conversation, Manage connection, Settings, Help, Offline demo and Quit. A saved credential is reused silently. Launched from a broad location (home, drive root, system directory), it focuses Open folder, says “Choose a project folder to start.” and keeps connection, settings, help and quit reachable. Nothing calls a model at startup.
 
 ## Authentication and model configuration
 
@@ -124,20 +125,20 @@ The workspace home offers Continue in current folder, Open folder, Recent projec
 
 `recall` / `recall tui` open the workspace: header with project and branch, streaming conversation, composer, and a collapsible sidebar.
 
-- **Workspace home** - the default surface after the launch reveal: current folder, connection state, and every workspace action (continue, open folder, recent projects, new/resume conversation, connection, settings, help, offline demo, quit). Broad locations disable workspace actions with an explanation.
+- **Workspace home** - the default surface after the launch reveal: one measured composition (Silk mark, title, folder, connection, actions, footer) where the mark is sized to the terminal and omitted before any action could be clipped. A project gets Continue in <name>; a broad location focuses Open folder, explains once and keeps connection, settings, help and quit reachable.
 - **Workspace switching** - open another folder without restarting. Identity, conversations, drafts, tool output, evidence, local trust and provider sharing reset; credentials and settings survive. Switching waits for an active operation.
-- **Folder picker** - terminal-native browsing with an editable path, parent navigation, Windows drives, keyboard and mouse, Unicode paths and friendly errors. Selecting a folder grants no trust.
+- **Folder picker** - terminal-native browsing: Windows drives, a clickable parent row, an editable path field with paste, hover and keyboard focus, wheel scrolling, and fixed Open this folder / Cancel buttons. Permission errors stay inline without losing navigation, long paths keep their tail, and browsing never authorizes a project or shares anything with a provider.
 - **Recent projects** - from the existing project registry, with availability and the latest conversation. Removing an entry deletes nothing.
 - **Account** - `/account`: provider, model, verification state, credential storage, and the existing connect/replace/temporary/sign-out flows.
 - **Files explorer** - the sidebar's Files view: a lazy project tree over the authorized scope with bounded previews in the read-only panel.
 - **Sidebar** - docked on wide terminals, an opaque overlay drawer on narrow ones. Date-grouped conversations with search, resume, rename, delete-with-confirmation, its own bounded scrolling, and mouse hover/click. `Ctrl+B` toggles it.
 - **Sessions** - saved locally per workspace identity (the normalized Git root), so two projects with the same folder name never share history. `/new` starts a clean conversation; the previous one is detached, never appended to.
 - **Markdown** - headings, lists, tables, quotes, links and fenced code with syntax highlighting; code blocks copy by clicking their header or with `/copy`.
-- **Streaming** - replies stream in; `Esc` cancels the request and the partial answer is marked cancelled and excluded from later context.
+- **Streaming** - replies stream in immediately; `Esc` cancels the request and the partial answer is marked cancelled and excluded from later context. Streamed tool-call fragments show content-free progress (the tool name and argument byte count only), the activity line uses phase-appropriate wording (thinking, receiving a tool request, inspecting implementations, checking details), and keeps elapsed time and cancel visible at 61 columns.
 - **Notifications** - one row above the composer: success/info expire after 3 seconds, warnings and errors stay until `Esc`.
 - **Preferences** - `/settings` toggles history storage (local SQLite or session-only) and reduced motion. Choices persist in `preferences.conf`; an environment variable overrides them on launch.
 - **Project tools** - `/project` shows the workspace and its access state; `/project trust` authorizes local inspection for the session. Trusting a project never authorizes writing files or running commands: edits need their own per-change approval, sending content to a provider needs separate consent, and no command execution is exposed in the terminal. `/files`, `/search-code <query>` and `/read <path> [start end]` run fully offline and show results in a scrollable panel. Tool output never enters the conversation, history or model context, and no provider request is made. `/search` still searches conversations.
-- **Agent questions** - once a project is trusted, an ordinary question about it runs through the engine agent loop: the model chooses read-only tools, the host enforces scope, exclusions and budgets, and the answer cites host-assigned evidence ids like `[E1]`. Before any project content is sent to the provider, a separate approval prompt names the workspace, provider and host; allow once, allow for the session or deny. `/project share off` revokes consent immediately, `/evidence` shows the last run's references. Activity lines are real events only and are never persisted; the run reports measured duration, provider/tool/approval time and cumulative token usage.
+- **Agent questions** - once a project is trusted, an ordinary question about it runs through the engine agent loop: the model chooses read-only tools - including Atlas graph tools for symbol definitions, callers, dependencies, tests and change impact, so it can inspect what already exists before proposing new code - the host enforces scope, exclusions and budgets, and the answer cites host-assigned evidence ids like `[E1]`. Atlas answers are classified (exact, resolved, ambiguous, heuristic) and cite file and line spans; the graph is local and in-memory, and is refreshed incrementally after an approved edit. Before any project content is sent to the provider, a separate approval prompt names the workspace, provider and host; allow once, allow for the session or deny. `/project share off` revokes consent immediately, `/evidence` shows the last run's references. Activity lines are real events only and are never persisted; the run reports measured duration, provider/tool/approval time and cumulative token usage.
 - **Edit review** - the agent may also propose creating or editing files (`propose_file_edits`). Nothing is written during the proposal: the engine validates the paths, binds each patch to the current file digest and stages the bytes in a disposable copy to render the exact diff. A modal review lists every patch with its diff and one decision each; long lines wrap to the panel width so every proposed character is reachable by scrolling, and a patch whose preview was truncated cannot be approved. Only the confirmed approvals are written, and every approved patch is re-checked first (workspace, path, exclusions, symlink aliases, overwrites, base digest). A failure rolls back the patches already written. The review is keyboard-driven and the checkout is never changed before it.
 
 Environment variables:
@@ -173,9 +174,10 @@ CLI:
 | `recall project read <path> [start end] [--root DIR]` | Read a file or line range |
 | `recall project search <query> [--regex] [-i] [--glob G] [--context N] [--root DIR]` | Search project text |
 | `recall atlas stats\|symbols [query]\|inspect <symbol>\|dependencies <symbol>\|references <symbol>\|duplicates [--root DIR]` | Inspect the source graph (offline, read-only) |
+| `recall longcontext [--project DIR] [--symbol NAME] [--expect TEXT] [--live]` | Measure Atlas evidence and an accounted full-context packet; `--live` sends it with your key |
 | `recall support` | Platform support matrix |
 
-Slash commands in the workspace: `/home` `/open` `/projects` `/explorer` `/account` `/project [trust|untrust|share ...]` `/files [path] [--depth N]` `/search-code <query> [--regex] [-i] [--glob G] [--path P] [--context N]` `/read <path> [start end]` `/evidence` `/recover` `/new` `/clear` `/chats` `/resume` `/search` `/rename` `/history` `/settings` `/copy [n]` `/legacy` `/status` `/login` `/logout` `/demo` `/help` `/quit` (alias `/exit`).
+Slash commands in the workspace: `/home` `/open` `/projects` `/explorer` `/account` `/project [trust|untrust|share ...]` `/files [path] [--depth N]` `/search-code <query> [--regex] [-i] [--glob G] [--path P] [--context N]` `/read <path> [start end]` `/atlas [symbols|inspect|callers|deps|tests|impact|duplicates|reuse|stats|help] [target]` `/evidence` `/recover` `/new` `/clear` `/chats` `/resume` `/search` `/rename` `/history` `/settings` `/copy [n]` `/legacy` `/status` `/login` `/logout` `/demo` `/help` `/quit` (alias `/exit`).
 
 Keyboard:
 
@@ -219,11 +221,11 @@ How it is built today:
 - **Implemented** - terminal workspace, workspace home and switching, SQLite session history, SubQ chat adapter with streaming and cancellation, credential handling, the offline evidence pipeline, read-only project tools, the provider-neutral agent runtime, owner-reviewed edit proposals with bound approval and rollback, and agent-driven verification of selected patches in a disposable project snapshot before application.
 - **Experimental** - live provider use (needs a key; unverified in public evidence), the bounded edit loop on in-memory fixtures, the scripted three-arm comparison, live model-driven project answers.
 - **Available from source** â€” `recall atlas` inspects Rust symbols and relationships offline. Verification runs host-selected `cargo` programs with process-tree containment, hard resource limits, frozen environment identity and typed execution approvals; filesystem/network isolation is enforced on Linux and macOS and refused on Windows, where the approval states that only containment and limits apply (ADR 0022).
-- **Planned** - bounded autonomous repair, sandboxed workers, Atlas queries in chat, persistent graph memory, skills and MCP, model routing and the desktop client.
+- **Planned** - sandboxed workers, persistent graph memory, skills and MCP, model routing and the desktop client.
 
-The [roadmap](docs/ROADMAP.md) targets Atlas chat for PR #35. The first
+The [roadmap](docs/ROADMAP.md) records Atlas in chat as the PR #35 milestone. The first
 [packaged preview](docs/RELEASING.md) for Windows PowerShell, npm and Cargo
-is planned after that milestone passes acceptance.
+is planned after it passes acceptance.
 
 Full detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Decisions: [docs/adr](docs/adr).
 

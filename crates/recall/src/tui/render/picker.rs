@@ -3,10 +3,12 @@
 //! It browses the local filesystem for the *user*, one directory at a time.
 //! That is navigation, not model-authorized project inspection: no project
 //! tools, trust or provider consent are involved, and the metadata never enters
-//! model context.
+//! model context. Browsing and committing are separate: only the explicit
+//! "Open this folder" button (or Enter on the action row) selects a workspace.
 
 use crate::tui::app::{AppState, PickerEntryKind};
 use crate::tui::layout;
+use crate::tui::render::components;
 use crate::tui::theme::Theme;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -18,8 +20,8 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         return;
     };
     let area = frame.area();
-    let rect = layout::picker_rect(area.width, area.height);
-    frame.render_widget(Clear, rect);
+    let layout = layout::picker_layout(area.width, area.height);
+    frame.render_widget(Clear, layout.rect);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.iris))
@@ -28,34 +30,43 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
             " Open project folder ",
             Style::default().fg(theme.peach),
         ));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    frame.render_widget(block, layout.rect);
 
+    // Path field: the exact location on screen, editable and pasteable.
     let path_style = if picker.editing_path {
         Style::default().fg(theme.peach)
     } else {
         Style::default().fg(theme.text)
     };
     let cursor = if picker.editing_path { "▏" } else { "" };
+    let field_width = layout.path.width.saturating_sub(7) as usize;
     let path_text = if picker.editing_path {
-        picker.path_input.text()
+        let full = picker.path_input.text();
+        let cursor_index = picker.path_input.cursor();
+        let before: String = full.chars().take(cursor_index).collect();
+        let after: String = full.chars().skip(cursor_index).collect();
+        // Keep the caret's neighborhood visible in a long path.
+        let tail = components::fit_tail(&format!("{before}{cursor}{after}"), field_width);
+        tail
     } else {
-        picker.current.display().to_string()
+        components::fit_tail(&picker.current.display().to_string(), field_width)
     };
-    let mut lines = vec![
-        Line::from(vec![
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
             Span::styled(" path  ", Style::default().fg(theme.muted)),
-            Span::styled(format!("{path_text}{cursor}"), path_style),
-        ]),
-        Line::from(""),
-    ];
-    let rows = layout::picker_list_rows(area.width, area.height);
+            Span::styled(path_text, path_style),
+        ])),
+        layout.path,
+    );
+
+    // Listing rows.
+    let mut lines = Vec::new();
     for (offset, entry) in picker
         .entries
         .iter()
         .enumerate()
         .skip(picker.scroll)
-        .take(rows)
+        .take(layout.list.height as usize)
     {
         let selected = offset == picker.selected;
         let hovered = picker.hover == Some(offset);
@@ -81,32 +92,58 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
             PickerEntryKind::Action => ("→ ", entry.name.clone()),
             PickerEntryKind::Directory => ("▸ ", format!("{}/", entry.name)),
         };
-        let width = inner.width.saturating_sub(2) as usize;
+        let width = layout.list.width.saturating_sub(2) as usize;
         let text: String = format!(" {marker}{label}").chars().take(width).collect();
         lines.push(Line::from(Span::styled(text, style)));
     }
-    let footer = if let Some(error) = &picker.error {
-        format!(" ⚠ {error}")
-    } else if picker.editing_path {
-        String::from(" Enter go to path · Esc back to the list")
-    } else if picker.loading {
-        String::from(" loading…")
-    } else {
-        String::from(" Enter open · Tab type a path · Backspace up · o use folder · Esc cancel")
-    };
-    let footer_style = if picker.error.is_some() {
-        Style::default().fg(theme.rose)
-    } else {
-        Style::default().fg(theme.muted)
-    };
-    let footer_width = inner.width as usize;
-    lines.push(Line::from(Span::styled(
-        footer.chars().take(footer_width).collect::<String>(),
-        footer_style,
-    )));
+    if picker.loading {
+        lines.push(Line::from(Span::styled(
+            " loading…",
+            Style::default().fg(theme.muted),
+        )));
+    }
     frame.render_widget(
         Paragraph::new(lines).style(Style::default().bg(theme.slate)),
-        inner,
+        layout.list,
+    );
+
+    // Fixed buttons: committing a folder is always one visible click away.
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "[ Open this folder ]",
+            Style::default().fg(theme.mint).add_modifier(Modifier::BOLD),
+        )),
+        layout.open,
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled("[ Cancel ]", Style::default().fg(theme.muted))),
+        layout.cancel,
+    );
+
+    // Footer: inline error (navigation stays available) or the key hints.
+    let (footer, footer_style) = if let Some(error) = &picker.error {
+        (format!(" ⚠ {error}"), Style::default().fg(theme.rose))
+    } else if picker.editing_path {
+        (
+            String::from(" Enter go to path · Ctrl+V paste · Esc back to the list"),
+            Style::default().fg(theme.muted),
+        )
+    } else {
+        (
+            String::from(" Enter open · Tab path · wheel scrolls · Esc cancel"),
+            Style::default().fg(theme.muted),
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            footer
+                .chars()
+                .take(layout.footer.width as usize)
+                .collect::<String>(),
+            footer_style,
+        ))
+        .style(Style::default().bg(theme.slate)),
+        layout.footer,
     );
 }
 
@@ -172,6 +209,8 @@ mod tests {
         for (width, height) in [(61, 19), (80, 24), (100, 30), (140, 40)] {
             let text = screen(&state, width, height);
             assert!(text.contains("src/"), "{width}x{height}");
+            assert!(text.contains("Open this folder"), "{width}x{height}");
+            assert!(text.contains("Cancel"), "{width}x{height}");
         }
     }
 
@@ -182,6 +221,17 @@ mod tests {
         let text = screen(&state, 100, 30);
         assert!(text.contains("permission denied"));
         assert!(text.contains(".."), "parent navigation stays available");
+        assert!(text.contains("Open this folder"));
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_tail() {
+        let mut state = state();
+        let long = format!(r"D:\Projects\{}\Website", "very-long-segment\\".repeat(8));
+        state.picker.as_mut().unwrap().current = std::path::PathBuf::from(&long);
+        let text = screen(&state, 80, 24);
+        assert!(text.contains("Website"), "{text}");
+        assert!(text.contains('…'), "{text}");
     }
 
     #[test]

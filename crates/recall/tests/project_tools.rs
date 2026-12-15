@@ -422,3 +422,29 @@ fn tool_kinds_match_their_contracts() {
     assert_eq!(outcome.workspace_id, scope.workspace_id());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_bare_scope_refuses_atlas_instead_of_answering_from_another_index() {
+    use recall::source_graph::AtlasQuery;
+    use recall::tools::{AtlasArgs, Cancellation, ToolKind, ToolLimits, ToolRequest, ToolStatus};
+    let dir = temp_project("atlas-refusal");
+    write(&dir, "src/main.rs", b"fn main() {}\n");
+    let scope = scope(&dir);
+    let request = ToolRequest::atlas(
+        "op-atlas-1",
+        AtlasArgs {
+            query: AtlasQuery::Stats,
+        },
+        ToolLimits::atlas(),
+    );
+    assert_eq!(request.kind(), ToolKind::Atlas);
+    let outcome = request.execute(&scope, &Cancellation::new());
+    assert_eq!(outcome.status, ToolStatus::Failed);
+    assert!(
+        matches!(&outcome.failure, Some(recall::tools::ToolFailure::Refused { reason }) if reason.contains("graph session")),
+        "{:?}",
+        outcome.failure
+    );
+    assert!(outcome.atlas.is_none());
+    std::fs::remove_dir_all(&dir).ok();
+}

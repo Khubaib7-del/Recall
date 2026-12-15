@@ -131,6 +131,8 @@ struct Worker {
     checkpoint_root: Option<std::path::PathBuf>,
     /// Mirrors the current history mode: checkpoints are conversation history.
     checkpoints_enabled: bool,
+    /// This workspace's Atlas graph session, shared by runs and `/atlas`.
+    atlas: crate::agent::atlas::AtlasHandle,
 }
 
 impl Worker {
@@ -155,6 +157,7 @@ impl Worker {
             execution_gate: crate::process_runtime::ExecutionGate::new(1),
             checkpoint_root: None,
             checkpoints_enabled: true,
+            atlas: crate::agent::atlas::new_handle(),
         }
     }
 
@@ -318,11 +321,13 @@ impl Worker {
         let token = crate::tools::Cancellation::new();
         self.tool_cancel = Some((request_id, token.clone()));
         let ui = self.ui.clone();
+        let atlas = self.atlas.clone();
         self.runtime
             .as_ref()
             .expect("runtime lives until drop")
             .spawn_blocking(move || {
-                let outcome = run_project_tool(request, &project_dir, &workspace_id, &token);
+                let outcome =
+                    run_project_tool(request, &project_dir, &workspace_id, &token, &atlas);
                 let _ = ui.blocking_send(AppEvent::ToolFinished {
                     request_id,
                     outcome: Box::new(outcome),
@@ -494,6 +499,7 @@ impl Worker {
             .checkpoint_root
             .clone()
             .filter(|_| self.checkpoints_enabled);
+        let atlas = self.atlas.clone();
         let ui = self.ui.clone();
         let transport = SubqAgentTransport::new(self.transport.clone(), key);
         self.runtime
@@ -537,6 +543,7 @@ impl Worker {
                             .collect(),
                         limits: AgentLimits::defaults(),
                         checkpoint_dir: checkpoint_dir.clone(),
+                        atlas: Some(atlas.clone()),
                     };
                     (config, scope)
                 });
@@ -645,6 +652,7 @@ fn run_project_tool(
     project_dir: &std::path::Path,
     workspace_id: &str,
     cancel: &crate::tools::Cancellation,
+    atlas: &crate::agent::atlas::AtlasHandle,
 ) -> crate::tools::ToolOutcome {
     use crate::project::{ProjectAccess, ProjectWorkspace};
     use crate::tools::{AuthorizedScope, ToolFailure, ToolOutcome};
@@ -676,6 +684,11 @@ fn run_project_tool(
         Ok(scope) => scope,
         Err(failure) => return refused(failure),
     };
+    // Atlas answers from this workspace's graph session; everything else runs
+    // directly against the scope.
+    if matches!(request.arguments(), crate::tools::ToolArguments::Atlas(_)) {
+        return crate::agent::atlas::execute(&request, atlas, &scope, cancel);
+    }
     request.execute(&scope, cancel)
 }
 
@@ -1412,11 +1425,17 @@ fn event_loop(
     use ratatui::crossterm::event;
     let mut cache = render::chat::TranscriptCache::default();
     let mut generation = state.conversation_generation;
+    // When the first worker event of a batch arrived; the next frame's draw
+    // completes the measured render latency.
+    let mut pending_latency: Option<Instant> = None;
     loop {
         // Identity changed (session switch, /new, /clear): the old renders no
         // longer belong to the displayed conversation.
         sync_render_cache(&mut cache, &mut generation, state);
         terminal.draw(|frame| render::draw(frame, state, theme, &mut cache))?;
+        if let Some(started) = pending_latency.take() {
+            state.agent_render_latency_ms = Some(started.elapsed().as_millis() as u64);
+        }
         // Post-render feedback: the renderer measured the transcript, and
         // the reducer needs it for exact scrolling. Shared with the tests so
         // the harness cannot drift from production behavior.
@@ -1428,6 +1447,9 @@ fn event_loop(
         }
         // Drain worker events first; batching happens here, once per frame.
         while let Ok(event) = receiver.try_recv() {
+            if pending_latency.is_none() {
+                pending_latency = Some(Instant::now());
+            }
             apply(event, state, auth, worker, clipboard, store);
         }
         if let Some(interval) = state.animation_interval() {
@@ -1701,12 +1723,38 @@ mod tests {
         (port, handle)
     }
 
+    /// Consume one complete HTTP request (headers plus the Content-Length
+    /// body) so the server never answers while the client is still writing.
     fn read_request(stream: &mut std::net::TcpStream) {
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
+        let mut received: Vec<u8> = Vec::new();
         let mut buffer = [0u8; 8192];
-        let _ = stream.read(&mut buffer);
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    received.extend_from_slice(&buffer[..count]);
+                    if let Some(header_end) =
+                        received.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&received[..header_end]);
+                        let content_length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if received.len() >= header_end + 4 + content_length {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

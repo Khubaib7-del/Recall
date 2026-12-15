@@ -32,6 +32,8 @@ pub mod duplicates;
 pub mod graph;
 pub mod index;
 pub mod parse;
+pub mod query;
+pub mod session;
 
 pub use duplicates::{DuplicateCandidate, DuplicateKind};
 pub use graph::{
@@ -41,6 +43,8 @@ pub use index::{
     AtlasStats, FileRecord, FileRename, IndexReport, IndexStop, ParseStatus, SkippedFile,
     SourceIndex, SourceIndexLimits, Staleness,
 };
+pub use query::{AtlasQuery, AtlasQueryLimits, AtlasResult, Resolution};
+pub use session::AtlasSession;
 
 /// Byte/line span of one piece of source evidence.
 ///

@@ -157,6 +157,24 @@ pub fn navigation_hint(items: &[(&str, &str)], theme: &Theme) -> Line<'static> {
     Line::from(spans)
 }
 
+/// Keep the most informative tail of a long path or label: the last
+/// `width` columns, prefixed with an ellipsis.
+pub fn fit_tail(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let mut tail: String = text
+        .chars()
+        .rev()
+        .take(width.saturating_sub(1))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    tail.insert(0, '…');
+    tail
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

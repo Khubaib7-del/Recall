@@ -75,6 +75,17 @@ pub fn home_action_enabled(state: &AppState, index: usize) -> bool {
     true
 }
 
+/// The visible label of one home action in the current state. Continue names
+/// the actual project; the fixed list stays the fallback.
+pub fn home_action_label(state: &AppState, index: usize) -> String {
+    match index {
+        0 if state.project_blocked.is_none() && !state.project.trim().is_empty() => {
+            format!("Continue in {}", state.project)
+        }
+        _ => HOME_OPTIONS[index].to_string(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Char(char),
@@ -731,6 +742,16 @@ impl OutputPanel {
             (false, None) => String::from("local · read-only"),
         }
     }
+}
+
+/// What arrived so far for one streamed tool call. Content-free by design:
+/// the name once the provider sent it and the accumulated argument bytes -
+/// never any argument text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolStreamProgress {
+    pub index: usize,
+    pub name: Option<String>,
+    pub argument_bytes: usize,
 }
 
 /// Explicit outcome of one model request.
@@ -1480,6 +1501,16 @@ pub struct AppState {
     /// Launch-relative time of the last engine event or streamed delta, for
     /// the delay notice.
     pub agent_last_event_ms: u64,
+    /// The tool call currently executing, as the engine labelled it.
+    pub agent_tool_label: Option<String>,
+    /// Streamed tool-call fragment progress: content-free (name and bytes).
+    pub agent_tool_stream: Option<ToolStreamProgress>,
+    /// Measured firsts of the active run, launch-relative.
+    pub agent_first_event_ms: Option<u64>,
+    pub agent_first_text_ms: Option<u64>,
+    /// Measured time from the first worker event of a frame to the frame
+    /// being drawn.
+    pub agent_render_latency_ms: Option<u64>,
     /// A repair announcement that belongs after the failed tool's result
     /// line, so the activity log stays chronological.
     pub pending_repair: Option<String>,
@@ -1680,6 +1711,15 @@ impl PickerState {
         self.selected = ((self.selected as isize + delta).rem_euclid(len)) as usize;
     }
 
+    /// Wheel-style movement: clamps at both ends instead of wrapping.
+    pub fn scroll_selection(&mut self, delta: isize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let last = self.entries.len() as isize - 1;
+        self.selected = (self.selected as isize + delta).clamp(0, last) as usize;
+    }
+
     pub fn clamp_scroll(&mut self, rows: usize) {
         let rows = rows.max(1);
         if self.selected < self.scroll {
@@ -1870,6 +1910,11 @@ impl AppState {
             last_request_elapsed_ms: None,
             agent_progress: None,
             agent_last_event_ms: 0,
+            agent_tool_label: None,
+            agent_tool_stream: None,
+            agent_first_event_ms: None,
+            agent_first_text_ms: None,
+            agent_render_latency_ms: None,
             pending_repair: None,
             active_session: None,
             parked_draft: None,
@@ -2080,8 +2125,15 @@ impl AppState {
     }
 }
 
-fn enter_home(state: &mut AppState) {
+pub(crate) fn enter_home(state: &mut AppState) {
     state.screen = Screen::Home;
+    // In a broad location (drive root, profile, system directory) only Open
+    // folder can start anything: focus it instead of a disabled Continue.
+    if !home_action_enabled(state, state.selected) {
+        state.selected = (0..HOME_OPTIONS.len())
+            .find(|index| home_action_enabled(state, *index))
+            .unwrap_or(0);
+    }
 }
 
 fn enter_offline(state: &mut AppState) {
@@ -2192,6 +2244,17 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                 Screen::Chat if state.preferences_open => {}
                 Screen::Chat if state.palette_open => state.palette_query.insert(&text),
                 Screen::Chat => state.composer.insert(&text),
+                // A pasted path is one insertion; it never navigates by itself.
+                Screen::Picker
+                    if state
+                        .picker
+                        .as_ref()
+                        .is_some_and(|picker| picker.editing_path) =>
+                {
+                    if let Some(picker) = &mut state.picker {
+                        picker.path_input.insert(&text);
+                    }
+                }
                 _ => {}
             }
             Vec::new()
@@ -2524,8 +2587,16 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             }
         }
         AppEvent::MouseScroll { column, row, up } => {
-            if state.screen == Screen::Chat {
-                route_wheel(state, column, row, up);
+            match state.screen {
+                Screen::Chat => route_wheel(state, column, row, up),
+                Screen::Picker => {
+                    let rows = layout::picker_list_rows(state.width, state.height);
+                    if let Some(picker) = &mut state.picker {
+                        picker.scroll_selection(if up { -3 } else { 3 });
+                        picker.clamp_scroll(rows);
+                    }
+                }
+                _ => {}
             }
             Vec::new()
         }
@@ -2983,6 +3054,16 @@ fn picker_key(state: &mut AppState, key: Key) -> Vec<Effect> {
                 picker.path_input.move_right();
                 Vec::new()
             }
+            Key::Home => {
+                picker.path_input.home();
+                Vec::new()
+            }
+            Key::End => {
+                picker.path_input.end();
+                Vec::new()
+            }
+            // Paste through the same clipboard path the composer uses.
+            Key::CtrlV => vec![Effect::ClipboardRead],
             Key::Char(character) => {
                 picker.path_input.insert(&character.to_string());
                 Vec::new()
@@ -3059,9 +3140,36 @@ fn picker_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     }
 }
 
-/// Mouse interaction for the folder picker: hover selects, double-click and
-/// parent/drive rows navigate, the action row opens on one click.
+/// Mouse interaction for the folder picker: the fixed buttons first, then
+/// hover selects, double-click and parent/drive rows navigate, the action row
+/// opens on one click.
 fn picker_mouse(state: &mut AppState, column: u16, row: u16) -> Vec<Effect> {
+    if let Some(button) = layout::picker_button_at(state.width, state.height, column, row) {
+        return match button {
+            layout::PickerButton::Open => {
+                let current = state
+                    .picker
+                    .as_ref()
+                    .map(|picker| picker.current.clone())
+                    .unwrap_or_default();
+                open_workspace(state, current)
+            }
+            layout::PickerButton::Cancel => {
+                state.picker = None;
+                state.screen = state.picker_return;
+                Vec::new()
+            }
+        };
+    }
+    // Clicking the path field starts editing it (paste target).
+    let path_field = layout::picker_layout(state.width, state.height).path;
+    if rect_contains(path_field, column, row) {
+        if let Some(picker) = &mut state.picker {
+            picker.editing_path = true;
+            picker.path_input = TextBuffer::with_text(&picker.current.to_string_lossy());
+        }
+        return Vec::new();
+    }
     let Some(picker) = &state.picker else {
         return Vec::new();
     };
@@ -3568,6 +3676,9 @@ fn home_help_lines(state: &AppState) -> Vec<String> {
         String::from("  /project [trust|untrust|share session|off]"),
         String::from(
             "  /files [path] [--depth N]   /search-code <query>   /read <path> [start end]",
+        ),
+        String::from(
+            "  /atlas [symbols|inspect|callers|deps|tests|impact|duplicates|reuse|stats] [target]",
         ),
         String::from("  /evidence                  references from the last agent run"),
         String::from("conversations: /new /chats /resume /search /rename /history"),
@@ -4197,8 +4308,12 @@ fn history_messages(state: &AppState) -> Vec<crate::chat::Message> {
 /// Suggestions shown above the composer for a partial slash command.
 pub fn slash_suggestions(state: &AppState) -> Vec<Command> {
     let text = state.composer.text();
-    if !text.starts_with('/') || text.contains(char::is_whitespace) || text.contains('\n') {
+    if !text.starts_with('/') || text.contains('\n') {
         return Vec::new();
+    }
+    if text.contains(' ') {
+        // `/atlas <partial subcommand>`: complete the whole draft.
+        return commands::argument_matching(&text);
     }
     commands::matching(&text)
 }
@@ -4249,6 +4364,12 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
     state.last_request_elapsed_ms = None;
     state.agent_last_event_ms = state.elapsed_ms;
     state.agent_progress = None;
+    // Content-free stream measurements for this run.
+    state.agent_tool_label = None;
+    state.agent_tool_stream = None;
+    state.agent_first_event_ms = None;
+    state.agent_first_text_ms = None;
+    state.agent_render_latency_ms = None;
     // With an authorized project, an ordinary question runs through the
     // engine agent loop (the model decides whether tools are useful).
     // Without one, it stays a plain chat request.
@@ -4498,6 +4619,7 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
             Vec::new()
         }
         Some("/files") => files_command(state, text),
+        Some("/atlas") => atlas_command(state, text),
         Some("/read") => read_command(state, text),
         Some("/search-code") => search_code_command(state, text),
         Some("/recover") => {
@@ -4935,6 +5057,39 @@ fn files_command(state: &mut AppState, text: &str) -> Vec<Effect> {
         request,
         format!("files · {}", path.unwrap_or_else(|| String::from("."))),
     )
+}
+
+/// `/atlas [action] [target]`
+///
+/// Local and read-only: the graph is built from this workspace through the
+/// same authorized scope as `/files`, and nothing is sent to a provider.
+/// Browsing or querying never grants trust; `begin_tool` refuses an
+/// untrusted workspace first.
+fn atlas_command(state: &mut AppState, text: &str) -> Vec<Effect> {
+    let argument = text.split_once(' ').map(|pair| pair.1).unwrap_or("").trim();
+    let words: Vec<String> = argument.split_whitespace().map(str::to_string).collect();
+    let query = match crate::source_graph::AtlasQuery::parse(&words) {
+        Ok(query) => query,
+        Err(message) => {
+            state.notify(NoticeKind::Error, format!("{message} (/atlas help)"));
+            return Vec::new();
+        }
+    };
+    if query == crate::source_graph::AtlasQuery::Help {
+        state.tool_output = Some(OutputPanel::info(
+            "atlas · help",
+            crate::source_graph::query::help_lines(),
+        ));
+        return Vec::new();
+    }
+    let request = ToolRequest::atlas(
+        crate::tools::new_operation_id(ToolKind::Atlas),
+        crate::tools::AtlasArgs {
+            query: query.clone(),
+        },
+        crate::tools::ToolLimits::atlas(),
+    );
+    begin_tool(state, request, format!("atlas · {}", query.intent()))
 }
 
 /// `/read <path> [start-line end-line]`
@@ -5923,9 +6078,40 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
     }
     // Any event is fresh evidence of progress for the delay notice.
     state.agent_last_event_ms = state.elapsed_ms;
+    if state.agent_first_event_ms.is_none() {
+        state.agent_first_event_ms = Some(state.elapsed_ms);
+    }
     match event {
         AgentEvent::Progress(update) => {
             state.agent_progress = Some(*update);
+            Vec::new()
+        }
+        AgentEvent::ToolDelta {
+            index,
+            name,
+            argument_bytes,
+        } => {
+            // Content-free: only the tool name and how many argument bytes
+            // arrived. The arguments themselves never reach the interface.
+            let entry =
+                state
+                    .agent_tool_stream
+                    .get_or_insert(crate::tui::app::ToolStreamProgress {
+                        index,
+                        name: None,
+                        argument_bytes: 0,
+                    });
+            if entry.index != index {
+                *entry = crate::tui::app::ToolStreamProgress {
+                    index,
+                    name: None,
+                    argument_bytes: 0,
+                };
+            }
+            if name.is_some() {
+                entry.name = name;
+            }
+            entry.argument_bytes = argument_bytes;
             Vec::new()
         }
         AgentEvent::State(agent_state) => {
@@ -5962,6 +6148,8 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
             Vec::new()
         }
         AgentEvent::ToolStarted { label, .. } => {
+            state.agent_tool_label = Some(label.clone());
+            state.agent_tool_stream = None;
             let entry = activity_entry(state, request_id);
             if entry.text == "Inspecting project…" {
                 entry.text.clear();
@@ -5974,6 +6162,8 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
             Vec::new()
         }
         AgentEvent::ToolFinished { activity, .. } => {
+            state.agent_tool_label = None;
+            state.agent_tool_stream = None;
             let pending = state.pending_repair.take();
             let entry = activity_entry(state, request_id);
             let mut lines: Vec<String> = entry.text.lines().map(str::to_string).collect();
@@ -5993,6 +6183,10 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
             // A cancelled run keeps its identity but must not accept text.
             if !state.chat_phase.is_active() {
                 return Vec::new();
+            }
+            // First visible text: the measured moment text could render.
+            if state.agent_first_text_ms.is_none() && !text.is_empty() {
+                state.agent_first_text_ms = Some(state.elapsed_ms);
             }
             if !state.agent_answer_open {
                 state
@@ -6160,6 +6354,8 @@ fn verification_update(
 }
 
 fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -> Vec<Effect> {
+    // The run's origin, for the measured stream timings below.
+    let run_origin = state.agent_started_ms.or(state.request_started_ms);
     state.agent_active = None;
     state.last_request_elapsed_ms = Some(outcome.stats.total_ms);
     state.request_started_ms = None;
@@ -6216,6 +6412,26 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
     });
     // Close the activity group with measured telemetry or the stop reason.
     {
+        // Measured stream timings - only the ones actually observed, never
+        // an estimate. Collected before the transcript entry is borrowed.
+        let mut measured: Vec<String> = Vec::new();
+        if let Some(origin) = run_origin {
+            if let Some(first) = state.agent_first_event_ms {
+                measured.push(format!(
+                    "first response {:.1}s",
+                    first.saturating_sub(origin) as f64 / 1000.0
+                ));
+            }
+            if let Some(first) = state.agent_first_text_ms {
+                measured.push(format!(
+                    "first text {:.1}s",
+                    first.saturating_sub(origin) as f64 / 1000.0
+                ));
+            }
+        }
+        if let Some(latency) = state.agent_render_latency_ms {
+            measured.push(format!("frame {latency} ms"));
+        }
         let entry = activity_entry(state, request_id);
         if entry.text == "Inspecting project…" {
             entry.text.clear();
@@ -6232,10 +6448,15 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
         // never applied is not a completed coding task.
         entry
             .text
-            .push_str(&format!("  task · {}\n", outcome.task.label()));
+            .push_str(&format!("  task � {}\n", outcome.task.label()));
+        if !measured.is_empty() {
+            entry
+                .text
+                .push_str(&format!("  stream � {}\n", measured.join(" � ")));
+        }
         entry
             .text
-            .push_str(&format!("  run · {}", outcome.stats.telemetry_line()));
+            .push_str(&format!("  run � {}", outcome.stats.telemetry_line()));
     }
     if !outcome.task.is_success() {
         let kind = match outcome.task {
@@ -6771,8 +6992,12 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
                 let text = state.composer.text();
                 // An exact command name always runs as typed, even when it is
                 // a prefix of a longer registered command (/search vs
-                // /search-code).
-                if text.trim() == text && commands::find(&text).is_some() {
+                // /search-code) - and an exact completion (/atlas inspect)
+                // runs rather than completing itself forever.
+                if text.trim() == text
+                    && (commands::find(&text).is_some()
+                        || suggestions.iter().any(|suggestion| suggestion.name == text))
+                {
                     state.composer.clear();
                     return execute_command(state, &text);
                 }
@@ -8386,6 +8611,72 @@ mod tests {
     }
 
     #[test]
+    fn atlas_requires_trust_and_navigates_options() {
+        let dir = temp_project("atlas-command");
+        let mut app = chat_state();
+        app.project_dir = dir.clone();
+        app.project_kind = Some(ProjectKind::Directory);
+        let effects = send_message(&mut app, "/atlas inspect main");
+        assert!(effects.is_empty(), "no graph query without trust");
+        assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Warning);
+        assert!(app.notice_text().unwrap().contains("not authorized"));
+
+        send_message(&mut app, "/project trust");
+        let effects = send_message(&mut app, "/atlas inspect main");
+        let (request_id, request) = run_tool_effect(&effects);
+        assert_eq!(request.kind(), ToolKind::Atlas);
+        assert_eq!(app.tool_active, Some(request_id));
+        assert!(app.tool_output.as_ref().unwrap().running);
+        assert!(app.tool_output.as_ref().unwrap().title.contains("atlas"));
+
+        // An unknown action is an error notice, never a tool run.
+        let effects = send_message(&mut app, "/atlas nonsense");
+        assert!(effects.is_empty());
+        assert_eq!(app.notice.as_ref().unwrap().kind, NoticeKind::Error);
+
+        // Help is local: it opens a panel without touching the workspace.
+        let effects = send_message(&mut app, "/atlas help");
+        assert!(effects.is_empty());
+        let panel = app.tool_output.as_ref().unwrap();
+        assert!(panel.title.contains("help"), "{}", panel.title);
+        assert!(panel.lines.iter().any(|line| line.contains("inspect")));
+        assert!(panel.lines.iter().any(|line| line.contains("Legend")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn atlas_results_fill_a_scrollable_panel() {
+        let dir = temp_project("atlas-panel");
+        let mut app = trusted_state(&dir);
+        let effects = send_message(&mut app, "/atlas stats");
+        let (request_id, _request) = run_tool_effect(&effects);
+        let index = crate::source_graph::SourceIndex::new("ws");
+        let result = crate::source_graph::query::run(
+            &index,
+            &crate::source_graph::AtlasQuery::Stats,
+            &crate::source_graph::AtlasQueryLimits::defaults(),
+        );
+        let outcome = ToolOutcome::atlas("op-atlas", "ws", result, Default::default());
+        let _ = reduce(
+            &mut app,
+            AppEvent::ToolFinished {
+                request_id,
+                outcome: Box::new(outcome),
+            },
+        );
+        let panel = app.tool_output.as_ref().unwrap();
+        assert!(!panel.running);
+        assert!(panel.lines.iter().any(|line| line.contains("files")));
+        // Wheel and keys scroll the same clamped panel.
+        app.scroll_output(2);
+        let scrolled = app.tool_output.as_ref().unwrap().scroll;
+        app.scroll_output(-5);
+        assert_eq!(app.tool_output.as_ref().unwrap().scroll, 0);
+        assert!(scrolled <= app.output_max_scroll());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn blocked_locations_cannot_be_trusted() {
         let mut app = chat_state();
         app.project_blocked = Some(String::from("it is your home directory"));
@@ -9428,6 +9719,69 @@ mod tests {
     }
 
     #[test]
+    fn streamed_tool_fragments_update_content_free_state_and_reset_the_quiet_clock() {
+        let mut app = agent_state(7);
+        app.elapsed_ms = 20_000;
+        app.agent_last_event_ms = 0;
+        assert!(app.agent_first_event_ms.is_none());
+        feed_agent(
+            &mut app,
+            7,
+            AgentEvent::ToolDelta {
+                index: 0,
+                name: None,
+                argument_bytes: 700,
+            },
+        );
+        let stream = app.agent_tool_stream.as_ref().expect("fragment progress");
+        assert_eq!(stream.argument_bytes, 700);
+        assert_eq!(stream.name, None);
+        assert_eq!(
+            app.agent_last_event_ms, 20_000,
+            "a tool fragment is meaningful payload: the quiet clock resets"
+        );
+        assert_eq!(app.agent_first_event_ms, Some(20_000));
+        feed_agent(
+            &mut app,
+            7,
+            AgentEvent::ToolDelta {
+                index: 0,
+                name: Some(String::from("read_project_file")),
+                argument_bytes: 1400,
+            },
+        );
+        let stream = app.agent_tool_stream.as_ref().unwrap();
+        assert_eq!(stream.name.as_deref(), Some("read_project_file"));
+        assert_eq!(stream.argument_bytes, 1400);
+        // The next validated tool call clears the fragment state.
+        feed_agent(
+            &mut app,
+            7,
+            AgentEvent::ToolStarted {
+                call_id: String::from("c1"),
+                label: String::from("reading src/main.rs"),
+            },
+        );
+        assert!(app.agent_tool_stream.is_none());
+        assert_eq!(app.agent_tool_label.as_deref(), Some("reading src/main.rs"));
+        feed_agent(
+            &mut app,
+            7,
+            AgentEvent::ToolFinished {
+                call_id: String::from("c1"),
+                activity: String::from("✓ read src/main.rs · 3 ms [E1]"),
+                evidence_id: String::from("E1"),
+            },
+        );
+        assert!(app.agent_tool_label.is_none());
+        // First visible text is measured once.
+        app.elapsed_ms = 21_500;
+        feed_agent(&mut app, 7, AgentEvent::AnswerDelta(String::from("A")));
+        feed_agent(&mut app, 7, AgentEvent::AnswerDelta(String::from("B")));
+        assert_eq!(app.agent_first_text_ms, Some(21_500));
+    }
+
+    #[test]
     fn finishing_an_agent_run_persists_only_the_final_answer() {
         let mut app = agent_state(9);
         feed_agent(
@@ -9708,6 +10062,93 @@ mod tests {
     }
 
     #[test]
+    fn the_picker_is_mouse_driven_and_commits_only_on_explicit_choice() {
+        let dir = temp_project("picker-mouse");
+        std::fs::create_dir_all(dir.join("child")).unwrap();
+        let mut app = chat_state();
+        open_picker(&mut app);
+        let effects = navigate_picker(&mut app, dir.clone());
+        let request_id = match &effects[0] {
+            Effect::ListDirectory { request_id, .. } => *request_id,
+            other => panic!("{other:?}"),
+        };
+        directory_listed(
+            &mut app,
+            request_id,
+            dir.clone(),
+            vec![(String::from("child"), true)],
+            None,
+        );
+
+        // Wheel scrolls the selection without changing the workspace.
+        let selected = app.picker.as_ref().unwrap().selected;
+        reduce(
+            &mut app,
+            AppEvent::MouseScroll {
+                column: 5,
+                row: 5,
+                up: false,
+            },
+        );
+        assert_ne!(app.picker.as_ref().unwrap().selected, selected);
+        assert!(app.pending_workspace.is_none());
+
+        // Clicking the path field starts editing; a paste only edits text.
+        let field = layout::picker_layout(app.width, app.height).path;
+        reduce(
+            &mut app,
+            AppEvent::Mouse {
+                column: field.x + 1,
+                row: field.y,
+                pressed: true,
+            },
+        );
+        assert!(app.picker.as_ref().unwrap().editing_path);
+        reduce(&mut app, AppEvent::Paste(String::from(r"D:\Projects")));
+        assert!(app
+            .picker
+            .as_ref()
+            .unwrap()
+            .path_input
+            .text()
+            .contains("Projects"));
+        assert!(
+            app.pending_workspace.is_none(),
+            "a paste never navigates or opens"
+        );
+
+        // Cancel leaves without touching the workspace.
+        let cancel = layout::picker_layout(app.width, app.height).cancel;
+        let effects = reduce(
+            &mut app,
+            AppEvent::Mouse {
+                column: cancel.x,
+                row: cancel.y,
+                pressed: true,
+            },
+        );
+        assert!(effects.is_empty());
+        assert!(app.picker.is_none());
+        assert!(app.pending_workspace.is_none());
+
+        // Open commits the folder on screen through the engine open.
+        let mut app = chat_state();
+        open_picker(&mut app);
+        navigate_picker(&mut app, dir.clone());
+        let open = layout::picker_layout(app.width, app.height).open;
+        let effects = reduce(
+            &mut app,
+            AppEvent::Mouse {
+                column: open.x + 2,
+                row: open.y,
+                pressed: true,
+            },
+        );
+        assert!(matches!(&effects[0], Effect::OpenWorkspace { path, .. } if path == &dir));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn opening_a_folder_goes_through_the_engine_open() {
         let dir = temp_project("picker-open");
         let mut app = chat_state();
@@ -9789,6 +10230,7 @@ mod tests {
             read: None,
             search: None,
             edit: None,
+            atlas: None,
             stats: Default::default(),
         }
     }
@@ -9827,6 +10269,7 @@ mod tests {
             }),
             search: None,
             edit: None,
+            atlas: None,
             stats: Default::default(),
         }
     }
@@ -10141,7 +10584,10 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect();
-        assert!(text.contains("Waiting for model"), "{text}");
+        // The conversational wait phrase replaces the raw state label, but
+        // never the approval wording.
+        assert!(text.contains("Thinking it over"), "{text}");
+        assert!(!text.contains("Awaiting your approval"), "{text}");
     }
 
     fn last_run(stop: AgentStopReason, observations: Vec<String>, tools: usize) -> LastAgentRun {

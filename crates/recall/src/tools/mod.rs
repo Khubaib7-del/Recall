@@ -18,6 +18,7 @@ pub mod search;
 
 use crate::project::relative_display;
 use crate::sha256::sha256_hex;
+use crate::source_graph::query::{AtlasQuery, AtlasResult};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -49,14 +50,15 @@ impl Cancellation {
     }
 }
 
-/// The engine's project tools: three read-only inspectors and one reviewed
-/// edit proposer.
+/// The engine's project tools: three read-only inspectors, one reviewed edit
+/// proposer and the Atlas source-graph queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolKind {
     List,
     Read,
     Search,
     Edit,
+    Atlas,
 }
 
 impl ToolKind {
@@ -66,6 +68,7 @@ impl ToolKind {
             ToolKind::Read => "read",
             ToolKind::Search => "search",
             ToolKind::Edit => "edit",
+            ToolKind::Atlas => "atlas",
         }
     }
 
@@ -75,7 +78,9 @@ impl ToolKind {
     /// the owner approves each patch.
     pub fn required_capability(self) -> &'static str {
         match self {
-            ToolKind::List | ToolKind::Read | ToolKind::Search => "filesystem:project-read",
+            ToolKind::List | ToolKind::Read | ToolKind::Search | ToolKind::Atlas => {
+                "filesystem:project-read"
+            }
             ToolKind::Edit => "filesystem:project-write",
         }
     }
@@ -159,6 +164,22 @@ impl ToolLimits {
             max_line_width: 2_000,
         }
     }
+
+    /// Bounded Atlas graph queries: at most a full default scan's files and
+    /// bytes, a short deadline and a bounded answer.
+    pub fn atlas() -> Self {
+        let limits = crate::source_graph::SourceIndexLimits::defaults();
+        Self {
+            deadline: limits.deadline,
+            max_bytes_scanned: limits.max_total_bytes,
+            max_bytes_returned: 64 * 1024,
+            max_files: limits.max_files,
+            max_results: 40,
+            max_depth: 0,
+            max_lines: 0,
+            max_line_width: 400,
+        }
+    }
 }
 
 /// Validated arguments for a directory listing.
@@ -194,6 +215,12 @@ pub struct SearchArgs {
     pub context_lines: usize,
 }
 
+/// Validated arguments for one Atlas source-graph query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtlasArgs {
+    pub query: AtlasQuery,
+}
+
 /// Arguments, typed by tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolArguments {
@@ -201,6 +228,7 @@ pub enum ToolArguments {
     Read(ReadArgs),
     Search(SearchArgs),
     Edit(edit::EditArgs),
+    Atlas(AtlasArgs),
 }
 
 impl ToolArguments {
@@ -210,6 +238,7 @@ impl ToolArguments {
             ToolArguments::Read(_) => ToolKind::Read,
             ToolArguments::Search(_) => ToolKind::Search,
             ToolArguments::Edit(_) => ToolKind::Edit,
+            ToolArguments::Atlas(_) => ToolKind::Atlas,
         }
     }
 }
@@ -268,6 +297,17 @@ impl ToolRequest {
         }
     }
 
+    /// One Atlas source-graph query. It is answered by the workspace graph
+    /// session that owns this workspace's index, never by a bare scope.
+    pub fn atlas(operation_id: impl Into<String>, args: AtlasArgs, limits: ToolLimits) -> Self {
+        Self {
+            operation_id: operation_id.into(),
+            arguments: ToolArguments::Atlas(args),
+            limits,
+            edit_limits: None,
+        }
+    }
+
     pub fn operation_id(&self) -> &str {
         &self.operation_id
     }
@@ -292,6 +332,11 @@ impl ToolRequest {
     /// proposal stages its bytes and reports a preview, but never writes to
     /// the checkout. Application is a separate, approval-bound step
     /// ([`edit::apply`]).
+    ///
+    /// Atlas queries need the workspace graph session that owns the index
+    /// ([`crate::source_graph::AtlasSession`]); a bare scope cannot answer
+    /// them, so this method refuses them explicitly instead of indexing
+    /// twice or silently answering from a different workspace.
     pub fn execute(&self, scope: &AuthorizedScope, cancel: &Cancellation) -> ToolOutcome {
         let started = Instant::now();
         let result = match &self.arguments {
@@ -304,6 +349,21 @@ impl ToolRequest {
                 self.edit_limits.as_ref().unwrap_or(&EDIT_LIMITS_FALLBACK),
                 cancel,
             ),
+            ToolArguments::Atlas(_) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let mut outcome = ToolOutcome::failed(
+                    self.operation_id.clone(),
+                    scope.workspace_id(),
+                    self.kind(),
+                    ToolFailure::Refused {
+                        reason: String::from(
+                            "Atlas queries run against the workspace graph session, not a bare scope",
+                        ),
+                    },
+                );
+                outcome.stats.elapsed_ms = elapsed_ms;
+                return outcome;
+            }
         };
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let mut outcome = ToolOutcome {
@@ -316,6 +376,7 @@ impl ToolRequest {
             read: None,
             search: None,
             edit: None,
+            atlas: None,
             stats: ToolStats::default(),
         };
         match result {
@@ -613,6 +674,8 @@ pub struct ToolOutcome {
     pub read: Option<read::ReadResult>,
     pub search: Option<search::SearchResult>,
     pub edit: Option<edit::EditOutcome>,
+    /// Present for Atlas queries: the classified, bounded graph answer.
+    pub atlas: Option<AtlasResult>,
     pub stats: ToolStats,
 }
 
@@ -639,7 +702,35 @@ impl ToolOutcome {
             read: None,
             search: None,
             edit: None,
+            atlas: None,
             stats: ToolStats::default(),
+        }
+    }
+
+    /// A successful Atlas outcome: the query result with measured statistics.
+    pub fn atlas(
+        operation_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+        result: AtlasResult,
+        stats: ToolStats,
+    ) -> Self {
+        let status = if result.truncated {
+            ToolStatus::Partial
+        } else {
+            ToolStatus::Succeeded
+        };
+        Self {
+            operation_id: operation_id.into(),
+            workspace_id: workspace_id.into(),
+            tool: ToolKind::Atlas,
+            status,
+            failure: None,
+            list: None,
+            read: None,
+            search: None,
+            edit: None,
+            atlas: Some(result),
+            stats,
         }
     }
 
@@ -674,6 +765,11 @@ impl ToolOutcome {
         }
         if let Some(edit) = &self.edit {
             lines.extend(edit.lines());
+        }
+        if let Some(atlas) = &self.atlas {
+            lines.extend(atlas.detail.iter().cloned());
+            lines.extend(atlas.stats.iter().cloned());
+            lines.extend(atlas.notes.iter().map(|note| format!("note: {note}")));
         }
         lines
     }

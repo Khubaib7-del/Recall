@@ -19,6 +19,7 @@ pub mod fixture;
 pub mod grader;
 pub mod harness;
 pub mod journal;
+pub mod longcontext;
 pub mod platform;
 pub mod process_runtime;
 pub mod project;

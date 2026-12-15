@@ -54,3 +54,8 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Test-only: paused virtual time for deadline tests. Dev-dependencies are not
+# part of a release build, so production binaries never include it.
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

@@ -9,14 +9,14 @@ testable and useful.
 ## Where we are
 
 `v0.2.0-alpha.1` is the latest published preview. The main branch through
-PR #32 includes project tools, reviewed edits, process containment with typed
-execution approvals, offline Rust graph queries, local packaging preparation,
-agent-driven verification and bounded repair with a separate final write
-approval (Windows isolation remains unavailable and is refused). PR #33 (open
-for owner review) delivers the reproducible coding acceptance, fully accounted
-repair budgets, a valid lint invocation with honest failure classes, bounded
-owner review time and one mouse-driven approval interface. Atlas queries in
-chat come with PR #35. Public live evidence is pending.
+PR #34 (`2db45de`) includes project tools, reviewed edits, process containment
+with typed execution approvals, offline Rust graph queries, local packaging
+preparation, agent-driven verification with bounded repair and a separate
+final write approval, recovery checkpoints with an explicit `/recover`
+prompt, and a measured activity line (Windows isolation remains unavailable
+and is refused). PR #35 (this branch) brings Atlas into the agent and the
+terminal, corrects the workspace-home and folder-picker experience and adds a
+reproducible long-context demonstration. Public live evidence is pending.
 
 | # | Milestone | Status | Exit condition |
 |---|---|---|---|
@@ -26,11 +26,11 @@ chat come with PR #35. Public live evidence is pending.
 | 3 | Bounded edit loop | Done (live pending) | A/B different tested diffs; C asks; repair path tested |
 | 4 | Long-context comparison | Done (live pending) | Three matched arms, tie detection, ablation |
 | 5 | Interactive session and sign-in | Done (live pending) | Chat with saved or session-only credentials; no prompt when redirected |
-| 6 | Project tools | In progress | A natural-language request drives scoped list, search and read tools in a trusted project and closes with a cited answer; provider content needs separate consent |
+| 6 | Project tools | Done | A natural-language request drives scoped list, search and read tools in a trusted project and closes with a cited answer; provider content needs separate consent |
 | 7 | Edit and verify on real code | Done (offline-verified) | Compile and test a disposable snapshot before the owner applies the reviewed diff |
-| 8 | Memory and recovery | Planned | Rename and exception survive restart; stale rules revalidate |
+| 8 | Memory and recovery | In progress | Checkpoints recover an interrupted write without repeating it; stale rules revalidate |
 | 9 | Production execution and sandboxing | Planned | Disconnected client, killed worker, forbidden access, unknown outcome |
-| 10 | Atlas graph memory and decision export | In progress | Source-graph foundation landed; an exported decision must still resolve to original evidence |
+| 10 | Atlas graph memory and decision export | In progress | Atlas answers in chat (PR #35); persistence and an exported decision that resolves to original evidence remain |
 | 11 | Adaptive context | Planned | Exact evidence restored after compaction; cost per verified completion |
 | 12 | Skills and MCP extensions | Planned | Activation, inactivity, revocation and failure demonstrated |
 | 13 | Model routing and portable sessions | Planned | Resume on another permitted provider without redoing a verified effect |
@@ -86,10 +86,10 @@ numbers change. The capability table above has its own numbering.
 | 29 | Atlas correction and local packaging | Restore a renamed definition and compare incremental callers with a fresh scan. Rehearse installation without publishing. |
 | 30 | Containment and permissions | Check process descendants, resource limits and access policies on each supported platform. |
 | 31 | Agent verification | Run authorized checks on a disposable project and bind results to the exact proposed changes. |
-| 32 | Bounded repair | In progress (PR #32) | Use diagnostics to retry within budget and verify the new snapshot. |
-| 33 | End-to-end acceptance | Demonstrate a failed check, repair, passing tests and owner-approved application on a real project. |
-| 34 | Checkpoints | Resume after interruption without repeating a write. |
-| 35 | Atlas in chat | Ask for callers and dependencies in natural language and inspect them with the planned `/atlas` command. Cite current source spans, disclose ambiguity and test refusal when trust or sharing is absent. |
+| 32 | Bounded repair | Merged | Use diagnostics to retry within budget and verify the new snapshot. |
+| 33 | End-to-end acceptance | Merged | Demonstrate a failed check, repair, passing tests and owner-approved application on a real project. |
+| 34 | Checkpoints | Merged | Resume after interruption without repeating a write. |
+| 35 | Atlas in chat | In progress (this branch) | Ask for callers and dependencies in natural language, or use `/atlas`; cite current source spans, disclose ambiguity and keep trust and sharing separate. |
 | 36–40 | Reliability | Durable jobs, reconciliation, rewind, resource accounting and fault injection. |
 | 41–43 | Project memory | Persistent Atlas, reuse before writing and change-impact analysis, respectively. |
 
@@ -102,17 +102,19 @@ needs matched runs and replay evidence.
 PR #31 wired the process runtime into the agent loop: disposable full-project
 snapshots with deterministic manifests, host-owned Rust profiles, structured
 diagnostics and evidence bound to the exact change set (ADR 0020). PR #32
-addresses bounded repair, the final write approval and the read-identity
-boundary (ADR 0023). These remain outstanding and are tracked separately:
+added bounded repair, the final write approval and the read-identity boundary
+(ADR 0023); PR #33 the accounted budgets and the one approval interface; PR #34
+recovery checkpoints (ADR 0025); PR #35 Atlas in the agent and terminal
+(ADR 0026). These remain outstanding and are tracked separately:
 
 - Windows filesystem/network isolation (fail-closed today; AppContainer is the
   candidate mechanism, and it needs a custom spawn path plus ACL grants for the
   toolchain).
 - A confined real Rust build demonstrated end to end (the policy exists on
   Linux and macOS; a full confined build has not been demonstrated).
-- End-to-end real coding acceptance with repair (PR #33).
-- Checkpoint and recovery integration (PR #34).
-- Atlas chat integration and persistent graph memory (PR #35 and later).
+- A live, owner-recorded long-context measurement (`recall longcontext --live`
+  needs the owner's key and is never run with stored credentials by automation).
+- Persistent Atlas graph memory and decision export (after PR #35).
 
 ## Competition slice
 

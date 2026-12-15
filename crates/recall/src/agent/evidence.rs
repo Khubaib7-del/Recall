@@ -57,6 +57,19 @@ impl Observation {
                 format!("edit {first}")
             };
         }
+        if let Some(atlas) = &self.outcome.atlas {
+            let target = atlas.request.trim();
+            return if target.is_empty() {
+                format!("atlas {}", atlas.intent)
+            } else {
+                let target: String = target.chars().take(64).collect();
+                format!(
+                    "atlas {} {target:?} ({})",
+                    atlas.intent,
+                    atlas.resolution.label()
+                )
+            };
+        }
         match (&self.outcome.read, &self.outcome.search, &self.outcome.list) {
             (Some(read), _, _) => {
                 let span = read
@@ -88,6 +101,18 @@ impl Observation {
                 Some(apply) => format!("{} · {}", edit.proposal.patch_count(), apply.summary()),
                 None => format!("{} patch(es) · not applied", edit.proposal.patch_count()),
             }
+        } else if let Some(atlas) = &self.outcome.atlas {
+            format!(
+                "{} · {} · {} entr(ies)",
+                atlas.intent,
+                atlas.resolution.label(),
+                atlas.symbols.len()
+                    + atlas.callers.len()
+                    + atlas.references.len()
+                    + atlas.dependencies.len()
+                    + atlas.tests.len()
+                    + atlas.duplicates.len()
+            )
         } else {
             match (&self.outcome.read, &self.outcome.search, &self.outcome.list) {
                 (Some(read), _, _) => read
@@ -154,6 +179,15 @@ impl Observation {
         }
         if self.outcome.stats.truncated {
             header.push_str(" · output truncated");
+        }
+        // An Atlas answer carries its classification legend and every source
+        // location, so the model can tell proof from guess and cite spans.
+        if let Some(atlas) = &self.outcome.atlas {
+            let mut text = header;
+            text.push_str(&format!(" · classification {}", atlas.resolution.label()));
+            text.push('\n');
+            text.push_str(&atlas.model_body());
+            return truncate_bytes(&text, max_bytes);
         }
         let mut body = header;
         body.push('\n');
@@ -317,6 +351,7 @@ mod tests {
             read: None,
             search: None,
             edit: None,
+            atlas: None,
             stats: Default::default(),
         }
     }

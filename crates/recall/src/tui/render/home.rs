@@ -4,7 +4,7 @@
 //! It is a navigation surface only: no model request, no filesystem listing
 //! and no authorization is performed by rendering it.
 
-use crate::tui::app::{home_action_enabled, AppState, HOME_OPTIONS};
+use crate::tui::app::{home_action_enabled, home_action_label, AppState, HOME_OPTIONS};
 use crate::tui::layout;
 use crate::tui::render::components;
 use crate::tui::silk::{self, GraphicsLevel};
@@ -47,24 +47,27 @@ fn fit_path(path: &str, width: usize) -> String {
     tail
 }
 
+/// Fit a label into `width` columns, keeping its beginning.
+fn fit_label(label: &str, width: usize) -> String {
+    if label.chars().count() <= width {
+        return label.to_string();
+    }
+    let mut text: String = label.chars().take(width.saturating_sub(1)).collect();
+    text.push('…');
+    text
+}
+
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     let area = frame.area();
     let width = area.width as usize;
-    let logo_rows = layout::workspace_home_logo_rows(area.height);
+    let layout = layout::workspace_home(area, HOME_OPTIONS.len());
 
-    if logo_rows > 0 {
+    if layout.has_mark() {
         let level = GraphicsLevel::from_env(theme).unwrap_or(GraphicsLevel::Mono);
-        let mark = silk::large(level, 32, None);
-        let logo_area = Rect {
-            x: area.width.saturating_sub(32) / 2,
-            y: area.y,
-            width: 32.min(area.width),
-            height: mark.len() as u16,
-        };
-        frame.render_widget(Paragraph::new(mark), logo_area);
+        let mark = silk::large(level, layout.mark.width as usize, None);
+        frame.render_widget(Paragraph::new(mark), layout.mark);
     }
 
-    let title_row = area.y + logo_rows;
     let title = Line::from(vec![
         Span::styled(
             "Recall",
@@ -79,12 +82,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     ]);
     frame.render_widget(
         Paragraph::new(title).alignment(Alignment::Center),
-        Rect {
-            x: area.x,
-            y: title_row,
-            width: area.width,
-            height: 1,
-        },
+        layout.title,
     );
 
     let dir = fit_path(
@@ -97,12 +95,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
             Span::styled(dir, Style::default().fg(theme.text)),
         ]))
         .alignment(Alignment::Center),
-        Rect {
-            x: area.x,
-            y: title_row + 1,
-            width: area.width,
-            height: 1,
-        },
+        layout.directory,
     );
 
     let mut status = vec![
@@ -124,28 +117,36 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     }
     frame.render_widget(
         Paragraph::new(Line::from(status)).alignment(Alignment::Center),
-        Rect {
-            x: area.x,
-            y: title_row + 2,
-            width: area.width,
-            height: 1,
-        },
+        layout.status,
     );
 
-    for (index, rect) in
-        layout::workspace_home_option_rects(area.width, area.height, HOME_OPTIONS.len())
-            .into_iter()
-            .enumerate()
-    {
+    // A broad location gets one clear instruction instead of a wall of
+    // disabled actions; Open folder is what the focus is on.
+    if state.project_blocked.is_some() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Choose a project folder to start.",
+                Style::default()
+                    .fg(theme.peach)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .alignment(Alignment::Center),
+            layout.prompt,
+        );
+    }
+
+    for (index, rect) in layout.options.iter().enumerate() {
         let enabled = home_action_enabled(state, index);
-        let label = format!(
-            "{:<width$}",
-            HOME_OPTIONS[index],
-            width = rect.width.saturating_sub(2) as usize
+        let label = fit_label(
+            &home_action_label(state, index),
+            rect.width.saturating_sub(3) as usize,
         );
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                format!(" {label}"),
+                format!(
+                    " {label:<width$}",
+                    width = rect.width.saturating_sub(2) as usize
+                ),
                 option_style(
                     theme,
                     enabled,
@@ -153,7 +154,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
                     state.home_hover == Some(index),
                 ),
             ))),
-            rect,
+            *rect,
         );
     }
 
@@ -162,12 +163,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         if let Some(notice) = &state.notice {
             frame.render_widget(
                 Paragraph::new(crate::tui::render::notice::line(notice, theme, area.width)),
-                Rect {
-                    x: area.x,
-                    y: area.y + area.height - 2,
-                    width: area.width,
-                    height: 1,
-                },
+                layout.notice,
             );
         }
     }
@@ -182,12 +178,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
             theme,
         ))
         .alignment(Alignment::Center),
-        Rect {
-            x: area.x,
-            y: area.y + area.height.saturating_sub(1),
-            width: area.width,
-            height: 1,
-        },
+        layout.hint,
     );
 
     recent::draw(frame, state, theme, area);
@@ -290,17 +281,72 @@ mod tests {
             .collect()
     }
 
+    fn rows(state: &AppState, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        terminal
+            .draw(|frame| draw(frame, state, &Theme::graphite()))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|row| {
+                (0..width)
+                    .map(|column| buffer[(column, row)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
     #[test]
     fn every_action_and_the_folder_are_visible_at_every_size() {
         let state = AppState::new(true, 100, 30);
         for (width, height) in [(61, 19), (80, 24), (100, 30), (140, 40)] {
             let text = screen(&state, width, height);
-            for option in HOME_OPTIONS {
-                assert!(text.contains(option), "{width}x{height}: missing {option}");
+            for (index, option) in HOME_OPTIONS.iter().enumerate() {
+                let label = crate::tui::app::home_action_label(&state, index);
+                let shown = text.contains(&label) || text.contains(option);
+                assert!(shown, "{width}x{height}: missing {option}");
             }
             assert!(text.contains("current folder"), "{width}x{height}");
             assert!(text.contains("connection:"), "{width}x{height}");
+            // No action ever lands on the hint row.
+            let lines = rows(&state, width, height);
+            let hint = lines.last().expect("a hint row");
+            for option in HOME_OPTIONS {
+                assert!(
+                    !hint.contains(option),
+                    "{width}x{height}: {option} on the hint row"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn the_continue_action_names_the_project() {
+        let mut state = AppState::new(true, 100, 30);
+        state.project = String::from("my-app");
+        state.project_blocked = None;
+        assert_eq!(
+            crate::tui::app::home_action_label(&state, 0),
+            "Continue in my-app"
+        );
+        let text = screen(&state, 100, 30);
+        assert!(text.contains("Continue in my-app"), "{text}");
+    }
+
+    #[test]
+    fn a_broad_location_explains_and_focuses_open_folder() {
+        let mut state = AppState::new(true, 100, 30);
+        state.project_blocked = Some(String::from("it is your home directory"));
+        state.selected = 0;
+        crate::tui::app::enter_home(&mut state);
+        assert_eq!(state.selected, 1, "Open folder is focused");
+        let text = screen(&state, 100, 30);
+        assert!(text.contains("Choose a project folder to start."), "{text}");
+        assert!(text.contains("workspace unavailable"));
+        // Settings, connection and help stay reachable.
+        assert!(text.contains("Settings"));
+        assert!(text.contains("Manage connection"));
+        assert!(text.contains("Help"));
     }
 
     #[test]
