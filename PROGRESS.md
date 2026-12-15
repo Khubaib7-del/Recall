@@ -3,6 +3,25 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-15 · PR #33: coding acceptance, accounted budgets and approval interface
+
+- **PR #32 findings (each reproduced first by a failing integration test through the production `run_agent` path):**
+  1. *The repair tool budget was never charged.* `RepairCost::tool_calls` had a limit check but no production charge, so `max_tool_calls = 0` still allowed the revised proposal, its verification and the scripted final application. Every tool execution inside a repair cycle is now charged before it runs.
+  2. *Program launches were charged to the wrong side and only on failure.* `charge_revision` charged the **original** candidate's stage receipts when a failure engaged repair, and never charged a successful revision. `RepairLimits` are now documented as repair-only (the original stays under `AgentLimits`); launches are reserved through a `LaunchBudget` hook immediately before dispatch (released on skip, deny or cancel), so successful, failed and changed-subset re-verifications are all counted exactly once.
+  3. *Diagnostic bytes and prepared revision patches were recorded but never charged.* Both are now charged before the repair note enters the observation and before a revision is reviewed. Zero, exact and one-over boundaries are covered for tool calls, edits, diagnostics, process launches, requests and wall time.
+- **Live recording findings (PR #32 Windows runs):**
+  - *Clippy invocation.* Cargo options were appended after the `--` separator (`cargo clippy ... -- -D warnings --message-format=json --locked`), so the lint driver exited 101 with "Unrecognized option: message-format" and the failure was sent to the model as a source compile error. Reproduced locally with the exact vectors; cargo options now always precede the separator, and an invocation error is a typed infrastructure problem that blocks the write without a source repair.
+  - *Misleading "unauthorized".* A write blocked by verification reported `ToolFailure::Unauthorized`. It is now a `Refused` failure ("the changes were not applied: verification did not pass").
+  - *Review time consumed the run deadline.* A three-minute review exhausted the 180 s run deadline, and the owner's rejection was later shown as a deadline failure. Owner prompts now have a bounded ten-minute allowance, the measured wait is added back to the run deadline (per-stage approvals included, measured on the evidence), the review footer shows the time remaining, and an explicit rejection survives a later timeout (task reported as blocked).
+  - *Pending Enter rejected silently.* Enter in the review used to reject every undecided file. It now activates only the focused action and keeps the dialog open while files are pending.
+  - *Split paste.* A block delivered as characters plus Enter submitted its first line. Deliberate multiline mode (Ctrl+E: Enter adds a line, Alt+Enter sends) is deterministic and testable.
+- **Approval interface (`tui/actions.rs`, ADR 0024):** one shared control for candidate review, final write approval, verification execution, unconfined opt-in and consent. Labelled clickable buttons, keyboard focus, hover, disabled reasons, textual focus markers, wrapping at narrow widths, and pointer geometry shared by drawing and hit-testing. One file: `[Reject] [Verify this change]`, then `[Discard] [Apply verified change]`. Several files: clickable rows, include/exclude per file, `Include all eligible`, `Exclude all`, `Reject all`, live counts and a `Continue` that stays disabled until every choice is explicit with at least one file included. Approvals start unarmed, so a pasted key stream can never decide.
+- **Acceptance (documented command: `cargo test --locked -p recall-agent --test read_to_edit`):** the calculator acceptance now also validates the applied bytes independently and reruns the resulting project's own tests; a separate scenario compiles and fails a real assertion, is diagnosed, repaired, re-verified, approved, applied and rerun.
+- **Evidence (local, Windows 11, rustc 1.100.1):** 891 workspace tests pass (720 unit, 19 transport, 7 CLI, 28 input pipeline, 33 process, 11 project tools, 20 read-to-edit, 5 real toolchain, 27 Atlas, 18 verification, 3 doc); formatting and strict Clippy clean. `read_to_edit` drives the production loop with real Cargo and scripted providers that parse the real observations.
+- **Not verified:** a confined real build on this Windows host (no isolation backend; the confined test skips with a message, and CI runs it uncaptured so the outcome is visible), live Savant runs, and a real-terminal paste recording.
+- **Known limitations:** Windows still has no filesystem/network isolation; the review allowance is a per-prompt bound, not a global one; split pastes are only fully safe in multiline mode.
+- **Next:** PR #34 - checkpoints and recovery.
+
 ## 2026-12-15 · PR #32: bounded repair, final approval and live read identity
 
 - **PR #31 findings (each reproduced first by test):**
