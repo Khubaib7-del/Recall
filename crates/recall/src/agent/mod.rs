@@ -1668,7 +1668,7 @@ fn block_outcome(
     report: &VerificationReport,
 ) {
     outcome.status = ToolStatus::Failed;
-    let failure = ToolFailure::Unauthorized {
+    let failure = ToolFailure::Refused {
         reason: format!(
             "the changes were not applied: verification did not pass ({})",
             report.outcome.label()
@@ -1815,7 +1815,7 @@ async fn handle_edit_candidate(
         let guard = check_revision(previous, &proposal);
         if let Some(refusal) = guard.refusal {
             outcome.status = ToolStatus::Failed;
-            let failure = ToolFailure::Unauthorized {
+            let failure = ToolFailure::Refused {
                 reason: format!("the revision was refused: {refusal}"),
             };
             outcome.failure = Some(failure.clone());

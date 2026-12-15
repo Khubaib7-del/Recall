@@ -119,6 +119,10 @@ pub enum CargoProblem {
     MissingDependency,
     UnsupportedProject,
     Manifest,
+    /// The host-built command line itself was rejected by cargo or the tool it
+    /// forwarded to (an unknown option, an unexpected argument). This is an
+    /// infrastructure defect, never something the proposed source can fix.
+    Invocation,
     Other,
 }
 
@@ -516,6 +520,17 @@ impl Parser {
             || lower.contains("invalid manifest")
         {
             self.set.cargo_problem = Some(CargoProblem::Manifest);
+        } else if lower.contains("unexpected argument")
+            || lower.contains("unrecognized option")
+            || lower.contains("unknown option")
+            || lower.contains("found argument")
+            || lower.contains("invalid value")
+            || lower.contains("cannot be used with")
+            || lower.contains("requires a value")
+            || lower.contains("no such command")
+            || lower.contains("is not installed")
+        {
+            self.set.cargo_problem = Some(CargoProblem::Invocation);
         }
         self.push(StructuredDiagnostic {
             severity: DiagnosticSeverity::Error,
@@ -773,6 +788,25 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             &DiagnosticLimits::defaults(),
         );
         assert_eq!(set.cargo_problem, Some(CargoProblem::UnsupportedProject));
+    }
+
+    #[test]
+    fn an_invalid_tool_invocation_is_not_a_source_diagnostic() {
+        // The exact clap text a misplaced cargo option produced.
+        let set = parse_output(
+            "",
+            "error: unexpected argument '--message-format' found\n\nUsage: cargo clippy [OPTIONS] [COMMAND]...\n",
+            &root(),
+            &DiagnosticLimits::defaults(),
+        );
+        assert_eq!(set.cargo_problem, Some(CargoProblem::Invocation));
+        let set = parse_output(
+            "",
+            "error: unrecognized option `--locked`\n",
+            &root(),
+            &DiagnosticLimits::defaults(),
+        );
+        assert_eq!(set.cargo_problem, Some(CargoProblem::Invocation));
     }
 
     #[test]

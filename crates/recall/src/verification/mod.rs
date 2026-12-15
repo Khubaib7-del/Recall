@@ -1425,6 +1425,14 @@ fn evaluate(
             )
         }
         ProcessStatus::Failed => {
+            // A rejected command line is the host's defect, not the source's:
+            // it is never forwarded as something to repair.
+            if diagnostics.cargo_problem == Some(diagnostics::CargoProblem::Invocation) {
+                return (
+                    VerificationOutcome::Failed,
+                    Some(VerificationFailureKind::Infrastructure),
+                );
+            }
             let failure = if capability == VerificationCapability::Test
                 && diagnostics.test_summary.is_some()
                 && diagnostics

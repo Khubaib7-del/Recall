@@ -147,6 +147,84 @@ mod tests {
 }
 "#;
 
+#[tokio::test]
+async fn a_real_lint_stage_runs_a_valid_cargo_invocation() {
+    use recall::verification::VerificationFailureKind;
+    let Some(profile) = profile() else {
+        return;
+    };
+    // Clean code: the exact host-built clippy vector must exit 0.
+    let dir = unique_dir("lint-clean");
+    rust_project(&dir, PASSING);
+    let scope = scope_for(&dir);
+    let proposal = identity_only_proposal(&scope);
+    let verifier = verifier(profile);
+    let prepared = verifier
+        .prepare(
+            &scope,
+            &proposal,
+            &[],
+            &[VerificationCapability::Lint],
+            &SnapshotLimits::defaults(),
+            &Cancellation::new(),
+        )
+        .unwrap();
+    let mut gate = scripted(vec![VerificationDecision::AllowOnce]);
+    let (evidence, _) = run_prepared(&verifier, prepared, &mut gate).await;
+    if evidence.outcome != VerificationOutcome::Passed {
+        let text = evidence
+            .stages
+            .iter()
+            .flat_map(|stage| {
+                stage.diagnostics.items.iter().flat_map(|item| {
+                    std::iter::once(item.message.clone()).chain(item.notes.iter().cloned())
+                })
+            })
+            .chain(evidence.notes.iter().cloned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.contains("no such command") || text.contains("is not installed") {
+            eprintln!("clippy is unavailable in this toolchain; skipping the real lint run");
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        panic!("a clean fixture failed lint: {evidence:#?}");
+    }
+
+    // A denied clippy warning is a source failure, not an infrastructure one.
+    let warning_dir = unique_dir("lint-warning");
+    rust_project(
+        &warning_dir,
+        "pub fn unused() -> u8 {\n    let x = 1;\n    2\n}\n",
+    );
+    let warning_scope = scope_for(&warning_dir);
+    let warning_proposal = identity_only_proposal(&warning_scope);
+    let prepared = verifier
+        .prepare(
+            &warning_scope,
+            &warning_proposal,
+            &[],
+            &[VerificationCapability::Lint],
+            &SnapshotLimits::defaults(),
+            &Cancellation::new(),
+        )
+        .unwrap();
+    let mut gate = scripted(vec![VerificationDecision::AllowOnce]);
+    let (evidence, _) = run_prepared(&verifier, prepared, &mut gate).await;
+    assert_eq!(
+        evidence.outcome,
+        VerificationOutcome::Failed,
+        "{evidence:#?}"
+    );
+    assert_eq!(
+        evidence.stages[0].failure,
+        Some(VerificationFailureKind::Compilation),
+        "a lint finding is a source diagnostic"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&warning_dir).ok();
+}
+
 #[test]
 fn a_snapshot_preserves_the_working_tree_and_applies_only_selected_patches() {
     let dir = unique_dir("snapshot");
