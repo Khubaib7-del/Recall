@@ -90,6 +90,22 @@ impl Harness {
         self.feed(Event::Key(KeyEvent::new(code, modifiers)))
     }
 
+    /// Engine events have no physical key origin: the event loop forwards
+    /// them from the worker, so they enter the reducer directly (the same
+    /// path streamed deltas use).
+    fn feed_app(&mut self, event: AppEvent) -> String {
+        app::reduce(&mut self.state, event);
+        self.draw()
+    }
+
+    /// Feed one agent event as the worker would, for an active run.
+    fn agent(&mut self, request_id: u64, event: recall::agent::AgentEvent) -> String {
+        self.feed_app(AppEvent::Agent {
+            request_id,
+            event: Box::new(event),
+        })
+    }
+
     fn mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) -> String {
         self.feed(Event::Mouse(MouseEvent {
             kind,
@@ -641,4 +657,174 @@ fn conversation_switch_invalidates_equal_length_renders() {
         "the new conversation renders"
     );
     assert!(!after.contains("answer alpha"), "the old render is gone");
+}
+
+// ---- Coding-run acceptance through the real input-to-render pipeline ----
+
+const ACCEPTANCE_SIZES: [(u16, u16); 4] = [(61, 19), (80, 24), (100, 30), (140, 40)];
+
+/// A real two-file proposal prepared in a disposable workspace.
+fn two_file_proposal(tag: &str) -> recall::tools::edit::EditProposal {
+    let dir = std::env::temp_dir().join(format!(
+        "recall-pipeline-{tag}-{}-{:x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), "old a\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "old b\n").unwrap();
+    let workspace = recall::project::ProjectWorkspace::discover(&dir).unwrap();
+    let authorized = workspace
+        .authorize(recall::project::ProjectAccess::Trusted)
+        .unwrap();
+    let scope = recall::tools::AuthorizedScope::open(&authorized).unwrap();
+    let patch = |path: &str, content: &str, base: &[u8]| recall::tools::edit::PatchArgs {
+        path: path.to_string(),
+        content: content.to_string(),
+        expected_sha256: Some(recall::sha256::sha256_hex(base)),
+        expected_observation: None,
+    };
+    let proposal = recall::tools::edit::prepare(
+        &scope,
+        &recall::tools::edit::EditArgs {
+            patches: vec![
+                patch("a.txt", "new a\n", b"old a\n"),
+                patch("b.txt", "new b\n", b"old b\n"),
+            ],
+        },
+        &recall::tools::edit::EditLimits::defaults(),
+        &recall::tools::Cancellation::new(),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    proposal
+}
+
+/// A chat with an active agent run and an empty transcript.
+fn active_run(width: u16, height: u16) -> Harness {
+    let mut harness = Harness::chat(width, height);
+    harness.state.transcript.clear();
+    harness.state.agent_active = Some(7);
+    harness.state.chat_phase = app::ChatPhase::Connecting { request_id: 7 };
+    harness
+}
+
+#[test]
+fn repair_progress_stages_and_budget_feedback_render_at_every_size() {
+    use recall::agent::{AgentStopReason, VerificationUpdate};
+    for (width, height) in ACCEPTANCE_SIZES {
+        let mut harness = active_run(width, height);
+        harness.agent(
+            7,
+            recall::agent::AgentEvent::ToolStarted {
+                call_id: String::from("c1"),
+                label: String::from("propose_file_edits"),
+            },
+        );
+        harness.agent(
+            7,
+            recall::agent::AgentEvent::Verification(Box::new(VerificationUpdate::Repairing {
+                revision: 1,
+                max_revisions: 2,
+            })),
+        );
+        harness.agent(
+            7,
+            recall::agent::AgentEvent::ToolFinished {
+                call_id: String::from("c1"),
+                activity: String::from("edit failed: verification did not pass"),
+                evidence_id: String::from("E1"),
+            },
+        );
+        let screen = harness.draw();
+        assert!(screen.contains("repair 1/2"), "{width}x{height}: {screen}");
+        // A later budget exhaustion is reported honestly and in order.
+        let mut outcome = recall::agent::AgentOutcome::failed(
+            "run-1",
+            AgentStopReason::BudgetExhausted(String::from(
+                "repair budget: tool call budget exhausted",
+            )),
+        );
+        outcome.task = recall::agent::TaskOutcome::VerificationFailed;
+        let screen = harness.agent(7, recall::agent::AgentEvent::Finished(Box::new(outcome)));
+        let lower = screen.to_lowercase();
+        assert!(lower.contains("budget"), "{width}x{height}: {screen}");
+    }
+}
+
+#[test]
+fn the_approval_dialog_is_operable_with_the_mouse_at_every_size() {
+    use recall::agent::patch_review::PatchReviewRequest;
+    for (width, height) in ACCEPTANCE_SIZES {
+        let mut harness = active_run(width, height);
+        harness.agent(
+            7,
+            recall::agent::AgentEvent::PatchReviewNeeded {
+                request: Box::new(PatchReviewRequest::new(
+                    "demo",
+                    two_file_proposal("pipeline-approval"),
+                )),
+            },
+        );
+        let screen = harness.draw();
+        assert!(screen.contains("Include all eligible"), "{width}x{height}");
+        assert!(screen.contains("Continue"), "{width}x{height}");
+        let prompt = harness.state.patch_review.as_ref().unwrap().clone();
+        let rect = layout::patch_rect(ratatui::layout::Rect::new(0, 0, width, height));
+        let inner = ratatui::layout::Rect {
+            x: rect.x + 1,
+            y: rect.y + 1,
+            width: rect.width.saturating_sub(2),
+            height: rect.height.saturating_sub(2),
+        };
+        let bar_height = recall::tui::actions::row_count(&prompt.bar.buttons, inner.width);
+        let area = recall::tui::actions::layout(&prompt.bar.buttons, inner.width)
+            .into_iter()
+            .find(|area| area.index == 0)
+            .expect("the first button");
+        let (_, effects) = harness.feed_effects(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: inner.x + area.x + 1,
+            row: inner.y + inner.height - bar_height + area.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            effects.is_empty(),
+            "a bulk include only changes the decisions: {effects:?}"
+        );
+        assert_eq!(
+            harness
+                .state
+                .patch_review
+                .as_ref()
+                .unwrap()
+                .decision_label(0),
+            "APPLY",
+            "{width}x{height}"
+        );
+    }
+}
+
+#[test]
+fn editing_while_a_run_is_active_keeps_the_draft() {
+    let mut harness = Harness::chat(100, 30);
+    for character in "hello".chars() {
+        harness.key(KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    harness.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(harness.state.chat_phase.is_active());
+    let turns = harness.state.transcript.len();
+    for character in "more".chars() {
+        harness.key(KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    harness.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(harness.state.composer.text(), "more\n");
+    assert_eq!(
+        harness.state.transcript.len(),
+        turns,
+        "nothing was submitted"
+    );
 }

@@ -121,6 +121,15 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
     {
         parts.push(format!("WARNING: {warning}"));
     }
+    // The review allowance is bounded and shown, separate from active work.
+    let allowance = crate::agent::REVIEW_ALLOWANCE.as_millis() as u64;
+    let waited = state.elapsed_ms.saturating_sub(prompt.opened_ms);
+    let remaining_s = allowance.saturating_sub(waited) / 1000;
+    parts.push(format!(
+        "review {:02}:{:02} left",
+        remaining_s / 60,
+        remaining_s % 60
+    ));
     parts.push(format!("scroll {}/{}", scroll + 1, max_scroll + 1));
     lines.push(Line::from(Span::styled(
         format!(" {} ", parts.join(" · ")),

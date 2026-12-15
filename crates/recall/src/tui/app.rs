@@ -282,6 +282,9 @@ pub struct PatchReviewPrompt {
     pub details_focus: bool,
     /// The patch row under the pointer.
     pub hover_patch: Option<usize>,
+    /// When the prompt opened (elapsed milliseconds since launch), for the
+    /// bounded review allowance display.
+    pub opened_ms: u64,
 }
 
 /// One line of the patch review surface.
@@ -317,6 +320,7 @@ impl PatchReviewPrompt {
             armed: false,
             details_focus: true,
             hover_patch: None,
+            opened_ms: 0,
         };
         prompt.refresh_bar();
         prompt
@@ -343,6 +347,7 @@ impl PatchReviewPrompt {
             armed: false,
             details_focus: true,
             hover_patch: None,
+            opened_ms: 0,
         };
         prompt.refresh_bar();
         prompt
@@ -1370,6 +1375,9 @@ pub struct AppState {
     /// Deliberate multiline draft mode: Enter adds a line, Alt+Enter sends.
     /// A split paste can never submit the first line while it is on.
     pub multiline_draft: bool,
+    /// A repair announcement that belongs after the failed tool's result
+    /// line, so the activity log stays chronological.
+    pub pending_repair: Option<String>,
     pub active_session: Option<crate::session_store::StoredSession>,
     /// Draft text set aside when switching conversations.
     pub parked_draft: Option<String>,
@@ -1750,6 +1758,7 @@ impl AppState {
             sidebar_rename_id: None,
             composer_focused: true,
             multiline_draft: false,
+            pending_repair: None,
             active_session: None,
             parked_draft: None,
             conversation_generation: 0,
@@ -5542,12 +5551,17 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
             Vec::new()
         }
         AgentEvent::ToolFinished { activity, .. } => {
+            let pending = state.pending_repair.take();
             let entry = activity_entry(state, request_id);
             let mut lines: Vec<String> = entry.text.lines().map(str::to_string).collect();
             if lines.last().is_some_and(|line| line.starts_with("  …")) {
                 lines.pop();
             }
             lines.push(format!("  {activity}"));
+            // A repair announcement follows the result it comments on.
+            if let Some(pending) = pending {
+                lines.push(pending);
+            }
             entry.text = lines.join("\n");
             state.agent_answer_open = false;
             Vec::new()
@@ -5596,13 +5610,17 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
         AgentEvent::PatchReviewNeeded { request } => {
             state.agent_answer_open = false;
             state.agent_state = Some(crate::agent::AgentState::AwaitingPatchReview);
-            state.patch_review = Some(PatchReviewPrompt::new(request_id, *request));
+            let mut prompt = PatchReviewPrompt::new(request_id, *request);
+            prompt.opened_ms = state.elapsed_ms;
+            state.patch_review = Some(prompt);
             Vec::new()
         }
         AgentEvent::FinalReviewNeeded { request } => {
             state.agent_answer_open = false;
             state.agent_state = Some(crate::agent::AgentState::AwaitingFinalReview);
-            state.patch_review = Some(PatchReviewPrompt::final_review(request_id, *request));
+            let mut prompt = PatchReviewPrompt::final_review(request_id, *request);
+            prompt.opened_ms = state.elapsed_ms;
+            state.patch_review = Some(prompt);
             Vec::new()
         }
         AgentEvent::Verification(update) => verification_update(state, request_id, *update),
@@ -5613,7 +5631,16 @@ fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<
             state.last_usage = Some(usage);
             Vec::new()
         }
-        AgentEvent::Finished(outcome) => finish_agent(state, request_id, &outcome),
+        AgentEvent::Finished(outcome) => {
+            // A repair announcement with no later tool result still appears
+            // before the run closes.
+            if let Some(pending) = state.pending_repair.take() {
+                activity_entry(state, request_id)
+                    .text
+                    .push_str(&format!("\n{pending}"));
+            }
+            finish_agent(state, request_id, &outcome)
+        }
     }
 }
 
@@ -5680,17 +5707,15 @@ fn verification_update(
             max_revisions,
         } => {
             state.agent_state = Some(AgentState::Verifying);
-            let entry = activity_entry(state, request_id);
-            entry.text.push_str(&format!(
-                "\n  ↻ repair {revision}/{max_revisions}: sending diagnostics for a revised proposal"
+            // The failed tool call has not reported yet; keep the
+            // announcement after its result line.
+            state.pending_repair = Some(format!(
+                "  ↻ repair {revision}/{max_revisions}: sending diagnostics for a revised proposal"
             ));
             Vec::new()
         }
         VerificationUpdate::RepairStopped { reason } => {
-            let entry = activity_entry(state, request_id);
-            entry
-                .text
-                .push_str(&format!("\n  ↻ repair stopped: {reason}"));
+            state.pending_repair = Some(format!("  ↻ repair stopped: {reason}"));
             Vec::new()
         }
         VerificationUpdate::Finished(report) => {
@@ -8083,6 +8108,69 @@ mod tests {
         app.agent_active = Some(request_id);
         app.chat_phase = ChatPhase::Connecting { request_id };
         app
+    }
+
+    #[test]
+    fn a_repair_announcement_follows_the_tool_result_it_comments_on() {
+        let mut app = agent_state(41);
+        feed_agent(
+            &mut app,
+            41,
+            AgentEvent::ToolStarted {
+                call_id: String::from("c1"),
+                label: String::from("propose_file_edits"),
+            },
+        );
+        feed_agent(
+            &mut app,
+            41,
+            AgentEvent::Verification(Box::new(VerificationUpdate::Repairing {
+                revision: 1,
+                max_revisions: 2,
+            })),
+        );
+        feed_agent(
+            &mut app,
+            41,
+            AgentEvent::ToolFinished {
+                call_id: String::from("c1"),
+                activity: String::from("edit failed: verification did not pass"),
+                evidence_id: String::from("E1"),
+            },
+        );
+        let entry = app
+            .transcript
+            .iter()
+            .rev()
+            .find(|entry| entry.role == ChatRole::Activity)
+            .unwrap();
+        let result = entry.text.find("edit failed").expect("the result line");
+        let repair = entry.text.find("repair 1/2").expect("the repair line");
+        assert!(result < repair, "events stay chronological: {}", entry.text);
+    }
+
+    #[test]
+    fn a_repair_stop_without_a_tool_result_still_appears() {
+        let mut app = agent_state(42);
+        feed_agent(
+            &mut app,
+            42,
+            AgentEvent::Verification(Box::new(VerificationUpdate::RepairStopped {
+                reason: String::from("repair budget: tool call budget exhausted"),
+            })),
+        );
+        feed_agent(
+            &mut app,
+            42,
+            AgentEvent::Finished(Box::new(answer_outcome("done"))),
+        );
+        let entry = app
+            .transcript
+            .iter()
+            .rev()
+            .find(|entry| entry.role == ChatRole::Activity)
+            .unwrap();
+        assert!(entry.text.contains("repair stopped"), "{}", entry.text);
     }
 
     fn feed_agent(app: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<Effect> {
