@@ -218,12 +218,31 @@ another.
 Atlas (`source_graph`) indexes a trusted workspace read-only for structural
 questions. It walks through the same exclusion-filtered, ignore-aware walker as
 the project tools and opens every file through the capability scope, so it
-cannot see more than an authorized read can. It sends nothing to a provider,
-writes nothing to the inspected project and keeps its index in memory. Skipped
-entries are counted with content-free reasons. Duplicate-code candidates are
-evidence only: they never authorize, reject or change code. Report any case
-where Atlas indexes excluded content, escapes the workspace, or includes file
-content in a diagnostic or statistic.
+cannot see more than an authorized read can. It sends nothing to a provider by
+itself, writes nothing to the inspected project and keeps its index in memory.
+Skipped entries are counted with content-free reasons. Duplicate-code
+candidates are evidence only: they never authorize, reject or change code.
+
+The agent can call the bounded graph tools (`find_symbols`, `inspect_symbol`,
+`find_reusable_implementations`) and the terminal offers `/atlas`; both read
+through the same scope and require the same local trust. An Atlas answer sent
+to a provider is project content like any other tool result: it needs the
+separate provider-sharing approval, and it is classified (exact, resolved,
+ambiguous, heuristic) rather than presented as compiler fact. The graph
+session is keyed to one workspace identity and replaced, never reused, after a
+workspace switch. Report any case where Atlas indexes excluded content,
+escapes the workspace, answers a query from another workspace's index, or
+includes file content in a diagnostic or statistic.
+
+### Long-context demonstration
+
+`recall longcontext` reads the project through the same scope and assembles a
+bounded, explicitly accounted packet. Nothing is sent unless `--live` is
+passed, and the live arm uses `SUBQ_API_KEY` from the environment only - it
+never reads the owner's stored credential. The saved record contains measured
+sizes, file names, the checks and the answer; it never contains the packet
+itself. The command never claims the whole repository was sent unless the
+included and indexed file counts agree.
 
 ### Release artifacts and installation channels
 

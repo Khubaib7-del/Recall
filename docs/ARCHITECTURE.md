@@ -1,14 +1,17 @@
 # Recall architecture
 
 The terminal workspace uses a model-driven tool loop for project inspection
-and owner-reviewed edits. The offline Atlas CLI and host-only process runner
-are separate from chat. Agent-driven verification, process containment and
-persistent graph memory remain planned.
+and owner-reviewed edits. Atlas answers structural questions in the same loop
+and in the terminal, and the host-only process runner stays separate from chat.
+Agent-driven verification, process containment and recovery checkpoints are
+implemented; persistent graph memory remains planned.
 
-The proposed PR #35 integration will expose read-only Atlas queries to the
-agent and a local `/atlas` command. Both must check workspace trust and
-source freshness. Sending evidence to a provider requires separate consent.
-Display source locations and distinguish uncertain matches from resolved ones.
+The PR #35 integration exposes read-only Atlas queries to the agent and a
+local `/atlas` command (ADR 0026). Both check workspace trust and source
+freshness: the shared graph session re-syncs incrementally by digest before
+every answer, refreshes exactly the written paths after an approved edit and
+is keyed to one workspace identity. Sending evidence to a provider requires
+the same separate consent as any other tool result.
 [docs/ROADMAP.md](ROADMAP.md) tracks what is done and what is planned.
 
 ## Implemented today
@@ -40,9 +43,11 @@ crates/recall/
                         timeout, cancellation and redacted receipts
   src/tools/            authorized fs scope plus typed list, search and read tools
   src/source_graph/     Atlas: Rust parsing, typed symbol graph, incremental index,
-                        duplicate candidates
+                        duplicate candidates, classified queries, workspace session
   src/agent/            provider-neutral agent runtime: capabilities, consent,
                         context assembly, decision contracts and evidence
+  src/longcontext.rs    reproducible long-context demonstration: graph arm,
+                        accounted full-context packet, live measurement
   src/verification/     verified coding loop: disposable project snapshots with
                         deterministic manifests, host-owned Rust profiles,
                         structured diagnostics, typed evidence and invalidation
@@ -156,6 +161,34 @@ and it never depends on a model, a provider or a renderer.
 
 The CLI exposes it as `recall atlas stats|symbols|inspect|dependencies|references|duplicates`.
 The index is in memory; persistence is a later, privacy-reviewed milestone.
+
+### Atlas in the agent and the terminal (ADR 0026)
+
+`source_graph::query` is the one query layer: it classifies every answer as
+`exact`, `resolved`, `ambiguous` or `heuristic`, cites workspace-relative file
+and line spans and keeps truncation explicit. `source_graph::AtlasSession`
+owns one workspace's index and keeps it current: `sync` re-walks and reindexes
+only changed digests (so it also self-heals after outside edits),
+`refresh_paths` updates exactly the paths an approved write touched, and a
+scope from another workspace identity is refused.
+
+- **Graph tools** - `find_symbols`, `inspect_symbol` and
+  `find_reusable_implementations` are part of the fixed agent catalog. A call
+  becomes an ordinary `ToolRequest` (`ToolKind::Atlas`) and its bounded answer
+  becomes an ordinary, consent-gated observation with a host-assigned `[E#]`.
+- **Session sharing** - the terminal keeps one `AtlasHandle` per open
+  workspace and passes it to runs through `AgentConfig`; a run without a
+  client handle gets a private one. The handle is keyed by workspace identity,
+  so a session is replaced - never reused - after a workspace switch.
+- **Terminal command** - `/atlas [symbols|inspect|callers|deps|tests|impact|duplicates|reuse|stats|help]`
+  runs locally through the worker, shows subcommand autocomplete and renders
+  into the scrollable output panel. It grants no trust or sharing by itself.
+- **Long-context demonstration** - `recall longcontext` (src/longcontext.rs)
+  measures both arms on a real project: Atlas evidence with its citations, an
+  explicitly accounted full-context packet under a byte budget (included and
+  omitted files named), scripted ground-truth checks, and - only with the
+  owner's `SUBQ_API_KEY` - one live request whose measured body size and
+  provider-reported usage are recorded together.
 
 ## Agent runtime
 
@@ -313,9 +346,9 @@ It is independent of the TUI, any model provider and any desktop framework:
    recomputed before the write. A changed subset is re-verified first.
 
 The engine exposes `invalidate_after_application`, which re-indexes exactly
-the paths an approved application wrote in an Atlas index; the chat session
-does not hold an index yet (PR #35), so it is a tested API rather than a wired
-UI step.
+the paths an approved application wrote in an Atlas index; since PR #35 the
+agent loop refreshes its shared graph session the same way after every applied
+write.
 
 ## Workspace management
 

@@ -130,9 +130,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         )
     } else {
         (
-            String::from(
-                " Enter open · Tab type a path · Backspace up · wheel scrolls · Esc cancel",
-            ),
+            String::from(" Enter open · Tab path · wheel scrolls · Esc cancel"),
             Style::default().fg(theme.muted),
         )
     };
