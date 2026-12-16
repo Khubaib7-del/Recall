@@ -109,6 +109,8 @@ pub trait ChatTransport {
 pub enum SseEvent {
     Content(String),
     Done,
+    /// The provider marked this choice finished (any reason but `length`).
+    Finished,
     Truncated,
     /// Provider-reported usage from the final frame.
     Usage(crate::provider::Usage),
@@ -130,75 +132,98 @@ pub enum SseEvent {
 /// rather than trusted.
 pub fn apply_sse_chunk(buffer: &mut String, chunk: &str) -> Vec<SseEvent> {
     buffer.push_str(chunk);
+    // Frames end with a blank line, whose line ending may be LF, CRLF or CR.
+    // Normalize to LF so a frame split across chunks still terminates. A
+    // trailing CR may be the first half of a CRLF split across chunks, so it
+    // is held back until more bytes arrive.
+    if buffer.contains('\r') {
+        let hold = buffer.ends_with('\r');
+        let end = buffer.len() - usize::from(hold);
+        let normalized = buffer[..end].replace("\r\n", "\n").replace('\r', "\n");
+        buffer.clear();
+        buffer.push_str(&normalized);
+        if hold {
+            buffer.push('\r');
+        }
+    }
     let mut events = Vec::new();
     while let Some(end) = buffer.find("\n\n") {
         let frame: String = buffer.drain(..end + 2).collect();
+        // Per the SSE format one event's `data:` may span several lines; they
+        // belong to one payload and are concatenated before parsing.
+        let mut data_lines: Vec<&str> = Vec::new();
         for line in frame.lines() {
             let Some(data) = line.strip_prefix("data:") else {
                 continue;
             };
-            let data = data.trim();
-            if data == "[DONE]" {
-                events.push(SseEvent::Done);
-                continue;
-            }
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
-                continue;
-            };
-            if let Some(usage) = value.get("usage") {
-                if !usage.is_null() {
-                    if let Ok(usage) =
-                        serde_json::from_value::<crate::provider::Usage>(usage.clone())
-                    {
-                        events.push(SseEvent::Usage(usage));
-                    }
+            data_lines.push(data.strip_prefix(' ').unwrap_or(data));
+        }
+        if data_lines.is_empty() {
+            continue;
+        }
+        let data = data_lines.join("\n");
+        let data = data.trim();
+        if data == "[DONE]" {
+            events.push(SseEvent::Done);
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        if let Some(usage) = value.get("usage") {
+            if !usage.is_null() {
+                if let Ok(usage) = serde_json::from_value::<crate::provider::Usage>(usage.clone()) {
+                    events.push(SseEvent::Usage(usage));
                 }
             }
-            let Some(choice) = value.get("choices").and_then(|choices| choices.get(0)) else {
-                events.push(SseEvent::Ignore);
-                continue;
-            };
-            if choice.get("finish_reason").and_then(|r| r.as_str()) == Some("length") {
+        }
+        let Some(choice) = value.get("choices").and_then(|choices| choices.get(0)) else {
+            events.push(SseEvent::Ignore);
+            continue;
+        };
+        if let Some(reason) = choice.get("finish_reason").and_then(|r| r.as_str()) {
+            if reason == "length" {
                 events.push(SseEvent::Truncated);
                 continue;
             }
-            let delta = choice.get("delta");
-            if let Some(tool_calls) = delta
-                .and_then(|delta| delta.get("tool_calls"))
-                .and_then(|calls| calls.as_array())
-            {
-                for call in tool_calls {
-                    let index = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                    let id = call
-                        .get("id")
-                        .and_then(|id| id.as_str())
-                        .map(str::to_string);
-                    let name = call
-                        .get("function")
-                        .and_then(|function| function.get("name"))
-                        .and_then(|name| name.as_str())
-                        .map(str::to_string);
-                    let arguments = call
-                        .get("function")
-                        .and_then(|function| function.get("arguments"))
-                        .and_then(|arguments| arguments.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    events.push(SseEvent::ToolCallDelta {
-                        index,
-                        id,
-                        name,
-                        arguments,
-                    });
-                }
+            events.push(SseEvent::Finished);
+        }
+        let delta = choice.get("delta");
+        if let Some(tool_calls) = delta
+            .and_then(|delta| delta.get("tool_calls"))
+            .and_then(|calls| calls.as_array())
+        {
+            for call in tool_calls {
+                let index = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                let id = call
+                    .get("id")
+                    .and_then(|id| id.as_str())
+                    .map(str::to_string);
+                let name = call
+                    .get("function")
+                    .and_then(|function| function.get("name"))
+                    .and_then(|name| name.as_str())
+                    .map(str::to_string);
+                let arguments = call
+                    .get("function")
+                    .and_then(|function| function.get("arguments"))
+                    .and_then(|arguments| arguments.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                events.push(SseEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments,
+                });
             }
-            match delta
-                .and_then(|delta| delta.get("content"))
-                .and_then(|content| content.as_str())
-            {
-                Some(text) if !text.is_empty() => events.push(SseEvent::Content(text.to_string())),
-                _ => events.push(SseEvent::Ignore),
-            }
+        }
+        match delta
+            .and_then(|delta| delta.get("content"))
+            .and_then(|content| content.as_str())
+        {
+            Some(text) if !text.is_empty() => events.push(SseEvent::Content(text.to_string())),
+            _ => events.push(SseEvent::Ignore),
         }
     }
     events
@@ -353,7 +378,9 @@ impl ChatTransport for SubqChatTransport {
                             }
                             SseEvent::Truncated => return Err(ProviderError::Truncated),
                             SseEvent::Usage(reported) => usage = reported,
-                            SseEvent::ToolCallDelta { .. } | SseEvent::Ignore => {}
+                            SseEvent::Finished
+                            | SseEvent::ToolCallDelta { .. }
+                            | SseEvent::Ignore => {}
                         }
                     }
                 }
@@ -992,6 +1019,7 @@ mod tests {
         assert_eq!(
             second,
             vec![
+                SseEvent::Finished,
                 SseEvent::ToolCallDelta {
                     index: 0,
                     id: None,
@@ -1002,6 +1030,48 @@ mod tests {
                 SseEvent::Done,
             ]
         );
+    }
+
+    #[test]
+    fn sse_parser_accepts_crlf_frames_split_across_chunks() {
+        let mut buffer = String::new();
+        // A frame whose blank line uses CRLF, split exactly between CR and LF.
+        let events = apply_sse_chunk(
+            &mut buffer,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"one\"},\"finish_reason\":null}]}\r",
+        );
+        assert!(events.is_empty(), "the frame is not finished yet");
+        let events = apply_sse_chunk(&mut buffer, "\n\r\ndata: [DONE]\r\n\r\n");
+        assert_eq!(
+            events,
+            vec![SseEvent::Content(String::from("one")), SseEvent::Done]
+        );
+    }
+
+    #[test]
+    fn sse_parser_joins_multiline_data_fields() {
+        let mut buffer = String::new();
+        let events = apply_sse_chunk(
+            &mut buffer,
+            "data: {\"choices\":[{\"delta\":\ndata: {\"content\":\"joined\"},\"finish_reason\":\"stop\"}]}\n\n",
+        );
+        assert_eq!(
+            events,
+            vec![
+                SseEvent::Finished,
+                SseEvent::Content(String::from("joined"))
+            ]
+        );
+    }
+
+    #[test]
+    fn sse_parser_reports_a_finished_choice_separately_from_length() {
+        let mut buffer = String::new();
+        let events = apply_sse_chunk(
+            &mut buffer,
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        );
+        assert_eq!(events, vec![SseEvent::Finished, SseEvent::Ignore]);
     }
 
     #[test]

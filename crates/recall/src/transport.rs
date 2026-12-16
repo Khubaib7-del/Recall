@@ -169,11 +169,21 @@ pub fn parse_chat_completion(
 }
 
 /// Direct SubQ adapter over HTTPS.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SubqHttpTransport {
     endpoint: String,
     api_key: String,
     timeout: Duration,
+}
+
+impl std::fmt::Debug for SubqHttpTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubqHttpTransport")
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &"<redacted>")
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl SubqHttpTransport {
@@ -393,5 +403,18 @@ mod tests {
     fn missing_key_is_reported_without_a_value() {
         let error = ProviderError::MissingKey;
         assert!(error.to_string().contains("SUBQ_API_KEY"));
+    }
+
+    #[test]
+    fn the_http_adapter_debug_never_prints_the_key() {
+        let transport = SubqHttpTransport::new(
+            "https://api.subq.ai/v1/chat/completions",
+            String::from("sk-sentinel-value"),
+            Duration::from_secs(1),
+        );
+        let debug = format!("{transport:?}");
+        assert!(!debug.contains("sk-sentinel-value"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(debug.contains("api.subq.ai"), "the endpoint stays visible");
     }
 }

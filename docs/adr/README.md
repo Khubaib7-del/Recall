@@ -32,3 +32,4 @@ not rewritten later: a superseding decision gets a new number.
 | [0024](0024-accounted-budgets-and-approval-interface.md) | Accounted repair budgets, honest failure classes and one approval interface | Accepted |
 | [0025](0025-safe-composition-and-recovery-checkpoints.md) | Safe composition, honest outcomes and recovery checkpoints | Accepted |
 | [0026](0026-atlas-in-the-agent-runtime.md) | Atlas in the agent runtime and the terminal | Accepted |
+| [0027](0027-budget-aware-completion-and-truthful-clocks.md) | Budget-aware completion, evidence reuse and truthful clocks | Accepted |

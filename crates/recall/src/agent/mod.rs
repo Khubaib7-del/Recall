@@ -346,6 +346,9 @@ pub enum TaskOutcome {
     NoChanges,
     /// Changes were proposed but verification never passed.
     VerificationFailed,
+    /// The run hit a hard budget before the task was finished; any answer is
+    /// explicitly partial.
+    Exhausted,
     /// The owner cancelled.
     Cancelled,
 }
@@ -360,6 +363,7 @@ impl TaskOutcome {
             TaskOutcome::Failed => "task failed",
             TaskOutcome::NoChanges => "no changes made",
             TaskOutcome::VerificationFailed => "verification failed",
+            TaskOutcome::Exhausted => "task incomplete (budget exhausted)",
             TaskOutcome::Cancelled => "task cancelled",
         }
     }
@@ -394,6 +398,26 @@ fn derive_task_outcome(
                 .is_some_and(|apply| apply.applied.is_empty() && !apply.rejected.is_empty())
             {
                 return TaskOutcome::Blocked;
+            }
+            // A budget stop that still produced an answer is an explicitly
+            // partial result, never a completed task. An applied change makes
+            // it a partial completion rather than a plain exhaustion.
+            if matches!(stop, AgentStopReason::BudgetExhausted(_))
+                && answer.is_some_and(|answer| matches!(answer.kind, AnswerKind::Exhausted { .. }))
+            {
+                let applied = observations.iter().any(|observation| {
+                    observation
+                        .outcome
+                        .edit
+                        .as_ref()
+                        .and_then(|edit| edit.apply.as_ref())
+                        .is_some_and(|apply| !apply.applied.is_empty())
+                });
+                return if applied {
+                    TaskOutcome::PartiallyCompleted
+                } else {
+                    TaskOutcome::Exhausted
+                };
             }
             if last_verification.is_some_and(|outcome| {
                 !outcome.is_verified() && outcome != VerificationOutcome::NotRequested
@@ -462,6 +486,105 @@ fn derive_task_outcome(
 
 /// Continuations allowed for a truncated or empty closing turn.
 const MAX_CONTINUATIONS: usize = 2;
+
+/// Most evidence lines one deterministic budget summary lists.
+const SUMMARY_EVIDENCE_LINES: usize = 12;
+
+/// A host-built closing answer for a run stopped by a hard budget.
+///
+/// With model text it is clearly labelled as partial; without it the host
+/// summarizes the collected evidence and the unresolved request so the run
+/// never ends with nothing. It is never a claim that the task completed.
+fn exhausted_answer(reason: &str, text: Option<&str>, observations: &[Observation]) -> AgentAnswer {
+    let known: Vec<decision::KnownEvidence> = observations.iter().map(Observation::known).collect();
+    match text.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => resolve_answer(
+            AnswerKind::Exhausted {
+                reason: reason.to_string(),
+            },
+            format!("Partial answer - {reason}; the task is not complete.\n\n{text}"),
+            &known,
+        ),
+        None => {
+            let mut body = format!("The run stopped before the task finished: {reason}.\n");
+            if observations.is_empty() {
+                body.push_str("\nNo project evidence was collected before the budget ended.\n");
+            } else {
+                body.push_str("\nEvidence collected (newest last):\n");
+                let skipped = observations.len().saturating_sub(SUMMARY_EVIDENCE_LINES);
+                if skipped > 0 {
+                    body.push_str(&format!("- ... {skipped} earlier observation(s)\n"));
+                }
+                for observation in observations.iter().skip(skipped) {
+                    let reference: String = observation.reference().chars().take(160).collect();
+                    body.push_str(&format!(
+                        "- {} = {} ({})\n",
+                        observation.evidence_id,
+                        reference,
+                        observation.outcome.status.label()
+                    ));
+                }
+                body.push_str(
+                    "\nUnresolved: the original request was not completed. Ask a narrower \
+                     question or continue from the cited evidence.\n",
+                );
+            }
+            resolve_answer(
+                AnswerKind::Exhausted {
+                    reason: reason.to_string(),
+                },
+                body,
+                &known,
+            )
+        }
+    }
+}
+
+/// A previous execution of one canonical tool call, kept for safe reuse.
+struct PriorCall {
+    evidence_id: String,
+    content: String,
+    succeeded: bool,
+    /// Workspace content generation when the call ran. Any approved write
+    /// increments it, so nothing observed before the write is reused after.
+    workspace_generation: u64,
+    /// Observed file state for a read, compared before reusing it.
+    file_revision: Option<crate::tools::SourceRevision>,
+}
+
+/// Whether a repeated call may reuse its earlier observation.
+///
+/// Reuse requires the same workspace content generation and, for a file read,
+/// that the file's length and modification time are unchanged. Every other
+/// case re-executes: a legitimate repeated read after a change is never
+/// suppressed. Consent is checked by the caller before this point, so a
+/// revoked permission can never reach a reuse.
+fn may_reuse(
+    call: &AgentToolCall,
+    prior: &PriorCall,
+    workspace_generation: u64,
+    scope: &AuthorizedScope,
+) -> bool {
+    if prior.workspace_generation != workspace_generation {
+        return false;
+    }
+    let AgentToolCall::Read(args) = call else {
+        return true;
+    };
+    let Ok(path) = scope.resolve_existing(&args.path, crate::tools::scope::Expect::File) else {
+        return false;
+    };
+    let Ok((_, metadata)) = scope.open_file(&path) else {
+        return false;
+    };
+    let current = crate::tools::SourceRevision::new(
+        metadata.len(),
+        metadata.modified().ok().map(|time| time.into_std()),
+    );
+    prior
+        .file_revision
+        .is_some_and(|observed| !observed.may_have_changed(&current))
+}
 
 /// Imperative verbs that make a message a change request. The list is
 /// deliberately conservative: a match is evidence of intent, not of scope.
@@ -940,10 +1063,22 @@ pub async fn run_agent<T: AgentTransport>(
         run_consent.is_authorized(),
     );
     let mut tools_enabled = true;
+    // Set when a budget stopped tool use but one request remains: the next
+    // reply is the bounded final synthesis and is always terminal.
+    let mut synthesis: Option<String> = None;
+    // Turns in a row where the model requested tools it no longer has
+    // (after a denial, or while synthesizing).
+    let mut unavailable_tool_streak = 0usize;
     let mut call_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     let mut last_observation: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
+    // Executed calls by canonical identity, for safe evidence reuse.
+    let mut prior_calls: std::collections::HashMap<String, PriorCall> =
+        std::collections::HashMap::new();
+    // Incremented after every approved write: nothing observed before it is
+    // reused afterwards.
+    let mut workspace_generation = 0u64;
     let mut authorization_streak = 0usize;
     // Bounded repair state is separate from the protocol-repair counter above.
     let mut repair = RepairCoordinator::new(config.limits.repair.clone());
@@ -975,15 +1110,17 @@ pub async fn run_agent<T: AgentTransport>(
                 .await;
         }
         if progress.stats.requests >= config.limits.max_requests {
+            let reason = format!(
+                "provider request budget ({} requests) reached",
+                config.limits.max_requests
+            );
+            // A pending synthesis can no longer be requested: the host
+            // summarizes what it has instead of ending with nothing.
+            let answer = synthesis.take().map(|synthesis_reason| {
+                exhausted_answer(&synthesis_reason, None, &progress.observations)
+            });
             return progress
-                .finish(
-                    events,
-                    AgentStopReason::BudgetExhausted(format!(
-                        "provider request budget ({} requests) reached",
-                        config.limits.max_requests
-                    )),
-                    None,
-                )
+                .finish(events, AgentStopReason::BudgetExhausted(reason), answer)
                 .await;
         }
         if !progress.observations.is_empty() && !run_consent.is_authorized() {
@@ -1048,6 +1185,30 @@ pub async fn run_agent<T: AgentTransport>(
         };
         let reply = match reply {
             Ok(reply) => reply,
+            // The one synthesis request is terminal whatever happens: a
+            // provider failure still ends with the host's partial summary.
+            Err(error) if synthesis.is_some() => {
+                let reason = synthesis.take().expect("checked");
+                if error == ProviderError::Cancelled {
+                    return progress
+                        .finish(events, AgentStopReason::Cancelled, None)
+                        .await;
+                }
+                let detail = match &error {
+                    ProviderError::Timeout => String::from("the provider timed out"),
+                    other => other.to_string(),
+                };
+                let answer = exhausted_answer(&reason, None, &progress.observations);
+                return progress
+                    .finish(
+                        events,
+                        AgentStopReason::BudgetExhausted(format!(
+                            "{reason}; the final request failed ({detail})"
+                        )),
+                        Some(answer),
+                    )
+                    .await;
+            }
             Err(ProviderError::Cancelled) => {
                 return progress
                     .finish(events, AgentStopReason::Cancelled, None)
@@ -1131,6 +1292,21 @@ pub async fn run_agent<T: AgentTransport>(
         }
         emit(events, AgentEvent::State(AgentState::ReceivingDecision)).await;
         progress.partial_text = reply.content.clone();
+
+        if let Some(reason) = synthesis.take() {
+            // Exactly one bounded closing request after a budget stopped tool
+            // use. Whatever this reply contains, it is terminal: any tool call
+            // in it is never validated or executed.
+            emit(events, AgentEvent::State(AgentState::GeneratingAnswer)).await;
+            let answer = exhausted_answer(&reason, Some(&reply.content), &progress.observations);
+            return progress
+                .finish(
+                    events,
+                    AgentStopReason::BudgetExhausted(reason),
+                    Some(answer),
+                )
+                .await;
+        }
 
         if reply.tool_calls.is_empty() {
             // Closing turn: a final answer (or a question, or a refusal).
@@ -1232,6 +1408,20 @@ pub async fn run_agent<T: AgentTransport>(
         };
 
         if !tools_enabled && !calls.is_empty() {
+            unavailable_tool_streak += 1;
+            if unavailable_tool_streak >= 3 {
+                // The model keeps asking for tools it cannot have; another
+                // identical round cannot make progress.
+                return progress
+                    .finish(
+                        events,
+                        AgentStopReason::NoProgress(String::from(
+                            "the model kept requesting tools that are unavailable in this run",
+                        )),
+                        None,
+                    )
+                    .await;
+            }
             let mut group = vec![AgentMessage::AssistantToolCalls {
                 content: (!reply.content.is_empty()).then(|| reply.content.clone()),
                 calls: reply.tool_calls.clone(),
@@ -1241,13 +1431,14 @@ pub async fn run_agent<T: AgentTransport>(
                     call_id: call.id.clone(),
                     content: String::from(
                         "Tools are disabled for this run after the user denied project access. \
-                         Answer from the conversation only.",
+                         Answer from the conversation only; no tool call will execute.",
                     ),
                 });
             }
             conversation.push_group(group);
             continue;
         }
+        unavailable_tool_streak = 0;
 
         // Resolve observation references inside the engine: the model never
         // supplies integrity information it cannot verify, and a stale,
@@ -1322,28 +1513,73 @@ pub async fn run_agent<T: AgentTransport>(
                     )
                     .await;
             }
-            if progress.stats.tool_calls >= config.limits.max_tool_calls {
-                return progress
-                    .finish(
-                        events,
-                        AgentStopReason::BudgetExhausted(format!(
-                            "tool budget ({} calls) reached",
-                            config.limits.max_tool_calls
-                        )),
-                        None,
+            // Hard budgets are checked before every execution. When one is
+            // spent - or the remaining requests must be kept for a closing
+            // answer - no further tool runs. One bounded synthesis request is
+            // made when a request remains; otherwise the host summarizes the
+            // collected evidence instead of ending with nothing.
+            let tool_budget_spent = progress.stats.tool_calls >= config.limits.max_tool_calls;
+            let observation_budget_spent =
+                progress.stats.observation_bytes >= config.limits.max_observation_bytes;
+            // Keep the last request for a closing answer, but only once there
+            // is evidence worth closing over: a first turn with no
+            // observations is better spent on the tool itself.
+            let request_reserve = !progress.observations.is_empty()
+                && progress.stats.requests + 1 >= config.limits.max_requests;
+            if tool_budget_spent || observation_budget_spent || request_reserve {
+                let reason = if tool_budget_spent {
+                    format!(
+                        "tool budget ({} calls) reached",
+                        config.limits.max_tool_calls
                     )
-                    .await;
-            }
-            if progress.stats.observation_bytes >= config.limits.max_observation_bytes {
-                return progress
-                    .finish(
-                        events,
-                        AgentStopReason::BudgetExhausted(String::from(
-                            "observation byte budget reached",
-                        )),
-                        None,
+                } else if observation_budget_spent {
+                    String::from("observation byte budget reached")
+                } else {
+                    format!(
+                        "provider request budget ({} requests) reached",
+                        config.limits.max_requests
                     )
-                    .await;
+                };
+                // Every proposed call still needs a result in the
+                // conversation: the ones not executed are answered honestly.
+                let answered = group.len().saturating_sub(1);
+                for pending in reply.tool_calls.iter().skip(answered) {
+                    group.push(AgentMessage::ToolResult {
+                        call_id: pending.id.clone(),
+                        content: format!(
+                            "[budget] Not executed: {reason}. Do not request more tools; \
+                             answer from the evidence already collected."
+                        ),
+                    });
+                }
+                conversation.push_group(group);
+                if progress.stats.requests >= config.limits.max_requests {
+                    // Nothing remains to ask: a deterministic summary only.
+                    let answer = exhausted_answer(&reason, None, &progress.observations);
+                    return progress
+                        .finish(
+                            events,
+                            AgentStopReason::BudgetExhausted(reason),
+                            Some(answer),
+                        )
+                        .await;
+                }
+                tools_enabled = false;
+                synthesis = Some(reason.clone());
+                conversation.push_group(vec![AgentMessage::User(format!(
+                    "[budget] {reason}. No more tools can run in this run. Answer the \
+                     user's request now from the evidence already collected, citing \
+                     evidence ids. If the evidence is insufficient, say exactly what \
+                     is missing."
+                ))]);
+                emit(
+                    events,
+                    AgentEvent::Progress(Box::new(
+                        progress.progress_update("preparing an answer within budget"),
+                    )),
+                )
+                .await;
+                continue 'run;
             }
 
             // Provider-bound content needs consent; local trust is not enough.
@@ -1425,16 +1661,67 @@ pub async fn run_agent<T: AgentTransport>(
             }
 
             let key = call.canonical_key();
-            let count = call_counts.entry(key.clone()).or_insert(0);
-            *count += 1;
-            if *count >= 3 {
+            let count = {
+                let count = call_counts.entry(key.clone()).or_insert(0);
+                *count += 1;
+                *count
+            };
+            // Safe reuse: an identical read-only call whose earlier result
+            // still applies (no approved write since, file unchanged for
+            // reads, consent still granted above) is answered from the
+            // recorded evidence instead of executing again. A changed
+            // workspace always re-executes.
+            //
+            // Edit proposals are excluded: repeating one is a repair concern,
+            // handled by the repair coordinator's own precheck (an identical
+            // revision stops before another review or verification).
+            let reuse_eligible = !matches!(call, AgentToolCall::ProposeEdits { .. });
+            if reuse_eligible && count >= 2 {
+                if let Some(prior) = prior_calls.get(&key) {
+                    if may_reuse(call, prior, workspace_generation, &scope) {
+                        progress.stats.duplicate_calls += 1;
+                        let note = if prior.succeeded {
+                            format!(
+                                "[duplicate] This exact call already ran as {}; nothing in the \
+                                 project changed since, so its result still applies. Reuse that \
+                                 evidence instead of repeating the call.\n{}",
+                                prior.evidence_id, prior.content
+                            )
+                        } else {
+                            format!(
+                                "[duplicate] This exact call already failed as {} with the same \
+                                 inputs; repeating it cannot make progress. Change the arguments \
+                                 or report insufficient evidence.\n{}",
+                                prior.evidence_id, prior.content
+                            )
+                        };
+                        group.push(AgentMessage::ToolResult {
+                            call_id: raw.id.clone(),
+                            content: note,
+                        });
+                        if count >= 3 {
+                            return progress
+                                .finish(
+                                    events,
+                                    AgentStopReason::NoProgress(format!(
+                                        "the model repeated the same tool call {count} times \
+                                         without progress"
+                                    )),
+                                    None,
+                                )
+                                .await;
+                        }
+                        continue;
+                    }
+                }
+            }
+            if !reuse_eligible && count >= 3 {
                 progress.stats.duplicate_calls += 1;
                 return progress
                     .finish(
                         events,
                         AgentStopReason::NoProgress(format!(
-                            "the model repeated the same tool call {} times",
-                            *count
+                            "the model repeated the same tool call {count} times"
                         )),
                         None,
                     )
@@ -1545,6 +1832,11 @@ pub async fn run_agent<T: AgentTransport>(
             // failed refresh is reported, never fatal.
             if let Some(apply) = outcome.edit.as_ref().and_then(|edit| edit.apply.as_ref()) {
                 if apply.is_success() {
+                    if !apply.applied.is_empty() {
+                        // Earlier observations may be stale now: nothing is
+                        // reused across an approved write.
+                        workspace_generation += 1;
+                    }
                     let paths = atlas::applied_paths(apply);
                     if !paths.is_empty() {
                         let atlas_for_refresh = atlas_handle.clone();
@@ -1635,7 +1927,19 @@ pub async fn run_agent<T: AgentTransport>(
                         .await;
                 }
             }
-            last_observation.insert(key, content.clone());
+            last_observation.insert(key.clone(), content.clone());
+            // Recorded for reuse: identity, exact content, workspace state at
+            // the time and (for reads) the observed file revision.
+            prior_calls.insert(
+                key,
+                PriorCall {
+                    evidence_id: evidence_id.clone(),
+                    content: content.clone(),
+                    succeeded: observation.is_success(),
+                    workspace_generation,
+                    file_revision: observation.outcome.read.as_ref().map(|read| read.revision),
+                },
+            );
             group.push(AgentMessage::ToolResult {
                 call_id: raw.id.clone(),
                 content,
@@ -1660,6 +1964,19 @@ pub async fn run_agent<T: AgentTransport>(
             .await;
         }
         conversation.push_group(group);
+        // Tell the decision process how much tool budget is left, so it can
+        // plan a closing answer instead of discovering the limit by hitting it.
+        let remaining = config
+            .limits
+            .max_tool_calls
+            .saturating_sub(progress.stats.tool_calls);
+        if remaining > 0 && remaining <= 3 {
+            conversation.push_group(vec![AgentMessage::User(format!(
+                "[budget] {remaining} of {} tool call(s) remain in this run. Prefer targeted \
+                 calls and be ready to answer from the evidence already collected.",
+                config.limits.max_tool_calls
+            ))]);
+        }
     }
 }
 

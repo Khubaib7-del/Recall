@@ -48,6 +48,29 @@ pub const EVENT_QUEUE: usize = 1024;
 /// Bounded queue between one agent run and the UI.
 pub const AGENT_EVENT_QUEUE: usize = 256;
 
+/// Longest the loop waits for terminal input before checking the worker
+/// channel again. Without it an idle screen would never process a tool result
+/// or a late run event that arrives while no key is pressed.
+pub const IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How stale the launch-relative clock may be before an input event is
+/// preceded by a fresh tick. The reducer timestamps requests with it.
+pub const CLOCK_FRESHNESS: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Whether an animation tick is due. Shared by the event loop and its tests,
+/// so continuous input can never starve the clock by policy.
+pub fn tick_due(
+    interval: Option<std::time::Duration>,
+    since_last_tick: std::time::Duration,
+) -> bool {
+    interval.is_some_and(|interval| since_last_tick >= interval)
+}
+
+/// Whether the launch-relative clock is too stale to timestamp new input.
+pub fn clock_stale(since_last_tick: std::time::Duration) -> bool {
+    since_last_tick >= CLOCK_FRESHNESS
+}
+
 /// Map the credential service's status to what the header may claim.
 pub fn connection_from(auth: &AuthState) -> app::ConnectionView {
     match auth.status() {
@@ -1428,22 +1451,28 @@ fn event_loop(
     // When the first worker event of a batch arrived; the next frame's draw
     // completes the measured render latency.
     let mut pending_latency: Option<Instant> = None;
+    // A draw is owed (state changed since the last one).
+    let mut dirty = true;
+    let mut last_tick = Instant::now();
     loop {
         // Identity changed (session switch, /new, /clear): the old renders no
         // longer belong to the displayed conversation.
         sync_render_cache(&mut cache, &mut generation, state);
-        terminal.draw(|frame| render::draw(frame, state, theme, &mut cache))?;
-        if let Some(started) = pending_latency.take() {
-            state.agent_render_latency_ms = Some(started.elapsed().as_millis() as u64);
-        }
-        // Post-render feedback: the renderer measured the transcript, and
-        // the reducer needs it for exact scrolling. Shared with the tests so
-        // the harness cannot drift from production behavior.
-        if let Some(event) = post_render_events(&mut cache) {
-            apply(event, state, auth, worker, clipboard, store);
-        }
-        if state.should_quit {
-            return Ok(());
+        if dirty {
+            terminal.draw(|frame| render::draw(frame, state, theme, &mut cache))?;
+            if let Some(started) = pending_latency.take() {
+                state.agent_render_latency_ms = Some(started.elapsed().as_millis() as u64);
+            }
+            // Post-render feedback: the renderer measured the transcript, and
+            // the reducer needs it for exact scrolling. Shared with the tests
+            // so the harness cannot drift from production behavior.
+            if let Some(event) = post_render_events(&mut cache) {
+                apply(event, state, auth, worker, clipboard, store);
+            }
+            dirty = false;
+            if state.should_quit {
+                return Ok(());
+            }
         }
         // Drain worker events first; batching happens here, once per frame.
         while let Ok(event) = receiver.try_recv() {
@@ -1451,22 +1480,54 @@ fn event_loop(
                 pending_latency = Some(Instant::now());
             }
             apply(event, state, auth, worker, clipboard, store);
+            dirty = true;
         }
-        if let Some(interval) = state.animation_interval() {
-            if !event::poll(interval)? {
-                let tick = if state.screen == Screen::Auth {
-                    AppEvent::Blink
-                } else {
-                    AppEvent::Tick {
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                    }
-                };
-                apply(tick, state, auth, worker, clipboard, store);
-                continue;
-            }
+        if dirty {
+            continue;
         }
-        // Blocks while idle: no redraw without input.
+        // Advance the clock on its own schedule, even while input is
+        // continuous: a flood of key or mouse events must never starve the
+        // animation and elapsed-time ticks.
+        if tick_due(state.animation_interval(), last_tick.elapsed()) {
+            let tick = if state.screen == Screen::Auth {
+                AppEvent::Blink
+            } else {
+                AppEvent::Tick {
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                }
+            };
+            apply(tick, state, auth, worker, clipboard, store);
+            last_tick = Instant::now();
+            dirty = true;
+            continue;
+        }
+        // Wait for input, but never indefinitely: worker events are not
+        // terminal input and must still be picked up while the screen is
+        // idle. While something animates the wait is the remaining interval.
+        let timeout = state
+            .animation_interval()
+            .map(|interval| interval.saturating_sub(last_tick.elapsed()))
+            .unwrap_or(IDLE_POLL);
+        if !event::poll(timeout)? {
+            continue;
+        }
         let event = event::read()?;
+        // The loop may have been idle for a long time; refresh the clock
+        // before the reducer timestamps anything from this input.
+        if clock_stale(last_tick.elapsed()) {
+            apply(
+                AppEvent::Tick {
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                },
+                state,
+                auth,
+                worker,
+                clipboard,
+                store,
+            );
+            last_tick = Instant::now();
+            dirty = true;
+        }
         if let Some(app_event) = input::translate(event) {
             // A click on a code block's header copies its exact source. The
             // renderer owns the geometry, so the loop resolves the hit into
@@ -1499,11 +1560,13 @@ fn event_loop(
                             clipboard,
                             store,
                         );
+                        dirty = true;
                         continue;
                     }
                 }
             }
             apply(app_event, state, auth, worker, clipboard, store);
+            dirty = true;
         }
     }
 }
@@ -1525,6 +1588,25 @@ mod tests {
         let (ui_sender, ui_receiver) = async_mpsc::channel(EVENT_QUEUE);
         let transport = AsyncSubqTransport::with_endpoint(endpoint, TimeoutPolicy::fast());
         (Worker::new(transport, ui_sender), ui_receiver)
+    }
+
+    #[test]
+    fn ticks_are_due_on_schedule_not_on_input() {
+        use std::time::Duration;
+        let interval = Some(Duration::from_millis(100));
+        assert!(!tick_due(interval, Duration::from_millis(99)));
+        assert!(tick_due(interval, Duration::from_millis(100)));
+        assert!(
+            tick_due(interval, Duration::from_secs(30)),
+            "a long gap still ticks: the clock catches up"
+        );
+        assert!(!tick_due(None, Duration::from_secs(30)), "nothing animates");
+        // The idle wait is bounded so worker events are never starved by a
+        // blocking input read.
+        assert!(IDLE_POLL <= Duration::from_millis(500));
+        assert!(CLOCK_FRESHNESS <= Duration::from_millis(100));
+        assert!(!clock_stale(Duration::from_millis(10)));
+        assert!(clock_stale(Duration::from_secs(5)));
     }
 
     #[test]

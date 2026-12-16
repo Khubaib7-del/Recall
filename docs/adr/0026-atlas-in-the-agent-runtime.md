@@ -21,10 +21,12 @@ Two boundaries had to stay intact while closing that gap:
 
 ## Decision
 
-1. **One query layer** (`source_graph::query`) answers every Atlas question:
-   the agent's graph tools, the terminal `/atlas` command and the CLI all call
-   it, so one index and one classification vocabulary serve every surface.
-   Each result is classified **exact** (the query named the symbol),
+1. **One query layer** (`source_graph::query`) answers every Atlas question
+   from the agent and the terminal: the agent's graph tools, the terminal
+   `/atlas` command and the long-context demonstration all call it. The
+   `recall atlas` CLI subcommands predate it and still print the graph's own
+   sections directly. Each result is classified **exact** (the query named the
+   symbol),
    **resolved** (exactly one definition matched), **ambiguous** (several
    matched; all listed, none chosen) or **heuristic** (name or fingerprint
    similarity only), and every entry cites a workspace-relative file and line
