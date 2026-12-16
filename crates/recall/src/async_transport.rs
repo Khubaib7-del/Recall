@@ -91,21 +91,39 @@ pub struct Utf8Stream {
 
 impl Utf8Stream {
     /// Append raw bytes, returning every complete UTF-8 prefix.
+    ///
+    /// An incomplete trailing sequence is kept for the next chunk. Genuinely
+    /// invalid bytes are replaced and dropped, so one bad byte can never
+    /// poison every later chunk.
     pub fn push(&mut self, bytes: &[u8]) -> String {
         self.pending.extend_from_slice(bytes);
-        match std::str::from_utf8(&self.pending) {
-            Ok(text) => {
-                let text = text.to_string();
-                self.pending.clear();
-                text
-            }
-            Err(error) => {
-                let valid = error.valid_up_to();
-                let text = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
-                self.pending.drain(..valid);
-                text
+        let mut text = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    text.push_str(
+                        std::str::from_utf8(&self.pending[..valid]).expect("validated prefix"),
+                    );
+                    match error.error_len() {
+                        Some(invalid) => {
+                            text.push(char::REPLACEMENT_CHARACTER);
+                            self.pending.drain(..valid + invalid);
+                        }
+                        None => {
+                            self.pending.drain(..valid);
+                            break;
+                        }
+                    }
+                }
             }
         }
+        text
     }
 }
 
@@ -289,20 +307,31 @@ impl AsyncSubqTransport {
                 }
                 Ok(())
             }
-            Opened::Sse(mut sse) => loop {
-                match sse.next(&mut cancel).await? {
-                    None => return Ok(()),
-                    Some(SseEvent::Content(delta)) => {
-                        send_event(events, StreamEvent::Delta(delta), &mut cancel).await?
+            Opened::Sse(mut sse) => {
+                let mut saw_finish = false;
+                loop {
+                    match sse.next(&mut cancel).await? {
+                        None => {
+                            // A stream that ended without the provider's
+                            // terminal marker is incomplete, never success.
+                            if !saw_finish {
+                                return Err(ProviderError::Truncated);
+                            }
+                            return Ok(());
+                        }
+                        Some(SseEvent::Content(delta)) => {
+                            send_event(events, StreamEvent::Delta(delta), &mut cancel).await?
+                        }
+                        Some(SseEvent::Usage(usage)) => {
+                            send_event(events, StreamEvent::Usage(usage), &mut cancel).await?
+                        }
+                        Some(SseEvent::Finished) => saw_finish = true,
+                        Some(SseEvent::Done) => return Ok(()),
+                        Some(SseEvent::Truncated) => return Err(ProviderError::Truncated),
+                        Some(_) => {}
                     }
-                    Some(SseEvent::Usage(usage)) => {
-                        send_event(events, StreamEvent::Usage(usage), &mut cancel).await?
-                    }
-                    Some(SseEvent::Done) => return Ok(()),
-                    Some(SseEvent::Truncated) => return Err(ProviderError::Truncated),
-                    Some(_) => {}
                 }
-            },
+            }
         }
     }
 
@@ -365,6 +394,7 @@ impl AsyncSubqTransport {
             }
             Opened::Sse(mut sse) => {
                 let mut saw_done = false;
+                let mut saw_finish = false;
                 // Coalesced content-free progress per tool-call index:
                 // (whether the name was reported, last reported byte count).
                 let mut reported: std::collections::BTreeMap<usize, (bool, usize)> =
@@ -376,6 +406,7 @@ impl AsyncSubqTransport {
                             saw_done = true;
                             break;
                         }
+                        Some(SseEvent::Finished) => saw_finish = true,
                         Some(SseEvent::Truncated) => return Err(ProviderError::Truncated),
                         Some(SseEvent::Usage(reported)) => usage = reported,
                         Some(SseEvent::Content(delta)) => {
@@ -413,8 +444,10 @@ impl AsyncSubqTransport {
                     }
                 }
                 let tool_calls = accumulator.finish()?;
-                if !tool_calls.is_empty() && !saw_done {
-                    // A stream cut mid-proposal must never be executed.
+                if !saw_done && !saw_finish {
+                    // The stream ended without the provider's terminal
+                    // marker: a cut reply is never a completed answer, and a
+                    // tool proposal from it is never executed.
                     return Err(ProviderError::Truncated);
                 }
                 Ok(AgentModelReply {
@@ -706,6 +739,23 @@ mod tests {
         let mut stream = Utf8Stream::default();
         assert_eq!(stream.push(b"hello "), "hello ");
         assert_eq!(stream.push("dünya".as_bytes()), "dünya");
+    }
+
+    #[test]
+    fn utf8_stream_recovers_after_genuinely_invalid_bytes() {
+        let mut stream = Utf8Stream::default();
+        // One invalid byte is replaced and dropped - never kept forever, which
+        // would silently swallow every later chunk.
+        assert_eq!(
+            stream.push(&[0xFF, b'o', b'k']),
+            "\u{FFFD}ok",
+            "the invalid byte is replaced, later text preserved"
+        );
+        assert_eq!(stream.push(b" later"), " later");
+        // A genuinely incomplete tail is still held for the next chunk.
+        let bytes = "∞".as_bytes();
+        assert_eq!(stream.push(&bytes[..2]), "");
+        assert_eq!(stream.push(&bytes[2..]), "∞");
     }
 
     #[test]

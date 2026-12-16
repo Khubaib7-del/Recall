@@ -828,7 +828,7 @@ fn run(args: &[String]) -> ExitCode {
         }
     };
     println!(
-        "run {} Â· mode {} Â· status {}",
+        "run {} · mode {} · status {}",
         record.run_id,
         record.mode,
         record.status.label()
@@ -843,7 +843,7 @@ fn run(args: &[String]) -> ExitCode {
         println!("{diff}");
     }
     println!(
-        "requests: {} Â· repairs: {}",
+        "requests: {} · repairs: {}",
         record.request_count, record.repair_attempts
     );
     println!("record: {}", saved.display());

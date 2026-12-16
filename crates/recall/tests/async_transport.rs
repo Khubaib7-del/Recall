@@ -794,6 +794,63 @@ fn tool_call_fragments_produce_bounded_content_free_progress() {
 }
 
 #[test]
+fn agent_stream_cut_without_a_terminal_marker_is_truncated() {
+    let server = Server::start(|mut stream, _events| {
+        read_request(&mut stream);
+        write(&mut stream, HEADERS);
+        write(&mut stream, &sse_frame("cut "));
+        // A clean end of the chunked body, but no [DONE] and no finish_reason.
+        write(&mut stream, "0\r\n\r\n");
+    });
+    let transport = SubqAgentTransport::new(
+        AsyncSubqTransport::with_endpoint(&server.url(), TimeoutPolicy::fast()),
+        String::from(KEY),
+    );
+    let (mut events_tx, _events_rx) = async_mpsc::channel::<AgentEvent>(64);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let reply = {
+        let request = agent_request();
+        let future = transport.complete(&request, cancel_rx, &mut events_tx);
+        future.await_result()
+    };
+    assert_eq!(
+        reply,
+        Err(ProviderError::Truncated),
+        "a cut stream is never a completed answer"
+    );
+    drop(cancel_tx);
+}
+
+#[test]
+fn agent_stream_with_a_finished_choice_needs_no_done_marker() {
+    let server = Server::start(|mut stream, _events| {
+        read_request(&mut stream);
+        write(&mut stream, HEADERS);
+        write(&mut stream, &sse_frame("complete"));
+        write(
+            &mut stream,
+            &chunk("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"),
+        );
+        // Some compatible servers close after the finish frame.
+        write(&mut stream, "0\r\n\r\n");
+    });
+    let transport = SubqAgentTransport::new(
+        AsyncSubqTransport::with_endpoint(&server.url(), TimeoutPolicy::test()),
+        String::from(KEY),
+    );
+    let (mut events_tx, _events_rx) = async_mpsc::channel::<AgentEvent>(64);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let reply = {
+        let request = agent_request();
+        let future = transport.complete(&request, cancel_rx, &mut events_tx);
+        future.await_result()
+    }
+    .expect("a finished choice closes the reply");
+    assert_eq!(reply.content, "complete");
+    drop(cancel_tx);
+}
+
+#[test]
 fn agent_plain_json_reply_is_normalized() {
     let server = Server::start(|mut stream, _events| {
         read_request(&mut stream);
