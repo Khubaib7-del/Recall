@@ -1571,6 +1571,9 @@ pub struct AppState {
     pub provider_consent: ProviderConsent,
     /// Request identity of the active agent run.
     pub agent_active: Option<u64>,
+    /// Conversation generation the active run belongs to. A run detached by a
+    /// conversation switch can never deliver events into the new one.
+    pub agent_generation: u64,
     /// The current answer entry is open and can receive deltas.
     pub agent_answer_open: bool,
     /// Pending provider-consent prompt.
@@ -1943,6 +1946,7 @@ impl AppState {
             startup: crate::tui::preferences::StartupPreference::Home,
             provider_consent: ProviderConsent::new(),
             agent_active: None,
+            agent_generation: 0,
             agent_answer_open: false,
             approval: None,
             patch_review: None,
@@ -2697,6 +2701,9 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             state.turn_id = (state.transcript.len() as u64) + 1;
             state.active_session = Some(session);
             state.chat_phase = ChatPhase::Idle;
+            // A previous conversation's run is detached: its late events
+            // belong to a transcript that is no longer displayed.
+            state.agent_active = None;
             state.last_usage = None;
             state.sidebar_new_selected = false;
             restore_viewport(state);
@@ -4281,6 +4288,7 @@ pub fn start_new_conversation(state: &mut AppState) -> bool {
     state.last_click = None;
     state.sidebar_new_selected = state.sidebar_open;
     // Agent presentation belongs to the detached conversation too.
+    state.agent_active = None;
     state.agent_state = None;
     state.agent_started_ms = None;
     state.agent_answer_open = false;
@@ -4420,6 +4428,9 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
     state.slash_selected = 0;
     state.chat_phase = ChatPhase::Connecting { request_id };
     state.agent_active = Some(request_id);
+    // This run belongs to the conversation open right now; a later switch
+    // makes its late events stale.
+    state.agent_generation = state.conversation_generation;
     state.agent_answer_open = false;
     state.agent_state = Some(crate::agent::AgentState::Preparing);
     state.agent_started_ms = Some(state.elapsed_ms);
@@ -6072,8 +6083,11 @@ fn resolve_isolation(state: &mut AppState, allow: bool) -> Vec<Effect> {
 }
 
 fn agent_event(state: &mut AppState, request_id: u64, event: AgentEvent) -> Vec<Effect> {
-    // Late events from a cancelled or replaced run change nothing.
-    if state.agent_active != Some(request_id) {
+    // Late events from a cancelled or replaced run change nothing, and a run
+    // detached by a conversation switch can never write into the new one.
+    if state.agent_active != Some(request_id)
+        || state.agent_generation != state.conversation_generation
+    {
         return Vec::new();
     }
     // Any event is fresh evidence of progress for the delay notice.
@@ -6414,17 +6428,21 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
     {
         // Measured stream timings - only the ones actually observed, never
         // an estimate. Collected before the transcript entry is borrowed.
+        //
+        // The first provider reply is measured by the engine around the real
+        // request. The first internal agent event is not the first response
+        // and is never reported as one.
         let mut measured: Vec<String> = Vec::new();
+        if let Some(first) = outcome.stats.per_request.first() {
+            measured.push(format!(
+                "first provider reply {:.1}s",
+                first.elapsed_ms as f64 / 1000.0
+            ));
+        }
         if let Some(origin) = run_origin {
-            if let Some(first) = state.agent_first_event_ms {
-                measured.push(format!(
-                    "first response {:.1}s",
-                    first.saturating_sub(origin) as f64 / 1000.0
-                ));
-            }
             if let Some(first) = state.agent_first_text_ms {
                 measured.push(format!(
-                    "first text {:.1}s",
+                    "first text shown {:.1}s",
                     first.saturating_sub(origin) as f64 / 1000.0
                 ));
             }
@@ -6448,15 +6466,15 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
         // never applied is not a completed coding task.
         entry
             .text
-            .push_str(&format!("  task � {}\n", outcome.task.label()));
+            .push_str(&format!("  task · {}\n", outcome.task.label()));
         if !measured.is_empty() {
             entry
                 .text
-                .push_str(&format!("  stream � {}\n", measured.join(" � ")));
+                .push_str(&format!("  stream · {}\n", measured.join(" · ")));
         }
         entry
             .text
-            .push_str(&format!("  run � {}", outcome.stats.telemetry_line()));
+            .push_str(&format!("  run · {}", outcome.stats.telemetry_line()));
     }
     if !outcome.task.is_success() {
         let kind = match outcome.task {
@@ -6464,6 +6482,7 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
             crate::agent::TaskOutcome::Blocked
             | crate::agent::TaskOutcome::VerificationFailed
             | crate::agent::TaskOutcome::PartiallyCompleted
+            | crate::agent::TaskOutcome::Exhausted
             | crate::agent::TaskOutcome::NoChanges => NoticeKind::Warning,
             _ => NoticeKind::Info,
         };
@@ -6519,6 +6538,12 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
             .find(|entry| entry.role == ChatRole::Assistant && entry.owned_by(request_id));
         match last {
             Some(entry) if entry.text.ends_with(&answer.text) => {}
+            // The host may frame the streamed text (for example with the
+            // partial-answer marker of an exhausted run): the entry becomes
+            // the full final text instead of a second, duplicated bubble.
+            Some(entry) if !entry.text.is_empty() && answer.text.ends_with(entry.text.as_str()) => {
+                entry.text = answer.text.clone();
+            }
             _ if !answer.text.is_empty() => {
                 state.transcript.push(TranscriptEntry::owned(
                     ChatRole::Assistant,
@@ -7855,6 +7880,48 @@ mod tests {
         finish(&mut app, 1, ChatOutcome::Completed);
         assert_eq!(app.transcript[1].text, "");
         assert!(matches!(app.chat_phase, ChatPhase::Cancelled { .. }));
+    }
+
+    #[test]
+    fn a_detached_runs_late_events_never_reach_a_new_conversation() {
+        let mut app = agent_state(9);
+        app.agent_generation = app.conversation_generation;
+        // The owner cancels the run, then opens another conversation before
+        // the worker's queued events arrive.
+        reduce(&mut app, AppEvent::Key(Key::Esc));
+        reduce(
+            &mut app,
+            AppEvent::SessionRestored {
+                session: crate::session_store::StoredSession {
+                    id: String::from("s-other"),
+                    project: String::from("demo"),
+                    title: String::from("Other"),
+                    model: String::from("m"),
+                    created_at: 1,
+                    updated_at: 1,
+                },
+                messages: Vec::new(),
+            },
+        );
+        assert!(matches!(app.chat_phase, ChatPhase::Idle));
+        assert_eq!(app.agent_active, None, "the run is detached");
+        let before = app.transcript.len();
+        feed_agent(
+            &mut app,
+            9,
+            AgentEvent::ToolStarted {
+                call_id: String::from("c-late"),
+                label: String::from("reading src/late.rs"),
+            },
+        );
+        feed_agent(
+            &mut app,
+            9,
+            AgentEvent::Finished(Box::new(answer_outcome("late answer"))),
+        );
+        assert_eq!(app.transcript.len(), before, "nothing crossed over");
+        assert!(matches!(app.chat_phase, ChatPhase::Idle));
+        assert_eq!(app.agent_state, None);
     }
 
     #[test]
@@ -10524,6 +10591,24 @@ mod tests {
             activity.text
         );
         assert!(activity.text.contains("cached 20"), "{}", activity.text);
+        // The first provider reply is the engine's measured request time - the
+        // first internal event is never reported as a provider response.
+        assert!(
+            activity.text.contains("first provider reply 0.5s"),
+            "{}",
+            activity.text
+        );
+        assert!(
+            !activity.text.contains("first response"),
+            "{}",
+            activity.text
+        );
+        // Separator glyphs are intact (no replacement characters).
+        assert!(
+            !activity.text.contains(char::REPLACEMENT_CHARACTER),
+            "{}",
+            activity.text
+        );
         // The detailed surface shows the same cumulative numbers.
         send_message(&mut app, "/status");
         let panel = app.tool_output.as_ref().expect("status panel");
@@ -10531,6 +10616,42 @@ mod tests {
         assert!(text.contains("2 response(s)"), "{text}");
         assert!(text.contains("in 100"), "{text}");
         assert!(text.contains("out 20"), "{text}");
+    }
+
+    #[test]
+    fn an_exhausted_answer_replaces_the_streamed_text_instead_of_duplicating_it() {
+        let mut app = agent_state(11);
+        feed_agent(
+            &mut app,
+            11,
+            AgentEvent::AnswerDelta(String::from("Ten modules were read.")),
+        );
+        let mut outcome = answer_outcome("Ten modules were read.");
+        outcome.stop =
+            AgentStopReason::BudgetExhausted(String::from("tool budget (10 calls) reached"));
+        outcome.state = crate::agent::AgentState::BudgetExhausted;
+        outcome.task = crate::agent::TaskOutcome::Exhausted;
+        let final_text = String::from(
+            "Partial answer - tool budget (10 calls) reached; the task is not complete.\n\n\
+             Ten modules were read.",
+        );
+        outcome.answer = Some(crate::agent::decision::AgentAnswer {
+            kind: crate::agent::decision::AnswerKind::Exhausted {
+                reason: String::from("tool budget (10 calls) reached"),
+            },
+            text: final_text.clone(),
+            citations: Vec::new(),
+            invalid_citations: Vec::new(),
+            ungrounded: false,
+        });
+        feed_agent(&mut app, 11, AgentEvent::Finished(Box::new(outcome)));
+        let answers: Vec<&TranscriptEntry> = app
+            .transcript
+            .iter()
+            .filter(|entry| entry.role == ChatRole::Assistant)
+            .collect();
+        assert_eq!(answers.len(), 1, "one bubble, never a duplicate");
+        assert_eq!(answers[0].text, final_text);
     }
 
     #[test]

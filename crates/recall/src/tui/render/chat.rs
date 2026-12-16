@@ -375,14 +375,26 @@ pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
     // Optional segments, most valuable first. On a narrow terminal they are
     // dropped from the end of this list before the cancel affordance can be
     // pushed off screen.
+    // An owner prompt suspends active work: the engine extends the run
+    // deadline by exactly the time the owner spends deciding, so the
+    // countdown must not keep draining while it waits for a person.
+    let awaiting_owner = state.approval.is_some()
+        || state.patch_review.is_some()
+        || state.verification.is_some()
+        || state.isolation.is_some();
     let mut optional: Vec<Span<'static>> = Vec::new();
     if let Some(progress) = &state.agent_progress {
         if active {
             optional.push(muted(format!("  request {}", progress.request)));
             if let Some(remaining) = progress.remaining_ms {
                 // The report is a snapshot: subtract the quiet time since it
-                // arrived so the remaining time never freezes.
-                let quiet = state.elapsed_ms.saturating_sub(state.agent_last_event_ms);
+                // arrived so the remaining time never freezes - except while
+                // the run is waiting for its owner, which is not charged.
+                let quiet = if awaiting_owner {
+                    0
+                } else {
+                    state.elapsed_ms.saturating_sub(state.agent_last_event_ms)
+                };
                 optional.push(muted(format!(
                     " · {} left",
                     format_remaining(remaining.saturating_sub(quiet))
@@ -412,7 +424,9 @@ pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
     let mut tail: Vec<Span<'static>> = Vec::new();
     if active {
         let quiet = state.elapsed_ms.saturating_sub(state.agent_last_event_ms);
-        if quiet >= DELAY_NOTICE_MS {
+        // Silence while the owner is being asked something is not provider
+        // slowness; the prompt itself is the explanation.
+        if !awaiting_owner && quiet >= DELAY_NOTICE_MS {
             tail.push(Span::styled(
                 format!(" · quiet {}s - provider slow", quiet / 1000),
                 Style::default().fg(theme.rose),
@@ -1292,6 +1306,42 @@ mod tests {
         assert!(text.contains("quiet 15s"), "{text}");
         // The deadline snapshot ages with the quiet time: 60s - 15s.
         assert!(text.contains("45s left"), "{text}");
+    }
+
+    #[test]
+    fn the_remaining_time_is_held_while_the_owner_decides() {
+        let mut state = chat_state();
+        state.chat_phase = ChatPhase::Waiting {
+            request_id: 1,
+            started_ms: 0,
+        };
+        state.agent_last_event_ms = 0;
+        state.agent_progress = Some(crate::agent::ProgressUpdate {
+            request: 1,
+            remaining_ms: Some(60_000),
+            detail: String::from("awaiting your sharing approval"),
+        });
+        state.elapsed_ms = 15_000;
+        // Without a prompt, the snapshot ages with the quiet time.
+        assert!(line_text(&state).contains("45s left"));
+        // An owner prompt suspends active work: the engine extends the run
+        // deadline by the wait, so the countdown must not keep draining - and
+        // the silence is not provider slowness.
+        state.approval = Some(crate::tui::app::ApprovalPrompt {
+            request_id: 1,
+            request: crate::agent::consent::ApprovalRequest::new(
+                "demo",
+                "Savant 1.4",
+                "subq.example",
+                "read src/main.rs",
+            ),
+            selected: 0,
+            scroll: 0,
+            armed: false,
+        });
+        let text = line_text(&state);
+        assert!(text.contains("1m 00s left"), "{text}");
+        assert!(!text.contains("quiet"), "{text}");
     }
 
     #[test]
