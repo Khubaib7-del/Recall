@@ -877,8 +877,17 @@ fn atlas_limit(limit: Option<usize>) -> usize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnswerKind {
     Answer,
-    Clarification { question: String },
-    InsufficientEvidence { summary: String },
+    Clarification {
+        question: String,
+    },
+    InsufficientEvidence {
+        summary: String,
+    },
+    /// A host-bounded run ended on a budget: the text is what could be
+    /// established from the collected evidence, never a completed task.
+    Exhausted {
+        reason: String,
+    },
 }
 
 impl AnswerKind {
@@ -887,6 +896,7 @@ impl AnswerKind {
             AnswerKind::Answer => "answer",
             AnswerKind::Clarification { .. } => "clarification",
             AnswerKind::InsufficientEvidence { .. } => "insufficient evidence",
+            AnswerKind::Exhausted { .. } => "partial answer (budget exhausted)",
         }
     }
 }
@@ -931,6 +941,7 @@ impl AgentAnswer {
             AnswerKind::InsufficientEvidence { .. } => {
                 String::from("insufficient evidence reported")
             }
+            AnswerKind::Exhausted { .. } => String::from("partial answer (budget exhausted)"),
         }
     }
 }

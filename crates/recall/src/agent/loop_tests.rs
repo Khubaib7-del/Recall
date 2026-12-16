@@ -708,8 +708,9 @@ async fn repeated_identical_calls_stop_the_run() {
         .run_with(&transport, consent, Vec::new(), limits())
         .await;
     assert!(matches!(outcome.stop, AgentStopReason::NoProgress(_)));
-    assert_eq!(outcome.observations.len(), 2);
-    assert_eq!(outcome.stats.duplicate_calls, 1);
+    assert_eq!(outcome.observations.len(), 1, "the repeat reused E1");
+    assert_eq!(outcome.stats.tool_calls, 1);
+    assert_eq!(outcome.stats.duplicate_calls, 2);
 }
 
 #[tokio::test]
@@ -744,7 +745,8 @@ async fn the_tool_budget_stops_the_run_and_keeps_evidence() {
     let transport = ScriptedTransport::native(vec![
         ScriptedReply::Calls(vec![list_call()]),
         ScriptedReply::Calls(vec![search_call("save")]),
-        ScriptedReply::Answer(String::from("unreachable")),
+        // The bounded closing request after the budget stopped tools.
+        ScriptedReply::Answer(String::from("The store is src/session_store.rs [E1].")),
     ]);
     let consent = ProviderConsent::new();
     consent.grant_session();
@@ -756,6 +758,116 @@ async fn the_tool_budget_stops_the_run_and_keeps_evidence() {
     assert!(matches!(outcome.stop, AgentStopReason::BudgetExhausted(_)));
     assert_eq!(outcome.observations.len(), 1, "evidence is kept");
     assert_eq!(outcome.stats.tool_calls, 1);
+    // The last request was the bounded synthesis: no tools, a budget note and
+    // an honestly partial answer rather than nothing.
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].tools.is_empty(), "synthesis offers no tools");
+    assert!(requests[2].messages.iter().any(
+        |message| matches!(message, AgentMessage::User(note) if note.starts_with("[budget]"))
+    ));
+    let answer = outcome.answer.unwrap();
+    assert!(matches!(answer.kind, AnswerKind::Exhausted { .. }));
+    assert!(answer.text.contains("Partial answer"));
+    assert_eq!(outcome.task, TaskOutcome::Exhausted);
+    assert!(!outcome.task.is_success());
+}
+
+#[tokio::test]
+async fn a_zero_tool_budget_synthesizes_without_executing_anything() {
+    let harness = Harness::new("budget-zero");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![list_call()]),
+        ScriptedReply::Answer(String::from("Nothing could be inspected.")),
+    ]);
+    let consent = ProviderConsent::new();
+    consent.grant_session();
+    let mut small = limits();
+    small.max_tool_calls = 0;
+    let (outcome, _events) = harness
+        .run_with(&transport, consent, Vec::new(), small)
+        .await;
+    assert!(matches!(outcome.stop, AgentStopReason::BudgetExhausted(_)));
+    assert_eq!(outcome.stats.tool_calls, 0);
+    assert!(outcome.observations.is_empty());
+    assert_eq!(outcome.stats.requests, 2, "one decision, one synthesis");
+    assert!(matches!(
+        outcome.answer.unwrap().kind,
+        AnswerKind::Exhausted { .. }
+    ));
+}
+
+#[tokio::test]
+async fn an_exact_tool_budget_executes_every_call_then_synthesizes() {
+    let harness = Harness::new("budget-exact");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![list_call(), search_call("save")]),
+        // One over the limit: refused, and the turn turns into synthesis.
+        ScriptedReply::Calls(vec![read_call("src/main.rs")]),
+        ScriptedReply::Answer(String::from("Done from [E1, E2].")),
+    ]);
+    let consent = ProviderConsent::new();
+    consent.grant_session();
+    let mut small = limits();
+    small.max_tool_calls = 2;
+    let (outcome, _events) = harness
+        .run_with(&transport, consent, Vec::new(), small)
+        .await;
+    assert_eq!(outcome.stats.tool_calls, 2, "exactly the limit runs");
+    assert_eq!(outcome.observations.len(), 2);
+    assert!(matches!(outcome.stop, AgentStopReason::BudgetExhausted(_)));
+    assert!(matches!(
+        outcome.answer.unwrap().kind,
+        AnswerKind::Exhausted { .. }
+    ));
+}
+
+/// The recorded investigation: ten real tool calls, then an eleventh request,
+/// then one bounded synthesis that answers from the evidence.
+#[tokio::test]
+async fn ten_tool_calls_are_followed_by_a_bounded_final_synthesis() {
+    let harness = Harness::new("ten-then-synthesis");
+    for index in 0..10 {
+        std::fs::write(
+            harness.dir.join(format!("src/module{index}.rs")),
+            format!("pub fn item{index}() -> u8 {{ {index} }}\n"),
+        )
+        .unwrap();
+    }
+    let mut replies: Vec<ScriptedReply> = (0..10)
+        .map(|index| ScriptedReply::Calls(vec![read_call(&format!("src/module{index}.rs"))]))
+        .collect();
+    // An eleventh call is requested with the default tool budget already spent.
+    replies.push(ScriptedReply::Calls(vec![read_call("src/module0.rs")]));
+    replies.push(ScriptedReply::Answer(String::from(
+        "There are ten small modules; each defines one item function [E1, E10].",
+    )));
+    let transport = ScriptedTransport::native(replies);
+    let (outcome, _events) = harness
+        .run_with(&transport, session_consent(), Vec::new(), limits())
+        .await;
+    assert_eq!(outcome.stats.tool_calls, 10, "the hard limit held");
+    assert_eq!(outcome.observations.len(), 10);
+    assert_eq!(
+        outcome.stats.requests, 12,
+        "ten decisions, a refused turn, one synthesis"
+    );
+    assert_eq!(outcome.state, AgentState::BudgetExhausted);
+    assert_eq!(outcome.task, TaskOutcome::Exhausted);
+    let answer = outcome.answer.unwrap();
+    assert!(matches!(answer.kind, AnswerKind::Exhausted { .. }));
+    assert!(answer.text.contains("Partial answer"), "{}", answer.text);
+    // The synthesis request was tool-free and carried the refused call's
+    // honest result, so the provider conversation stayed valid.
+    let synthesis = transport.requests().pop().unwrap();
+    assert!(synthesis.tools.is_empty());
+    assert!(synthesis.messages.iter().any(|message| matches!(
+        message,
+        AgentMessage::ToolResult { content, .. } if content.starts_with("[budget] Not executed")
+    )));
+    assert!(synthesis.messages.iter().any(
+        |message| matches!(message, AgentMessage::User(note) if note.starts_with("[budget]"))
+    ));
 }
 
 #[tokio::test]
@@ -776,6 +888,150 @@ async fn the_request_budget_stops_the_run() {
         .await;
     assert!(matches!(outcome.stop, AgentStopReason::BudgetExhausted(_)));
     assert_eq!(outcome.stats.requests, 2);
+    // No request remained for a model synthesis, so the host summarized the
+    // one collected observation deterministically.
+    let answer = outcome.answer.unwrap();
+    assert!(matches!(answer.kind, AnswerKind::Exhausted { .. }));
+    assert!(answer.text.contains("E1"), "{}", answer.text);
+    assert!(
+        answer.text.contains("Evidence collected"),
+        "{}",
+        answer.text
+    );
+}
+
+#[tokio::test]
+async fn a_repeated_identical_read_reuses_evidence_without_executing() {
+    let harness = Harness::new("repeat-read");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![read_call("src/main.rs")]),
+        ScriptedReply::Calls(vec![read_call("src/main.rs")]),
+        ScriptedReply::Answer(String::from("It calls save [E1].")),
+    ]);
+    let consent = ProviderConsent::new();
+    consent.grant_session();
+    let (outcome, _events) = harness
+        .run_with(&transport, consent, Vec::new(), limits())
+        .await;
+    assert_eq!(
+        outcome.stats.tool_calls, 1,
+        "the second read did not execute"
+    );
+    assert_eq!(outcome.observations.len(), 1);
+    assert_eq!(outcome.stats.duplicate_calls, 1);
+    assert_eq!(outcome.stats.requests, 3);
+    let reused = transport.requests()[2]
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            AgentMessage::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .find(|content| content.starts_with("[duplicate]"))
+        .expect("a duplicate note");
+    assert!(reused.contains("E1"), "{reused}");
+}
+
+#[tokio::test]
+async fn a_repeated_failed_search_is_not_executed_again_and_stops() {
+    let harness = Harness::new("repeat-failure");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![bad_glob_call()]),
+        ScriptedReply::Calls(vec![bad_glob_call()]),
+        ScriptedReply::Calls(vec![bad_glob_call()]),
+    ]);
+    let consent = ProviderConsent::new();
+    consent.grant_session();
+    let (outcome, _events) = harness
+        .run_with(&transport, consent, Vec::new(), limits())
+        .await;
+    assert!(matches!(outcome.stop, AgentStopReason::NoProgress(_)));
+    assert_eq!(outcome.stats.tool_calls, 1, "only the first attempt ran");
+    assert_eq!(outcome.observations.len(), 1);
+    assert_eq!(outcome.stats.duplicate_calls, 2);
+    let failure = outcome.observations[0].outcome.failure.as_ref().unwrap();
+    assert!(
+        matches!(failure, crate::tools::ToolFailure::InvalidArguments { .. }),
+        "{failure:?}"
+    );
+}
+
+/// A search whose glob filter is invalid, so the tool fails before walking.
+fn bad_glob_call() -> RawToolCall {
+    call(
+        super::decision::SEARCH_TOOL,
+        serde_json::json!({
+            "query": "save",
+            "regex": false,
+            "case_insensitive": false,
+            "path": null,
+            "globs": ["[unclosed"],
+            "context_lines": 0
+        }),
+    )
+}
+
+#[tokio::test]
+async fn a_read_after_an_approved_edit_is_not_treated_as_a_duplicate() {
+    let harness = Harness::new("repeat-after-edit");
+    let original = std::fs::read(harness.dir.join("src/main.rs")).unwrap();
+    let digest = crate::sha256::sha256_hex(&original);
+    let edited = "fn main() { save(); }\n// reviewed\n";
+    let edit = call(
+        super::decision::PROPOSE_EDIT_TOOL,
+        serde_json::json!({
+            "patches": [{
+                "path": "src/main.rs",
+                "content": edited,
+                "expected_sha256": digest,
+            }],
+            "verification": [],
+        }),
+    );
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![read_call("src/main.rs")]),
+        ScriptedReply::Calls(vec![edit]),
+        ScriptedReply::Calls(vec![read_call("src/main.rs")]),
+        ScriptedReply::Answer(String::from("Re-read after the change [E1, E2, E3].")),
+    ]);
+    let (outcome, _events) = harness
+        .run_with_patches(
+            &transport,
+            session_consent(),
+            Vec::new(),
+            vec![vec![PatchDecision::Apply]],
+            limits(),
+        )
+        .await;
+    assert_eq!(outcome.stats.tool_calls, 3, "the post-edit read executed");
+    assert_eq!(outcome.stats.duplicate_calls, 0);
+    assert_eq!(outcome.observations.len(), 3);
+    let second = outcome.observations[2].outcome.read.as_ref().unwrap();
+    assert!(second
+        .lines
+        .iter()
+        .any(|line| line.text.contains("reviewed")));
+}
+
+#[tokio::test]
+async fn repeated_unavailable_tool_requests_stop_with_a_reason() {
+    let harness = Harness::new("unavailable");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![search_call("save")]),
+        ScriptedReply::Calls(vec![search_call("save")]),
+        ScriptedReply::Calls(vec![search_call("save")]),
+        ScriptedReply::Calls(vec![search_call("save")]),
+    ]);
+    let (outcome, _events) = harness
+        .run_with(
+            &transport,
+            ProviderConsent::new(),
+            vec![ApprovalDecision::Deny],
+            limits(),
+        )
+        .await;
+    assert!(matches!(outcome.stop, AgentStopReason::NoProgress(_)));
+    assert!(outcome.observations.is_empty(), "nothing executed");
 }
 
 #[tokio::test]

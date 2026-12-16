@@ -95,6 +95,9 @@ impl Observation {
     }
 
     /// Compact one-line label for the terminal activity group.
+    ///
+    /// A failure always carries its reason: "failed" alone is not a
+    /// diagnostic the reader or the owner can act on.
     pub fn activity_label(&self) -> String {
         let detail = if let Some(edit) = &self.outcome.edit {
             match &edit.apply {
@@ -119,14 +122,32 @@ impl Observation {
                     .returned
                     .map(|span| format!("{}:{}-{}", read.path, span.start, span.end))
                     .unwrap_or_else(|| read.path.clone()),
-                (_, Some(search), _) => format!("{} match(es)", search.matches.len()),
+                (_, Some(search), _) if search.matches.is_empty() => {
+                    format!("no matches ({} file(s) searched)", search.files_searched)
+                }
+                (_, Some(search), _) => format!(
+                    "{} match(es) in {} file(s)",
+                    search.matches.len(),
+                    search
+                        .matches
+                        .iter()
+                        .map(|found| found.path.as_str())
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                ),
                 (_, _, Some(list)) => format!("{} entries", list.entries.len()),
                 _ => self.outcome.status.label().to_string(),
             }
         };
         let marker = if self.is_success() { "✓" } else { "✗" };
+        let reason = self
+            .outcome
+            .failure
+            .as_ref()
+            .map(|failure| format!(" · {}", bounded_failure(failure)))
+            .unwrap_or_default();
         format!(
-            "{marker} {} {} · {detail} · {} ms [{}]",
+            "{marker} {} {} · {detail}{reason} · {} ms [{}]",
             self.tool.label(),
             if self.is_success() { "" } else { "failed" },
             self.outcome.stats.elapsed_ms,
@@ -192,6 +213,16 @@ impl Observation {
         let mut body = header;
         body.push('\n');
         if let Some(search) = &self.outcome.search {
+            if search.matches.is_empty() && self.outcome.status.is_success() {
+                // An empty success is not a failure, and it is worth saying
+                // what was actually covered so the next query can improve.
+                body.push_str(&format!(
+                    "No matches for {:?} in {} file(s) ({} skipped: binary, non-UTF-8, \
+                     unreadable or excluded). Try a shorter literal, a different case \
+                     setting, a narrower path or a glob filter.\n",
+                    search.query, search.files_searched, search.files_skipped
+                ));
+            }
             body.push_str(&consolidated_search(search));
         } else {
             for line in self.outcome.detail_lines() {
@@ -204,6 +235,16 @@ impl Observation {
         }
         truncate_bytes(&body, max_bytes)
     }
+}
+
+/// One bounded, single-line rendering of a tool failure.
+pub fn bounded_failure(failure: &crate::tools::ToolFailure) -> String {
+    let text = failure.to_string().replace(['\n', '\r'], " ");
+    let mut bounded: String = text.chars().take(120).collect();
+    if text.chars().count() > 120 {
+        bounded.push('…');
+    }
+    bounded
 }
 
 /// Cut to `max_bytes` on a character boundary. A truncation marker is added
@@ -391,6 +432,87 @@ mod tests {
         let cut = truncate_bytes(&text, 200);
         assert!(cut.contains("truncated"), "a marker fits at this size");
         assert!(cut.len() <= 200);
+    }
+
+    fn search_outcome(
+        matches: Vec<crate::tools::search::SearchMatch>,
+        failure: Option<crate::tools::ToolFailure>,
+    ) -> ToolOutcome {
+        ToolOutcome {
+            operation_id: String::from("op-2"),
+            workspace_id: String::from("p-1"),
+            tool: ToolKind::Search,
+            status: if failure.is_some() {
+                ToolStatus::Failed
+            } else {
+                ToolStatus::Succeeded
+            },
+            failure,
+            list: None,
+            read: None,
+            search: Some(crate::tools::search::SearchResult {
+                query: String::from("needle"),
+                regex: false,
+                case_insensitive: false,
+                matches,
+                files_searched: 3,
+                files_skipped: 1,
+                truncated: false,
+            }),
+            edit: None,
+            atlas: None,
+            stats: Default::default(),
+        }
+    }
+
+    fn search_request() -> ToolRequest {
+        ToolRequest::search(
+            "op-2",
+            crate::tools::SearchArgs {
+                query: String::from("needle"),
+                regex: false,
+                case_insensitive: false,
+                path: None,
+                globs: vec![String::from("[unclosed")],
+                context_lines: 0,
+            },
+            crate::tools::ToolLimits::search(),
+        )
+    }
+
+    #[test]
+    fn a_failed_search_carries_an_actionable_reason() {
+        let failure = crate::tools::ToolFailure::InvalidArguments {
+            message: String::from("invalid glob \"[unclosed\": unclosed character class"),
+        };
+        let observation = Observation::new(
+            "E7",
+            Some(String::from("call_7")),
+            search_request(),
+            search_outcome(Vec::new(), Some(failure)),
+        );
+        let label = observation.activity_label();
+        assert!(label.contains("search failed"), "{label}");
+        assert!(label.contains("unclosed character class"), "{label}");
+        let content = observation.model_content(4096);
+        assert!(content.contains("unclosed character class"), "{content}");
+    }
+
+    #[test]
+    fn an_empty_search_says_no_matches_and_what_was_covered() {
+        let observation = Observation::new(
+            "E3",
+            Some(String::from("call_3")),
+            search_request(),
+            search_outcome(Vec::new(), None),
+        );
+        let label = observation.activity_label();
+        assert!(label.contains("no matches"), "{label}");
+        assert!(label.contains("3 file(s) searched"), "{label}");
+        let content = observation.model_content(4096);
+        assert!(content.contains("No matches"), "{content}");
+        assert!(content.contains("1 skipped"), "{content}");
+        assert!(content.contains("Try a shorter literal"), "{content}");
     }
 
     #[test]
