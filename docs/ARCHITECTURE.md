@@ -56,7 +56,7 @@ crates/recall/
   src/session_store.rs  SQLite conversation history with a versioned schema
   src/tui/              terminal workspace: reducer, input, layout, theme, Markdown,
                         popup, clipboard, preferences and screen renderers
-  src/main.rs           `recall [tui|chat|demo|decide|run|replay|compare|journal|project|atlas|support]`
+  src/main.rs           `recall [tui|chat|demo|decide|run|replay|compare|journal|project|atlas|longcontext|support]`
   tests/                CLI, transport and full input-pipeline checks
 ```
 
@@ -223,9 +223,17 @@ them.
   observations; unknown ids and ungrounded answers are reported, never hidden.
   A citation proves observation, not interpretation.
 - **Budgets** - bounded requests (repairs included), tool calls, observation
-  bytes, context bytes with reserved answer space, and a run deadline; repeated
-  calls, unchanged observations and repeated failures stop the run with an
-  explicit reason and keep the evidence.
+  bytes, context bytes with reserved answer space, and a run deadline. The
+  limits are hard, but reaching one ends the run usefully (ADR 0027): with a
+  request still available the model gets one bounded, tool-free synthesis over
+  the collected evidence; otherwise the host writes a deterministic partial
+  summary naming the evidence and the unresolved request. The result is
+  reported as exhausted (or partially completed after an applied change),
+  never as a completed task. The decision process is told how much tool budget
+  remains. Repeated identical read-only calls are answered from the recorded
+  evidence while the workspace is unchanged (a "[duplicate]" result naming the
+  earlier evidence id), then stop the run; a repeat after a write or an outside
+  edit always re-executes.
 - **Cancellation** - one watch channel per generation reaches the provider
   future, SSE reader, approval wait and filesystem tool token. A blocked OS call
   in progress is not claimed to be interrupted.
@@ -520,10 +528,13 @@ flowchart LR
   variants.
 
 The loop polls at the frame interval only while something animates, a request is
-in flight or a notification is waiting to expire, and blocks on input
-otherwise. Model requests run as tasks on one shared Tokio runtime owned by the
-worker, with per-request cancellation and an explicit timeout policy
-(ADR 0008). Model requests run on a worker thread feeding a bounded queue, so
+in flight or a notification is waiting to expire. Animation ticks are due on
+their own schedule, so continuous key or mouse input cannot starve the elapsed
+clock; otherwise the loop waits at most a short idle interval for input so
+worker events are still processed while the screen is idle, and it refreshes
+the clock before reducing new input (ADR 0027). Model requests run as tasks on
+one shared Tokio runtime owned by the worker, with per-request cancellation and
+an explicit timeout policy (ADR 0008). Model requests run on a worker thread feeding a bounded queue, so
 the UI never blocks and no streamed text is lost. Bare `recall` opens this
 workspace on a terminal; scripts keep the demo, and `recall chat --plain` stays
 available permanently.

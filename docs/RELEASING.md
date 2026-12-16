@@ -49,10 +49,11 @@ Three installation channels are planned, all delivering the same native
 GitHub Releases hosts the versioned native artifacts for the installer and for
 manual downloads. There is no Homebrew formula, MSI or other package manager.
 
-**Nothing is published yet.** The first packaged preview is proposed as
-`0.3.0-beta.1`, pending owner approval, and is targeted only after the
-Atlas-in-chat milestone (PR #35) passes acceptance and the owner approves it.
-Until then the only supported installation is from source:
+**No package channel is published yet.** Two GitHub prereleases
+(`v0.1.0-alpha.1`, `v0.2.0-alpha.1`) exist with no attached binaries. The first
+packaged preview is proposed as `0.3.0-beta.1`, pending owner approval, and is
+targeted after the stabilization phase that follows PR #35. Until then the only
+supported installation is from source:
 
 ```powershell
 git clone https://github.com/Khubaib7-del/Recall.git
