@@ -136,17 +136,139 @@ impl RunRecord {
     }
 
     pub fn save(&self, root: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+        validate_run_id(&self.run_id)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        let json = self.to_json();
+        // A diagnostic record is still a copy on disk: credential-like
+        // content (for example a key inside an edited source hunk) is
+        // refused rather than written, with the category named and the value
+        // never echoed.
+        if let Some(found) = crate::privacy::find(&json) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "the run record contains what looks like a {}; it was not saved",
+                    found.kind.label()
+                ),
+            ));
+        }
         std::fs::create_dir_all(root)?;
         let path = root.join(format!("{}.json", self.run_id));
-        std::fs::write(&path, self.to_json())?;
+        std::fs::write(&path, json)?;
         Ok(path)
     }
 
     /// Replay a saved record. Performs no network access and needs no key.
+    ///
+    /// The identifier is validated before any filesystem access, and the
+    /// resolved record must stay inside `root`: an identifier can never name
+    /// a parent directory, an absolute path or another platform's path form.
     pub fn replay(root: &std::path::Path, run_id: &str) -> std::io::Result<String> {
+        validate_run_id(run_id)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        let root = std::fs::canonicalize(root)?;
         let path = root.join(format!("{run_id}.json"));
-        std::fs::read_to_string(path)
+        let resolved = std::fs::canonicalize(&path)?;
+        if !resolved.starts_with(&root) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the record resolves outside the runs directory",
+            ));
+        }
+        let text = std::fs::read_to_string(&resolved)?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("record is not valid JSON: {error}"),
+            )
+        })?;
+        if !value.is_object() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "record is not a JSON object",
+            ));
+        }
+        if let Some(recorded) = value.get("run_id").and_then(|id| id.as_str()) {
+            if recorded != run_id {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "record identity {:?} does not match the requested id",
+                        recorded
+                    ),
+                ));
+            }
+        }
+        Ok(text)
     }
+}
+
+/// Longest accepted run identifier.
+pub const MAX_RUN_ID: usize = 128;
+
+/// Accept only one ordinary, portable path component as a run id.
+///
+/// Separators, drive letters, alternate data streams, parent components,
+/// Windows reserved names, control characters and leading/trailing dots or
+/// spaces are refused on every platform, so a record read behaves the same
+/// everywhere. Valid historical ids (`offline-A-ef0e98eb`,
+/// `comparison-offline-scripted-9d458c24`) are unaffected.
+pub fn validate_run_id(run_id: &str) -> Result<(), String> {
+    if run_id.is_empty() {
+        return Err(String::from("the run id is empty"));
+    }
+    if run_id.len() > MAX_RUN_ID {
+        return Err(format!("the run id is longer than {MAX_RUN_ID} bytes"));
+    }
+    if run_id == "." || run_id == ".." {
+        return Err(format!("{run_id:?} is not a run id"));
+    }
+    if run_id.chars().any(char::is_control) {
+        return Err(String::from("the run id contains a control character"));
+    }
+    if !run_id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(String::from(
+            "the run id may only contain letters, digits, '-', '_' and '.'",
+        ));
+    }
+    if run_id.starts_with('.') || run_id.ends_with('.') || run_id.ends_with(' ') {
+        return Err(String::from(
+            "the run id may not start or end with a dot or end with a space",
+        ));
+    }
+    // Windows device names are not ordinary files even with an extension.
+    let stem = run_id
+        .split('.')
+        .next()
+        .unwrap_or(run_id)
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        return Err(format!("{run_id:?} is a reserved device name"));
+    }
+    // Belt and braces: the platform's own parser must see exactly this one
+    // normal component (catches separators and prefixes the charset missed).
+    let mut components = std::path::Path::new(run_id).components();
+    match components.next() {
+        Some(std::path::Component::Normal(part)) if part == std::ffi::OsStr::new(run_id) => {}
+        _ => {
+            return Err(String::from(
+                "the run id is not one ordinary path component",
+            ))
+        }
+    }
+    if components.next().is_some() {
+        return Err(String::from(
+            "the run id is not one ordinary path component",
+        ));
+    }
+    Ok(())
 }
 
 fn append_diagnostic(request: &DecisionRequest, diagnostic: &str) -> DecisionRequest {
@@ -506,5 +628,129 @@ mod tests {
         assert!(replayed.contains("\"mode\": \"offline\""));
         assert!(!replayed.contains("SUBQ_API_KEY"));
         std::fs::remove_file(path).ok();
+    }
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("recall-run-{label}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn replay_rejects_unsafe_identifiers_before_reading_anything() {
+        let dir = temp_dir("ids");
+        for id in [
+            "", ".", "..", "../x", r"..\x", "a/b", r"a\b", "C:evil", r"C:\x", "a:b", " CON", "CON",
+            "con.json", "x.", "x ", "a\u{0}b",
+        ] {
+            assert!(validate_run_id(id).is_err(), "{id:?} accepted");
+            assert!(RunRecord::replay(&dir, id).is_err(), "{id:?} replayed");
+        }
+        // Valid historical identifiers are unaffected.
+        for id in [
+            "offline-A-ef0e98eb",
+            "offline-C-1234abcd",
+            "comparison-offline-scripted-9d458c24",
+        ] {
+            assert!(validate_run_id(id).is_ok(), "{id:?} rejected");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_invalid_run_id_is_never_saved() {
+        let mut record = execute(
+            &config(CaseId::B),
+            &mut FakeTransport::new(offline_script(CaseId::B)),
+        );
+        record.run_id = String::from("../escape");
+        let dir = temp_dir("save");
+        let error = record.save(&dir).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!dir.join("..").join("escape.json").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_record_with_a_credential_in_its_diff_is_not_saved() {
+        let mut record = execute(
+            &config(CaseId::B),
+            &mut FakeTransport::new(offline_script(CaseId::B)),
+        );
+        record.diff = Some(format!(
+            "+ let key = \"{}\";",
+            crate::privacy::synthetic_test_key()
+        ));
+        let dir = temp_dir("record-secret");
+        let error = record.save(&dir).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!error.to_string().contains("4f9aQ2mZ"));
+        assert!(!dir.join(format!("{}.json", record.run_id)).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn replay_reports_missing_malformed_and_mismatched_records() {
+        let dir = temp_dir("records");
+        assert_eq!(
+            RunRecord::replay(&dir, "missing").unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        std::fs::write(dir.join("bad.json"), "{not json").unwrap();
+        assert_eq!(
+            RunRecord::replay(&dir, "bad").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        std::fs::write(
+            dir.join("other.json"),
+            r#"{"run_id":"different","status":"verified"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            RunRecord::replay(&dir, "other").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData,
+            "a record for another run is not this run"
+        );
+        std::fs::write(dir.join("array.json"), "[]").unwrap();
+        assert!(RunRecord::replay(&dir, "array").is_err());
+        std::fs::write(
+            dir.join("good.json"),
+            r#"{"run_id":"good","status":"verified"}"#,
+        )
+        .unwrap();
+        assert!(RunRecord::replay(&dir, "good")
+            .unwrap()
+            .contains("verified"));
+        // A directory named like a record is an unreadable record, not a panic.
+        std::fs::create_dir_all(dir.join("folder.json")).unwrap();
+        assert!(RunRecord::replay(&dir, "folder").is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn replay_refuses_a_record_symlink_that_escapes_the_runs_directory() {
+        let dir = temp_dir("symlink");
+        let runs = dir.join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        let outside = dir.join("outside.json");
+        std::fs::write(&outside, "sentinel-outside").unwrap();
+        let link = runs.join("escape.json");
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&outside, &link);
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&outside, &link);
+        if created.is_err() {
+            // Symlink creation needs a privilege this machine may not grant.
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        let error = RunRecord::replay(&runs, "escape").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

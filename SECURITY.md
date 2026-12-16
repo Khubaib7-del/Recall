@@ -281,3 +281,41 @@ stores them in the repository.
 - Logout forgets local credentials; it does not revoke them on the provider.
 - Keys never appear in logs, receipts, run records, error messages or
   session output. If you find one that does, report it as a vulnerability.
+
+### Sensitive-data policy for conversation content
+
+One engine-owned policy (`privacy`) checks text at every boundary that can
+transmit or persist it: the blocking decision transport, the asynchronous
+chat and agent transports (including provider-bound tool observations), the
+plain REPL, the terminal composer, the session store and run records. A
+credential-like value is refused before the request is dispatched or the row
+is written; the warning and the stored error name only the category (API key,
+private key, bearer token, credential value), never the value. `Debug`
+output for request and conversation records is redacted, and checkpoints
+already refuse secret-like payloads.
+
+The detector recognizes well-known shapes (provider key prefixes, PEM
+private-key blocks with an encoded body, bearer tokens, assigned credential
+values) and deliberately accepts short examples, placeholders and ordinary
+source text. It is pattern-based, not proof:
+
+- a passphrase, an arbitrary opaque secret or a credential split across
+  messages may not be recognized;
+- a credential with an unusual shape can still be sent or saved;
+- content that is already stored (for example an old conversation) is not
+  retroactively removed.
+
+Report a bypass you can reproduce with a realistic credential shape, or any
+case where a refused value appears in a notice, log or record.
+
+### Local history and deletion
+
+Conversation history is stored per workspace identity in a local SQLite
+database (WAL). Every session access is scoped to the owning workspace at
+the storage boundary. Deleting a conversation removes its rows, overwrites
+freed pages (`secure_delete`), checkpoints and truncates the write-ahead log
+and vacuums the database. This reduces what remains on disk; it is not
+forensic erasure: backups, filesystem snapshots, OS caches, SSD wear leveling
+and copies you made yourself are outside Recall's control. Sessions saved in
+session-only mode stay in memory and are never written without explicit
+permission (`/history save`).

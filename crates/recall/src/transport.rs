@@ -387,15 +387,42 @@ mod tests {
     #[test]
     fn secret_bearing_request_never_reaches_the_http_adapter() {
         let mut request = request(CaseId::A);
-        request.user_content.push_str(" and use sk-test-123");
+        // Synthetic key with a real key's shape; the endpoint is unreachable
+        // in this test, so any attempt to send would fail with a network
+        // error instead of the policy error below.
+        request.user_content.push_str(&format!(
+            " and use {}",
+            crate::privacy::synthetic_test_key()
+        ));
         let mut transport = SubqHttpTransport::new(
-            "https://api.subq.ai/v1/chat/completions",
+            "http://127.0.0.1:1/v1/chat/completions",
             String::from("placeholder-not-used"),
             Duration::from_secs(1),
         );
         assert_eq!(
             transport.complete(&request).unwrap_err(),
-            ProviderError::SecretInRequest("sk-")
+            ProviderError::SecretInRequest(crate::provider::SecretKind::ApiKey)
+        );
+    }
+
+    #[test]
+    fn ordinary_source_text_with_key_like_words_is_not_refused_as_a_secret() {
+        // "risk-", "task-" and short examples must not be refused as secrets.
+        // The endpoint is a closed local port, so reaching it fails as a
+        // network error - never as a policy refusal, and with no external call.
+        let mut request = request(CaseId::A);
+        request
+            .user_content
+            .push_str(" the risk-free path and sk-abc123 example are documentation");
+        let mut transport = SubqHttpTransport::new(
+            "http://127.0.0.1:1/v1/chat/completions",
+            String::from("placeholder-not-used"),
+            Duration::from_secs(1),
+        );
+        let error = transport.complete(&request).unwrap_err();
+        assert!(
+            !matches!(error, ProviderError::SecretInRequest(_)),
+            "benign text was refused as a secret: {error}"
         );
     }
 

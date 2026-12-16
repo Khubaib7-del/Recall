@@ -37,6 +37,8 @@ crates/recall/
   src/checkpoint.rs     versioned, digest-chained recovery checkpoints (proposal,
                         verification, write intent) with explicit recovery
   src/platform.rs       per-OS directories, workspace identity, support matrix
+  src/privacy.rs        engine-owned sensitive-data policy shared by transports,
+                        input, persistence and diagnostics
   src/project.rs        project workspace discovery, trust and exclusion policy
   src/process_runtime/  host-selected process execution: sanitized environment,
                         disposable working directory, concurrent bounded drains,
@@ -541,18 +543,32 @@ available permanently.
 
 Conversations are stored per workspace identity in SQLite (ADR 0010, 0011),
 listed in a sidebar that is docked on wide terminals and an overlay drawer on
-narrow ones. `/new` runs one lifecycle transition that detaches the previous
-session; notifications are typed, dismissible and never enter the transcript or
-model context (ADR 0012). A bracketed paste is one draft insertion and never
-submits. On Windows the composer starts in safe multiline mode, because a
-Win+V paste arrives there as characters plus Enter: Enter only adds a line,
-Ctrl+E toggles the single-line binding, and an explicit send (Ctrl+S,
-Ctrl+Enter, Alt+Enter or the visible Send button) submits. A pasted block is
-never executed as a slash command, and approvals start unarmed and only honour
-Enter or shortcuts after explicit navigation (ADR 0024, 0025). A truncated or
-empty closing turn is continued only within the run's bounds and never counted
-as a completed task, and a request to change code that produced only reads is
-reported as "no changes made" (ADR 0025).
+narrow ones. `/new` and `/clear` share one lifecycle transition that clears the
+visible context and detaches the previous session; the stored conversation is
+never appended to and never deleted by either (deletion is separate). Stored
+messages restore in insertion order, so several messages within one second
+cannot come back reversed; the database initializes under an exclusive lock so
+concurrent first launches serialize instead of racing; and every stored-session
+operation is scoped to the owning workspace at the storage boundary. Switching
+history storage keeps the open conversation on screen and writes it only after
+explicit permission (`/history save`). Notifications are typed, dismissible and
+never enter the transcript or model context (ADR 0012). A bracketed paste is
+one draft insertion and never submits. On Windows the composer starts in safe
+multiline mode, because a Win+V paste arrives there as characters plus Enter:
+Enter only adds a line, Ctrl+E toggles the single-line binding, and an explicit
+send (Ctrl+S, Ctrl+Enter, Alt+Enter or the visible Send button) submits. A
+pasted block is never executed as a slash command, and approvals start unarmed
+and only honour Enter or shortcuts after explicit navigation (ADR 0024, 0025).
+A truncated or empty closing turn is continued only within the run's bounds and
+never counted as a completed task, and a request to change code that produced
+only reads is reported as "no changes made" (ADR 0025).
+
+Outgoing and persisted text passes one engine-owned sensitive-data policy
+(`privacy`, ADR 0028): credential-shaped values are refused with a
+category-only warning before any request is dispatched or any row is written,
+and `Debug`/diagnostic output redacts them. Short examples, placeholders and
+ordinary source text are accepted. Detection is pattern-based and documented
+as such - it is not a guarantee that every secret is recognized.
 
 ## SubQ roles
 

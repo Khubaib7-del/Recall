@@ -1,4 +1,4 @@
-//! Free-form Savant conversation.
+﻿//! Free-form Savant conversation.
 //!
 //! Chat messages are plain text with their own history, kept separate from
 //! the fixture's structured decision parser. No model call happens at startup,
@@ -298,6 +298,11 @@ impl ChatTransport for SubqChatTransport {
             return Err(ProviderError::Cancelled);
         }
         let key = key.ok_or(ProviderError::MissingKey)?;
+        // The engine-owned sensitive-data policy applies to plain chat too,
+        // not only to the decision transport.
+        for message in messages {
+            crate::privacy::check(&message.content)?;
+        }
         let started = std::time::Instant::now();
         // Cancellation is checked between reads and on any read failure so a
         // cancelled request is never reported as a network error. Truly
@@ -591,13 +596,13 @@ pub fn run_session<R: BufRead, W: Write>(
             "/help" => {
                 let _ = writeln!(
                     output,
-                    "/login connect a SubQ key Â· /status credential and connection Â· /logout forget local credential\n/clear clear conversation Â· /quit exit\nAnything else is sent to the model with the conversation history."
+                    "/login connect a SubQ key · /status credential and connection · /logout forget local credential\n/clear clear conversation · /quit exit\nAnything else is sent to the model with the conversation history."
                 );
             }
             "/status" => {
                 let _ = writeln!(
                     output,
-                    "credential: {}\nstore: {} Â· model: {} Â· history: {} messages",
+                    "credential: {}\nstore: {} · model: {} · history: {} messages",
                     auth.status().label(),
                     auth.store_label(),
                     DEFAULT_MODEL,
@@ -637,6 +642,16 @@ pub fn run_session<R: BufRead, W: Write>(
                     );
                     continue;
                 };
+                // A credential-like paste is refused before it is sent or kept
+                // in history; the warning names the category, not the value.
+                if let Some(found) = crate::privacy::find(text) {
+                    let _ = writeln!(
+                        output,
+                        "This message looks like it contains a {}. It was not sent and not kept in history. Remove the credential or use /login.",
+                        found.kind.label()
+                    );
+                    continue;
+                }
                 if !announced {
                     let _ = writeln!(
                         output,
@@ -814,6 +829,37 @@ mod tests {
             1,
             "history after /clear has one message"
         );
+    }
+
+    #[test]
+    fn a_credential_paste_is_refused_and_never_kept_in_history() {
+        let mut auth = AuthState::with_fake(FakeStore::with(SENTINEL), None);
+        let mut chat = FakeChatTransport::reply("unused");
+        let key = crate::privacy::synthetic_test_key();
+        let input = format!("here is {key}\n/status\n/quit\n");
+        let (_, output) = run(&input, &mut auth, &mut chat, true);
+        assert_eq!(chat.calls, 0, "nothing was sent");
+        assert!(output.contains("not sent and not kept"), "{output}");
+        assert!(output.contains("history: 0 messages"), "{output}");
+        assert!(!output.contains(&key), "{output}");
+    }
+
+    #[test]
+    fn a_credential_is_refused_before_the_blocking_transport_opens_a_request() {
+        let mut transport = SubqChatTransport::with_endpoint(
+            "http://127.0.0.1:1/v1/chat/completions",
+            Duration::from_secs(1),
+        );
+        let cancel = AtomicBool::new(false);
+        let mut sink: Vec<u8> = Vec::new();
+        let messages = vec![Message {
+            role: Role::User,
+            content: format!("use {}", crate::privacy::synthetic_test_key()),
+        }];
+        let error = transport
+            .send(&messages, Some("placeholder"), &cancel, &mut sink)
+            .unwrap_err();
+        assert!(matches!(error, ProviderError::SecretInRequest(_)));
     }
 
     #[test]

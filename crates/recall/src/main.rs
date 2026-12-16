@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const USAGE: &str =
-    "usage: recall [tui|chat|demo|decide|run|replay|compare|journal|project|support|--version]
+    "usage: recall [-h|--help] [--version] [command]
 
   (no arguments)              workspace home on a terminal; demo when piped
   . | <project path>          open that project (same as --project <path>)
@@ -31,6 +31,7 @@ const USAGE: &str =
         --live              call the SubQ API (requires a credential)
   run --case A|B|C [mode]     full edit loop, saved under runs/
         --offline           scripted transport (default; no network)
+        --dry-run           preview the request and planned steps; no run, no record
         --live              call the SubQ API (requires a credential)
   replay <run-id>             print a saved run record (no network)
   compare [--offline]         three-arm comparison, saved under runs/
@@ -47,36 +48,140 @@ const USAGE: &str =
               [--full-budget BYTES] [--live] [--show-packet] [--json]
                               measure graph evidence and full-context reasoning
                               (offline by default; --live needs SUBQ_API_KEY)
-  support                     print the platform support matrix";
+  support                     print the platform support matrix
+
+Every command also accepts -h/--help. See `recall help <command>`.";
+
+/// Per-command help. `None` is the global usage.
+fn help_text(command: Option<&str>) -> Option<&'static str> {
+    match command {
+        None => Some(USAGE),
+        Some("chat") => Some(
+            "usage: recall chat [--plain]
+
+  Interactive SubQ conversation. On a terminal the full-screen workspace opens;
+  --plain keeps the line-based REPL (also used when input is redirected).",
+        ),
+        Some("tui") => Some(
+            "usage: recall tui [--home|--resume|--project <path>] [<project path>]
+
+  Full-screen workspace. --home forces the home screen, --resume reopens the
+  latest conversation, --project selects a directory explicitly.",
+        ),
+        Some("demo") => Some("usage: recall demo\n\n  Offline fixture report; no network."),
+        Some("decide") => Some(
+            "usage: recall decide --case A|B|C [--offline|--dry-run|--live]
+
+  One decision request for a fixture case. --offline is the default scripted
+  transport, --dry-run prints the request manifest only and --live calls SubQ
+  with a credential from the OS store or SUBQ_API_KEY.",
+        ),
+        Some("run") => Some(
+            "usage: recall run --case A|B|C [--offline|--dry-run|--live]
+
+  Full edit loop saved under runs/. --dry-run previews the request and planned
+  steps: nothing is executed, no workspace is changed and no run record is
+  written. --live calls SubQ with a credential.",
+        ),
+        Some("replay") => Some(
+            "usage: recall replay <run-id>
+
+  Print one saved run record from runs/. No network, no key.",
+        ),
+        Some("compare") => Some(
+            "usage: recall compare [--offline]
+
+  Three-arm comparison on the offline fixture, saved under runs/. Only the
+  offline mode exists; --offline is accepted for symmetry.",
+        ),
+        Some("journal") => Some(
+            "usage: recall journal
+
+  Recovery demo: dispatch once, interrupt the observer, reopen and recover the
+  recorded receipt without re-execution.",
+        ),
+        Some("project") => Some(
+            "usage: recall project list [path] [--root DIR] [--depth N]
+       recall project read <path> [start end] [--root DIR]
+       recall project search <query> [--regex] [-i] [--glob G] [--context N] [--root DIR]
+
+  Offline, read-only project inspection. Naming --root is the authorization
+  for the invocation; broad locations stay refused.",
+        ),
+        Some("atlas") => Some(
+            "usage: recall atlas stats|symbols [query]|inspect <symbol>|dependencies <symbol>|references <symbol>|duplicates [--root DIR]
+
+  Inspect the Rust source graph of one project (offline, read-only).",
+        ),
+        Some("longcontext") => Some(
+            "usage: recall longcontext [--project DIR] [--question TEXT] [--symbol NAME] [--expect TEXT]
+                      [--full-budget BYTES] [--live] [--show-packet] [--json]
+
+  Measure graph evidence and full-context reasoning. Offline by default;
+  --live makes one SubQ request with a credential.",
+        ),
+        Some("support") => {
+            Some("usage: recall support\n\n  Print the platform support matrix.")
+        }
+        Some(_) => None,
+    }
+}
+
+/// True when the conventional help flag appears anywhere in `args`.
+fn wants_help(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "-h" || arg == "--help")
+}
+
+fn print_help(command: Option<&str>) -> ExitCode {
+    match help_text(command) {
+        Some(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        None => {
+            eprintln!(
+                "recall: no help for {:?}; try `recall --help`",
+                command.unwrap_or_default()
+            );
+            ExitCode::from(2)
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let interactive = std::io::stdin().is_terminal();
     match args.first().map(String::as_str) {
+        Some("-h") | Some("--help") => print_help(None),
+        Some("help") => print_help(args.get(1).map(String::as_str)),
         None => {
             // Interactive terminals get the workspace; scripts keep the
             // stable default-command output.
             if interactive {
                 tui_command(&[])
             } else {
-                demo()
+                demo(&[])
             }
         }
         Some("chat") => chat(&args[1..]),
         Some("tui") => tui_command(&args[1..]),
         // Launch flags and a bare project path.
         Some("--home") | Some("--resume") | Some("--project") => tui_command(&args),
-        Some("demo") => demo(),
+        Some("demo") => demo(&args[1..]),
         Some("decide") => decide(&args[1..]),
         Some("run") => run(&args[1..]),
         Some("replay") => replay(&args[1..]),
-        Some("compare") => compare(),
-        Some("journal") => journal_demo(),
+        Some("compare") => compare(&args[1..]),
+        Some("journal") => journal_demo(&args[1..]),
         Some("project") => project(&args[1..]),
         Some("atlas") => atlas(&args[1..]),
         Some("longcontext") => longcontext(&args[1..]),
-        Some("support") => support(),
+        Some("support") => support(&args[1..]),
         Some("--version") | Some("-V") => {
+            if args.len() > 1 {
+                eprintln!("--version takes no arguments\n{USAGE}");
+                return ExitCode::from(2);
+            }
             println!("recall {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
@@ -98,6 +203,16 @@ fn main() -> ExitCode {
     }
 }
 
+/// Reject any argument for commands that take none. Returns false on error.
+fn no_arguments(command: &str, args: &[String]) -> bool {
+    if let Some(extra) = args.first() {
+        eprintln!("{command} takes no arguments (got {extra:?})");
+        eprintln!("try `recall {command} --help`");
+        return false;
+    }
+    true
+}
+
 /// Scriptable project inspection. Naming an explicit `--root` is the
 /// authorization for a command-line invocation; broad locations stay refused.
 fn project(args: &[String]) -> ExitCode {
@@ -106,6 +221,9 @@ fn project(args: &[String]) -> ExitCode {
         new_operation_id, AuthorizedScope, Cancellation, ListArgs, ReadArgs, SearchArgs, ToolKind,
         ToolLimits, ToolRequest,
     };
+    if wants_help(args) {
+        return print_help(Some("project"));
+    }
 
     let mut root: Option<std::path::PathBuf> = None;
     let mut depth: Option<usize> = None;
@@ -207,19 +325,29 @@ fn project(args: &[String]) -> ExitCode {
     });
 
     let request = match action.as_str() {
-        "list" => ToolRequest::list(
-            new_operation_id(ToolKind::List),
-            ListArgs {
-                path: positional.get(1).cloned(),
-                depth,
-            },
-            ToolLimits::listing(),
-        ),
+        "list" => {
+            if let Some(extra) = positional.get(2) {
+                eprintln!("project list takes at most one path (got extra {extra:?})\n{USAGE}");
+                return ExitCode::from(2);
+            }
+            ToolRequest::list(
+                new_operation_id(ToolKind::List),
+                ListArgs {
+                    path: positional.get(1).cloned(),
+                    depth,
+                },
+                ToolLimits::listing(),
+            )
+        }
         "read" => {
             let Some(path) = positional.get(1).cloned() else {
                 eprintln!("project read requires a path\n{USAGE}");
                 return ExitCode::from(2);
             };
+            if let Some(extra) = positional.get(4) {
+                eprintln!("project read takes a path and at most start and end lines (got extra {extra:?})\n{USAGE}");
+                return ExitCode::from(2);
+            }
             let (start, end) = match (positional.get(2), positional.get(3)) {
                 (None, None) => (None, None),
                 (Some(start), Some(end)) => match (start.parse::<usize>(), end.parse::<usize>()) {
@@ -294,6 +422,9 @@ fn atlas(args: &[String]) -> ExitCode {
     use recall::project::{ProjectAccess, ProjectWorkspace};
     use recall::source_graph::{SourceIndex, SourceIndexLimits, SymbolNode};
     use recall::tools::{AuthorizedScope, Cancellation};
+    if wants_help(args) {
+        return print_help(Some("atlas"));
+    }
 
     let mut root: Option<std::path::PathBuf> = None;
     let mut positional: Vec<String> = Vec::new();
@@ -326,6 +457,15 @@ fn atlas(args: &[String]) -> ExitCode {
         );
         return ExitCode::from(2);
     };
+    let max_positional = match action.as_str() {
+        "stats" | "duplicates" => 1,
+        "symbols" | "inspect" | "dependencies" | "references" => 2,
+        _ => usize::MAX,
+    };
+    if positional.len() > max_positional {
+        eprintln!("atlas {action}: too many arguments\n{USAGE}");
+        return ExitCode::from(2);
+    }
     let root = root.unwrap_or_else(|| {
         std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
     });
@@ -527,7 +667,13 @@ fn atlas(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn demo() -> ExitCode {
+fn demo(args: &[String]) -> ExitCode {
+    if wants_help(args) {
+        return print_help(Some("demo"));
+    }
+    if !no_arguments("demo", args) {
+        return ExitCode::from(2);
+    }
     println!("{}", recall::demo::render_report());
     ExitCode::SUCCESS
 }
@@ -536,6 +682,9 @@ fn demo() -> ExitCode {
 /// full-context packet and (owner-run) one live measurement.
 fn longcontext(args: &[String]) -> ExitCode {
     use recall::longcontext::{self, LongContextOptions};
+    if wants_help(args) {
+        return print_help(Some("longcontext"));
+    }
     let current = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let mut options = LongContextOptions::new(current);
     let mut json = false;
@@ -618,16 +767,38 @@ fn longcontext(args: &[String]) -> ExitCode {
                 .map(|duration| duration.as_millis())
                 .unwrap_or(0);
             let record = runs.join(format!("longcontext-{stamp}.json"));
-            if std::fs::create_dir_all(&runs).is_ok() {
-                let _ = std::fs::write(&record, longcontext::record_json(&report));
-            }
+            let record_json = longcontext::record_json(&report);
             if json {
-                println!("{}", longcontext::record_json(&report));
+                println!("{record_json}");
             } else {
                 println!("{}", longcontext::render(&report, options.show_packet));
-                println!("record: {}", record.display());
             }
-            ExitCode::SUCCESS
+            // The record embeds project source excerpts. Credential-like
+            // content from an indexed file is never copied into a new file.
+            if let Some(found) = recall::privacy::find(&record_json) {
+                eprintln!(
+                    "longcontext: the record contains what looks like a {} from the project sources; it was not saved to {}",
+                    found.kind.label(),
+                    record.display()
+                );
+                return ExitCode::FAILURE;
+            }
+            match std::fs::create_dir_all(&runs).and_then(|_| std::fs::write(&record, record_json))
+            {
+                Ok(()) => {
+                    if !json {
+                        println!("record: {}", record.display());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!(
+                        "longcontext: the report above was measured but the record was not saved to {}: {error}",
+                        record.display()
+                    );
+                    ExitCode::FAILURE
+                }
+            }
         }
         Err(error) => {
             eprintln!("longcontext: {error}");
@@ -636,7 +807,13 @@ fn longcontext(args: &[String]) -> ExitCode {
     }
 }
 
-fn support() -> ExitCode {
+fn support(args: &[String]) -> ExitCode {
+    if wants_help(args) {
+        return print_help(Some("support"));
+    }
+    if !no_arguments("support", args) {
+        return ExitCode::from(2);
+    }
     println!(
         "{:<36} {:<14} {:<9} {:<30} notes",
         "target", "CLI", "desktop", "credential store"
@@ -657,6 +834,9 @@ fn support() -> ExitCode {
 /// Interactive session. Installs a Ctrl+C handler that requests cancellation
 /// instead of killing the process mid-conversation.
 fn chat(args: &[String]) -> ExitCode {
+    if wants_help(args) {
+        return print_help(Some("chat"));
+    }
     let mut plain = false;
     for flag in args {
         if flag == "--plain" {
@@ -718,7 +898,9 @@ fn live_transport() -> Result<SubqHttpTransport, String> {
 
 fn parse_case_and_mode(args: &[String], command: &str) -> Result<(CaseId, &'static str), ExitCode> {
     let mut case = None;
-    let mut mode = "offline";
+    let mut offline = false;
+    let mut dry_run = false;
+    let mut live = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -734,13 +916,16 @@ fn parse_case_and_mode(args: &[String], command: &str) -> Result<(CaseId, &'stat
                 }
                 index += 2;
             }
-            "--offline" | "--dry-run" | "--live" => {
-                mode = match args[index].trim_start_matches("--") {
-                    "offline" => "offline",
-                    "dry-run" => "dry-run",
-                    "live" => "live",
-                    _ => unreachable!(),
-                };
+            "--offline" => {
+                offline = true;
+                index += 1;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                index += 1;
+            }
+            "--live" => {
+                live = true;
                 index += 1;
             }
             other => {
@@ -749,6 +934,23 @@ fn parse_case_and_mode(args: &[String], command: &str) -> Result<(CaseId, &'stat
             }
         }
     }
+    // A dry run is a preview: it never contacts a provider, so asking for
+    // both is contradictory rather than "last flag wins".
+    if live && dry_run {
+        eprintln!("{command}: --live and --dry-run cannot be combined");
+        return Err(ExitCode::from(2));
+    }
+    if live && offline {
+        eprintln!("{command}: --live and --offline cannot be combined");
+        return Err(ExitCode::from(2));
+    }
+    let mode = if dry_run {
+        "dry-run"
+    } else if live {
+        "live"
+    } else {
+        "offline"
+    };
     let Some(case) = case else {
         eprintln!("{command} requires --case A|B|C\n{USAGE}");
         return Err(ExitCode::from(2));
@@ -757,6 +959,9 @@ fn parse_case_and_mode(args: &[String], command: &str) -> Result<(CaseId, &'stat
 }
 
 fn decide(args: &[String]) -> ExitCode {
+    if wants_help(args) {
+        return print_help(Some("decide"));
+    }
     let (case, mode) = match parse_case_and_mode(args, "decide") {
         Ok(parsed) => parsed,
         Err(code) => return code,
@@ -801,12 +1006,18 @@ fn report_decision<T: recall::transport::Transport>(
 }
 
 fn run(args: &[String]) -> ExitCode {
+    if wants_help(args) {
+        return print_help(Some("run"));
+    }
     let (case, mode) = match parse_case_and_mode(args, "run") {
         Ok(parsed) => parsed,
         Err(code) => return code,
     };
     let mut config = RunConfig::new(case, orion_workspace(), "C77");
     config.mode = mode;
+    if mode == "dry-run" {
+        return run_preview(&config);
+    }
     let record = match mode {
         "live" => match live_transport() {
             Ok(mut transport) => execute(&config, &mut transport),
@@ -853,11 +1064,50 @@ fn run(args: &[String]) -> ExitCode {
     }
 }
 
+/// Preview-only `run --dry-run`: show the request that would be sent and the
+/// planned steps without calling any transport, running the harness, changing
+/// a workspace or writing a run record.
+fn run_preview(config: &RunConfig) -> ExitCode {
+    let case = recall::fixture::case(config.case);
+    let request = DecisionRequest::for_workspace(&case, &config.workspace, config.target);
+    println!(
+        "run preview: case {} · target {} · mode offline (dry run)",
+        config.case.label(),
+        config.target
+    );
+    println!("run id (if executed): {}", config.run_id);
+    println!("workspace files:");
+    for file in &config.workspace.files {
+        println!(
+            "  {} · {} · sha256 {}",
+            file.id,
+            file.path,
+            &file.digest()[..12]
+        );
+    }
+    println!();
+    println!("{}", dry_run_manifest(&request));
+    println!("scripted replies: {}", offline_script(config.case).len());
+    println!(
+        "planned requests: at most {} (one bounded repair)",
+        recall::run::MAX_REQUESTS
+    );
+    println!("no transport call · no harness execution · no workspace change · no run record");
+    ExitCode::SUCCESS
+}
+
 fn replay(args: &[String]) -> ExitCode {
+    if wants_help(args) {
+        return print_help(Some("replay"));
+    }
     let Some(run_id) = args.first() else {
         eprintln!("replay requires a run id\n{USAGE}");
         return ExitCode::from(2);
     };
+    if let Some(extra) = args.get(1) {
+        eprintln!("replay takes one run id (got extra argument {extra:?})\n{USAGE}");
+        return ExitCode::from(2);
+    }
     match RunRecord::replay(Path::new("runs"), run_id) {
         Ok(record) => {
             println!("{record}");
@@ -865,16 +1115,35 @@ fn replay(args: &[String]) -> ExitCode {
         }
         Err(error) => {
             eprintln!("could not replay {run_id:?}: {error}");
-            ExitCode::FAILURE
+            // An invalid identifier is a usage error; a missing or corrupt
+            // record is a runtime failure.
+            if error.kind() == std::io::ErrorKind::InvalidInput {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
 
-fn compare() -> ExitCode {
+fn compare(args: &[String]) -> ExitCode {
     use recall::arms::Arm;
     use recall::comparison::{ablate, run_comparison};
     use recall::snapshot::synthetic_orion_snapshot;
     use recall::transport::{FakeTransport, Step};
+    if wants_help(args) {
+        return print_help(Some("compare"));
+    }
+    // Only the offline fixture exists. `--offline` is accepted because the
+    // usage has always advertised it; anything else is refused rather than
+    // silently ignored.
+    for argument in args {
+        if argument != "--offline" {
+            eprintln!("compare: unsupported argument {argument:?} (only --offline exists)");
+            eprintln!("try `recall compare --help`");
+            return ExitCode::from(2);
+        }
+    }
 
     let snapshot = synthetic_orion_snapshot();
     let case = CaseId::A;
@@ -926,18 +1195,40 @@ fn compare() -> ExitCode {
         eprintln!("could not create runs/: {error}");
         return ExitCode::FAILURE;
     }
-    let _ = std::fs::write(runs.join(format!("{json_id}.json")), record.to_json());
-    let _ = std::fs::write(
-        runs.join(format!("{json_id}.scorecard.md")),
-        record.to_markdown(),
-    );
+    let json_path = runs.join(format!("{json_id}.json"));
+    let scorecard_path = runs.join(format!("{json_id}.scorecard.md"));
+    if let Err(error) = std::fs::write(&json_path, record.to_json()) {
+        eprintln!(
+            "comparison ran but the record was not saved to {}: {error}",
+            json_path.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    if let Err(error) = std::fs::write(&scorecard_path, record.to_markdown()) {
+        eprintln!(
+            "the JSON record was saved to {} but the scorecard was not saved to {}: {error}",
+            json_path.display(),
+            scorecard_path.display()
+        );
+        return ExitCode::FAILURE;
+    }
     println!("{}", record.to_markdown());
-    println!("saved: runs/{json_id}.json and runs/{json_id}.scorecard.md");
+    println!(
+        "saved: {} and {}",
+        json_path.display(),
+        scorecard_path.display()
+    );
     ExitCode::SUCCESS
 }
 
-fn journal_demo() -> ExitCode {
+fn journal_demo(args: &[String]) -> ExitCode {
     use recall::journal::{Journal, MockWorker, OperationState, Recovery, WorkerOutcome};
+    if wants_help(args) {
+        return print_help(Some("journal"));
+    }
+    if !no_arguments("journal", args) {
+        return ExitCode::from(2);
+    }
 
     let path =
         std::env::temp_dir().join(format!("recall-journal-demo-{}.json", std::process::id()));
@@ -996,6 +1287,9 @@ fn journal_demo() -> ExitCode {
 fn tui_command(args: &[String]) -> ExitCode {
     use recall::tui::theme::Theme;
     use recall::tui::LaunchOptions;
+    if wants_help(args) {
+        return print_help(Some("tui"));
+    }
     if !std::io::stdin().is_terminal() {
         eprintln!("recall tui requires an interactive terminal");
         return ExitCode::from(2);
@@ -1033,6 +1327,10 @@ fn tui_command(args: &[String]) -> ExitCode {
                 index += 1;
             }
         }
+    }
+    if options.home && options.resume {
+        eprintln!("recall tui: --home and --resume cannot be combined");
+        return ExitCode::from(2);
     }
     match recall::tui::run(Theme::from_env(), options) {
         Ok(()) => ExitCode::SUCCESS,

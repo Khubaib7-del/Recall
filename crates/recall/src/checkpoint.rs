@@ -1301,7 +1301,10 @@ mod tests {
         let root = temp_root("secret");
         let store = CheckpointStore::open(&root).unwrap();
         let mut leaking = start();
-        leaking.patches[0].bytes = String::from("let key = \"sk-test-123\";\n");
+        // Synthetic key with a real key's shape (short examples are allowed
+        // by the shared policy, so the test uses a full-length one).
+        leaking.patches[0].bytes =
+            format!("let key = \"{}\";\n", crate::privacy::synthetic_test_key());
         assert!(store.begin(leaking).is_err());
         assert!(store.load_latest("run-7").unwrap().is_none());
         // The stored record contains no provider payload fields at all.

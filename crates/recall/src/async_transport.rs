@@ -297,6 +297,11 @@ impl AsyncSubqTransport {
         mut cancel: watch::Receiver<bool>,
         events: &mut Sender<StreamEvent>,
     ) -> Result<(), ProviderError> {
+        // The same engine-owned policy as the blocking transport: nothing
+        // credential-like leaves the process, whatever surface produced it.
+        for message in messages {
+            crate::privacy::check(&message.content)?;
+        }
         let body = self.body_json(messages, true);
         match self.open(&body, key, cancel.clone()).await? {
             Opened::Plain(body) => {
@@ -345,6 +350,9 @@ impl AsyncSubqTransport {
         mut cancel: watch::Receiver<bool>,
         events: &mut Sender<AgentEvent>,
     ) -> Result<AgentModelReply, ProviderError> {
+        // Every provider-bound message is checked, including tool results
+        // (project observations) and the model's own tool arguments.
+        check_agent_messages(&request.messages)?;
         let body = self.agent_body_json(request);
         let mut accumulator = ToolCallAccumulator::default();
         let mut usage = Usage::default();
@@ -503,6 +511,27 @@ impl AgentTransport for SubqAgentTransport {
             .stream_agent(request, &self.key, cancel, events)
             .await
     }
+}
+
+/// Refuse a provider-bound conversation carrying a credential-like value.
+fn check_agent_messages(messages: &[AgentMessage]) -> Result<(), ProviderError> {
+    for message in messages {
+        match message {
+            AgentMessage::System(text)
+            | AgentMessage::User(text)
+            | AgentMessage::Assistant(text) => crate::privacy::check(text)?,
+            AgentMessage::AssistantToolCalls { content, calls } => {
+                if let Some(content) = content {
+                    crate::privacy::check(content)?;
+                }
+                for call in calls {
+                    crate::privacy::check(&call.arguments)?;
+                }
+            }
+            AgentMessage::ToolResult { content, .. } => crate::privacy::check(content)?,
+        }
+    }
+    Ok(())
 }
 
 /// Serialize one neutral message into the documented Chat Completions shape.
@@ -861,6 +890,82 @@ mod tests {
         assert_eq!(calls[0].id, "call_a");
         assert_eq!(calls[0].arguments, r#"{"path":"a.rs"}"#);
         assert_eq!(calls[1].name, "list_project_files");
+    }
+
+    /// A synthetic key with the shape of a real one, assembled at runtime so
+    /// the repository itself contains no credential-shaped literal.
+    fn synthetic_key() -> String {
+        ["sk", "live", "4f9aQ2mZ7bX1cV8nR3tY6uW0pL5kJ2hG9"].join("-")
+    }
+
+    #[test]
+    fn a_credential_in_chat_messages_is_refused_before_any_request() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // A closed local port: any attempted request fails as a network
+            // error, so a policy error proves nothing was sent.
+            let transport = AsyncSubqTransport::with_endpoint(
+                "http://127.0.0.1:1/v1/chat/completions",
+                TimeoutPolicy::fast(),
+            );
+            let (mut events, _rx) = tokio::sync::mpsc::channel::<StreamEvent>(4);
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let messages = vec![Message {
+                role: crate::chat::Role::User,
+                content: format!("use {}", synthetic_key()),
+            }];
+            let error = transport
+                .stream(&messages, "placeholder", cancel_rx, &mut events)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ProviderError::SecretInRequest(_)));
+        });
+    }
+
+    #[test]
+    fn a_credential_in_a_tool_observation_is_refused_before_any_request() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let transport = AsyncSubqTransport::with_endpoint(
+                "http://127.0.0.1:1/v1/chat/completions",
+                TimeoutPolicy::fast(),
+            );
+            let (mut events, _rx) = tokio::sync::mpsc::channel::<AgentEvent>(4);
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let request = AgentModelRequest {
+                messages: vec![
+                    AgentMessage::User(String::from("read the config")),
+                    AgentMessage::ToolResult {
+                        call_id: String::from("call_a"),
+                        content: format!("API_KEY={}", synthetic_key()),
+                    },
+                ],
+                tools: Vec::new(),
+                cache_key: None,
+            };
+            let error = transport
+                .stream_agent(&request, "placeholder", cancel_rx, &mut events)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ProviderError::SecretInRequest(_)));
+        });
+    }
+
+    #[test]
+    fn the_agent_message_debug_never_prints_a_credential() {
+        let message = AgentMessage::ToolResult {
+            call_id: String::from("call_a"),
+            content: format!("token {}", synthetic_key()),
+        };
+        let debug = format!("{message:?}");
+        assert!(!debug.contains(&synthetic_key()), "{debug}");
+        assert!(debug.contains("[redacted: API key]"), "{debug}");
     }
 
     #[test]
