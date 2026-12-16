@@ -21,6 +21,7 @@ pub mod harness;
 pub mod journal;
 pub mod longcontext;
 pub mod platform;
+pub mod privacy;
 pub mod process_runtime;
 pub mod project;
 pub mod provider;

@@ -12,7 +12,7 @@ use crate::agent::{AgentLimits, HistoryMessage, HistoryRole, WorkspaceSummary};
 
 /// One message in the neutral conversation. Adapters translate this to their
 /// own wire format; nothing here is provider-specific.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AgentMessage {
     System(String),
     User(String),
@@ -28,6 +28,36 @@ pub enum AgentMessage {
     },
     /// An assistant turn with only text.
     Assistant(String),
+}
+
+/// Diagnostics may print a conversation; credential-like spans are redacted.
+impl std::fmt::Debug for AgentMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AgentMessage::System(text) => f
+                .debug_tuple("System")
+                .field(&crate::privacy::redact(text))
+                .finish(),
+            AgentMessage::User(text) => f
+                .debug_tuple("User")
+                .field(&crate::privacy::redact(text))
+                .finish(),
+            AgentMessage::Assistant(text) => f
+                .debug_tuple("Assistant")
+                .field(&crate::privacy::redact(text))
+                .finish(),
+            AgentMessage::AssistantToolCalls { content, calls } => f
+                .debug_struct("AssistantToolCalls")
+                .field("content", &content.as_deref().map(crate::privacy::redact))
+                .field("calls", calls)
+                .finish(),
+            AgentMessage::ToolResult { call_id, content } => f
+                .debug_struct("ToolResult")
+                .field("call_id", call_id)
+                .field("content", &crate::privacy::redact(content))
+                .finish(),
+        }
+    }
 }
 
 impl AgentMessage {
