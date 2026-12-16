@@ -1246,6 +1246,12 @@ pub enum Effect {
     },
     /// Switch where conversation history is stored.
     SetHistoryMode(crate::session_store::HistoryMode),
+    /// Explicitly save the in-memory conversation to local history. Only
+    /// produced by `/history save`, never automatically.
+    SaveConversation {
+        title: String,
+        messages: Vec<SaveMessage>,
+    },
     /// Turn animation on or off.
     SetReducedMotion(bool),
     /// Write the current preferences to the user's config directory.
@@ -1472,6 +1478,12 @@ pub struct AppState {
 
     // ---- Session history ----
     pub history_mode: crate::session_store::HistoryMode,
+    /// The open conversation is intentionally not being written: it began in
+    /// session-only mode and has not been saved with explicit permission.
+    pub history_hold: bool,
+    /// Local history database used when switching storage back to disk.
+    /// Injected by the launcher; `None` in contexts without a durable store.
+    pub history_db_path: Option<std::path::PathBuf>,
     pub sessions: Vec<crate::session_store::StoredSession>,
     pub sidebar_open: bool,
     pub sidebar_selected: usize,
@@ -1482,6 +1494,9 @@ pub struct AppState {
     /// Session being renamed, fixed when rename mode opens so editing the
     /// title cannot change which session is renamed.
     pub sidebar_rename_id: Option<String>,
+    /// Conversation a pending delete confirmation is bound to, fixed when the
+    /// confirmation opens so a selection change cannot redirect the delete.
+    pub sidebar_delete: Option<DeleteTarget>,
     /// Keyboard focus: the sidebar captures keys while it is open unless the
     /// user clicked back into the composer.
     pub composer_focused: bool,
@@ -1600,6 +1615,24 @@ pub struct AppState {
     pub last_agent_run: Option<LastAgentRun>,
     /// What the last run's task actually achieved, distinct from its lifecycle.
     pub last_task_outcome: Option<crate::agent::TaskOutcome>,
+}
+
+/// The conversation a pending delete confirmation is bound to. Fixed when
+/// the confirmation opens: a later selection change, refresh or late event
+/// must never redirect the deletion to another conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteTarget {
+    pub id: String,
+    pub title: String,
+}
+
+/// One transcript entry offered for explicit saving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveMessage {
+    pub turn: u32,
+    pub role: &'static str,
+    pub content: String,
+    pub state: crate::session_store::MessageState,
 }
 
 /// What the last agent run did, without its raw output.
@@ -1898,6 +1931,8 @@ impl AppState {
             offline_return: Screen::Home,
             auth_return: Screen::Home,
             history_mode: crate::session_store::HistoryMode::from_env(),
+            history_hold: false,
+            history_db_path: None,
             sessions: Vec::new(),
             sidebar_open: false,
             sidebar_selected: 0,
@@ -1906,6 +1941,7 @@ impl AppState {
             sidebar_hover: None,
             sidebar_mode: SidebarMode::Browse,
             sidebar_rename_id: None,
+            sidebar_delete: None,
             composer_focused: true,
             multiline_draft: false,
             send_hover: false,
@@ -1992,6 +2028,13 @@ impl AppState {
     /// The sidebar is docked on wide terminals and an overlay on narrow ones.
     pub fn sidebar_docked(&self) -> bool {
         self.width >= 100
+    }
+
+    /// Whether conversation text may be written right now. Local history
+    /// must also be released: a transcript carried over from session-only
+    /// mode stays in memory until the owner explicitly saves it.
+    pub fn history_writes_enabled(&self) -> bool {
+        self.history_mode == crate::session_store::HistoryMode::Local && !self.history_hold
     }
 
     /// One geometry for rendering and hit-testing.
@@ -2700,6 +2743,8 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                 .collect();
             state.turn_id = (state.transcript.len() as u64) + 1;
             state.active_session = Some(session);
+            // A restored conversation is stored history by definition.
+            state.history_hold = false;
             state.chat_phase = ChatPhase::Idle;
             // A previous conversation's run is detached: its late events
             // belong to a transcript that is no longer displayed.
@@ -4071,12 +4116,17 @@ fn sidebar_key(state: &mut AppState, key: Key) -> Vec<Effect> {
         SidebarMode::ConfirmDelete => match key {
             Key::Enter | Key::Char('y') => {
                 state.sidebar_mode = SidebarMode::Browse;
-                let filtered = state.filtered_sessions();
-                let Some(session) = filtered.get(state.sidebar_selected) else {
+                // The target was fixed when the confirmation opened: a
+                // changed selection, a refreshed list or a late event can
+                // never redirect the deletion to another conversation.
+                let Some(target) = state.sidebar_delete.take() else {
                     return Vec::new();
                 };
-                let id = session.id.clone();
-                if state.active_session.as_ref().map(|active| active.id == id) == Some(true)
+                if state
+                    .active_session
+                    .as_ref()
+                    .map(|active| active.id == target.id)
+                    == Some(true)
                     && state.chat_phase.is_active()
                 {
                     state.notify(
@@ -4085,10 +4135,11 @@ fn sidebar_key(state: &mut AppState, key: Key) -> Vec<Effect> {
                     );
                     return Vec::new();
                 }
-                vec![Effect::DeleteSession { id }]
+                vec![Effect::DeleteSession { id: target.id }]
             }
             _ => {
                 state.sidebar_mode = SidebarMode::Browse;
+                state.sidebar_delete = None;
                 Vec::new()
             }
         },
@@ -4149,7 +4200,12 @@ fn sidebar_key(state: &mut AppState, key: Key) -> Vec<Effect> {
                 Vec::new()
             }
             Key::Char('d') | Key::Delete => {
-                if !state.filtered_sessions().is_empty() {
+                // Bind the confirmation to the row selected right now.
+                if let Some(session) = state.filtered_sessions().get(state.sidebar_selected) {
+                    state.sidebar_delete = Some(DeleteTarget {
+                        id: session.id.clone(),
+                        title: session.title.clone(),
+                    });
                     state.sidebar_mode = SidebarMode::ConfirmDelete;
                 }
                 Vec::new()
@@ -4273,6 +4329,9 @@ pub fn start_new_conversation(state: &mut AppState) -> bool {
     remember_viewport(state);
     state.conversation_generation += 1;
     state.active_session = None;
+    // A fresh conversation has no unsaved transcript carried from another
+    // storage mode.
+    state.history_hold = false;
     state.transcript.clear();
     state.chat_phase = ChatPhase::Idle;
     state.turn_id = 1;
@@ -4365,6 +4424,18 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
         }
         return Vec::new();
     }
+    // A credential-like paste is refused before it is sent, displayed as a
+    // turn or written to history. The draft is kept so it can be edited.
+    if let Some(found) = crate::privacy::find(&text) {
+        state.notify(
+            NoticeKind::Error,
+            format!(
+                "This message looks like it contains a {}. It was not sent or saved. Remove the credential or use /login to store a key.",
+                found.kind.label()
+            ),
+        );
+        return Vec::new();
+    }
     let request_id = state.next_request_id;
     state.next_request_id += 1;
     state.turn_id += 1;
@@ -4404,7 +4475,7 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
             messages,
         }];
         // Local history only; a session is created on first use by the loop.
-        if state.history_mode == crate::session_store::HistoryMode::Local {
+        if state.history_writes_enabled() {
             effects.push(Effect::AppendHistory {
                 session_id: state
                     .active_session
@@ -4442,7 +4513,7 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
         question: text.clone(),
         history,
     }];
-    if state.history_mode == crate::session_store::HistoryMode::Local {
+    if state.history_writes_enabled() {
         effects.push(Effect::AppendHistory {
             session_id: state
                 .active_session
@@ -4464,22 +4535,17 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
     match commands::find(name).map(|command| command.name) {
         Some("/quit") => vec![Effect::Quit],
         Some("/clear") => {
+            // /clear is the same detach-and-reset transition as /new: the
+            // visible context is cleared and the stored conversation is
+            // detached, never deleted and never appended to again. /new and
+            // /clear differ only in wording; deletion is a separate action.
             // Refused mid-request for the same reason as /new: a late stream
             // must never land in a conversation it did not start in.
-            if state.chat_phase.is_active() {
+            if start_new_conversation(state) {
                 state.notify(
-                    NoticeKind::Warning,
-                    "Cancel the active request before clearing the conversation.",
+                    NoticeKind::Success,
+                    "Conversation cleared and detached. The previous conversation stays saved; /chats can reopen it, and only deleting removes it.",
                 );
-            } else if state.tool_busy() {
-                state.notify(
-                    NoticeKind::Warning,
-                    "Wait for the project tool or press Esc to cancel it before clearing.",
-                );
-            } else {
-                state.conversation_generation += 1;
-                state.transcript.clear();
-                state.notify(NoticeKind::Success, "Conversation cleared.");
             }
             Vec::new()
         }
@@ -4806,6 +4872,7 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
                     Effect::SetHistoryMode(HistoryMode::SessionOnly),
                     Effect::SavePreferences,
                 ],
+                "save" => save_conversation(state),
                 other => {
                     state.notify(
                         NoticeKind::Error,
@@ -4849,6 +4916,85 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
             Vec::new()
         }
     }
+}
+
+/// `/history save`: the one explicit way an in-memory transcript becomes
+/// stored history. Never automatic: a conversation carried over from
+/// session-only mode is only written when the owner asks for it.
+fn save_conversation(state: &mut AppState) -> Vec<Effect> {
+    use crate::session_store::MessageState;
+    if state.chat_phase.is_active() {
+        state.notify(
+            NoticeKind::Warning,
+            "Finish or cancel the active request before saving the conversation.",
+        );
+        return Vec::new();
+    }
+    if state.history_mode != crate::session_store::HistoryMode::Local {
+        state.notify(
+            NoticeKind::Warning,
+            "History is session-only: nothing can be saved. Run /history on first.",
+        );
+        return Vec::new();
+    }
+    if state.active_session.is_some() {
+        state.notify(
+            NoticeKind::Info,
+            "This conversation is already saved; new messages are appended to it.",
+        );
+        return Vec::new();
+    }
+    let entries: Vec<&TranscriptEntry> = state
+        .transcript
+        .iter()
+        .filter(|entry| entry.role != ChatRole::Activity && !entry.text.is_empty())
+        .collect();
+    if entries.is_empty() {
+        state.notify(
+            NoticeKind::Info,
+            "Nothing to save: the conversation is empty.",
+        );
+        return Vec::new();
+    }
+    if let Some(found) = entries
+        .iter()
+        .find_map(|entry| crate::privacy::find(&entry.text))
+    {
+        state.notify(
+            NoticeKind::Error,
+            format!(
+                "Not saved: the conversation contains what looks like a {}. Remove it first.",
+                found.kind.label()
+            ),
+        );
+        return Vec::new();
+    }
+    let title = entries
+        .iter()
+        .find(|entry| entry.role == ChatRole::User)
+        .map(|entry| crate::session_store::title_from_message(&entry.text))
+        .unwrap_or_else(|| String::from("New conversation"));
+    let mut turn = 0u32;
+    let mut messages = Vec::new();
+    for entry in entries {
+        let role = if entry.role == ChatRole::User {
+            turn += 1;
+            "user"
+        } else {
+            "assistant"
+        };
+        messages.push(SaveMessage {
+            turn: turn.max(1),
+            role,
+            content: entry.text.clone(),
+            state: if entry.cancelled {
+                MessageState::Cancelled
+            } else {
+                MessageState::Completed
+            },
+        });
+    }
+    vec![Effect::SaveConversation { title, messages }]
 }
 
 /// `/project`: show the workspace, or change this session's authorization.
@@ -6553,8 +6699,7 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
             }
             _ => {}
         }
-        if state.history_mode == crate::session_store::HistoryMode::Local && !answer.text.is_empty()
-        {
+        if state.history_writes_enabled() && !answer.text.is_empty() {
             effects.push(Effect::AppendHistory {
                 session_id: state
                     .active_session
@@ -6774,7 +6919,7 @@ fn chat_finished(
     // cancelled partial response is stored as cancelled, marked in the
     // transcript, and is not included in later provider context by default.
     let mut effects = Vec::new();
-    if state.history_mode == crate::session_store::HistoryMode::Local {
+    if state.history_writes_enabled() {
         let stored_state = match &state.chat_phase {
             ChatPhase::Completed { .. } => crate::session_store::MessageState::Completed,
             ChatPhase::Cancelled { .. } => crate::session_store::MessageState::Cancelled,
@@ -7711,6 +7856,183 @@ mod tests {
         assert_eq!(app.transcript[1].role, ChatRole::Assistant);
         assert_eq!(app.chat_phase, ChatPhase::Connecting { request_id: 1 });
         assert!(app.composer.is_empty());
+    }
+
+    #[test]
+    fn a_credential_paste_is_refused_kept_as_a_draft_and_never_sent() {
+        let mut app = chat_state();
+        app.history_mode = crate::session_store::HistoryMode::Local;
+        let key = crate::privacy::synthetic_test_key();
+        let effects = send_message(&mut app, &format!("here is my key {key}"));
+        assert!(
+            effects.is_empty(),
+            "nothing may be sent or saved: {effects:?}"
+        );
+        assert!(app.transcript.is_empty());
+        assert_eq!(app.chat_phase, ChatPhase::Idle);
+        assert!(
+            !app.composer.is_empty(),
+            "the draft is kept so it can be edited"
+        );
+        let notice = app.notice.as_ref().expect("a warning");
+        assert_eq!(notice.kind, NoticeKind::Error);
+        assert!(notice.text.contains("API key"), "{}", notice.text);
+        assert!(
+            !notice.text.contains(&key),
+            "the notice must not echo the value"
+        );
+    }
+
+    #[test]
+    fn ordinary_source_text_with_key_like_words_is_sent() {
+        let mut app = chat_state();
+        let effects = send_message(&mut app, "the risk-free rate and sk-abc123 example");
+        assert!(matches!(&effects[0], Effect::SendChat { .. }));
+    }
+
+    #[test]
+    fn clear_detaches_the_session_and_resets_conversation_state() {
+        let mut app = chat_state();
+        app.history_mode = crate::session_store::HistoryMode::Local;
+        app.active_session = Some(stored(0, 0));
+        app.transcript
+            .push(TranscriptEntry::new(ChatRole::User, "hello"));
+        app.turn_id = 7;
+        app.agent_state = Some(crate::agent::AgentState::Preparing);
+        app.agent_active = Some(3);
+        app.last_usage = Some(crate::provider::Usage::default());
+        app.scroll_top = 40;
+        let effects = send_message(&mut app, "/clear");
+        assert!(effects.is_empty());
+        assert!(
+            app.active_session.is_none(),
+            "detached from the stored session"
+        );
+        assert!(app.transcript.is_empty());
+        assert_eq!(app.turn_id, 1, "turn counter reset");
+        assert!(app.agent_state.is_none());
+        assert!(app.agent_active.is_none());
+        assert!(app.last_usage.is_none());
+        assert_eq!(app.scroll_top, 0);
+        // The next message starts a fresh conversation: it can never append
+        // to the cleared one.
+        let effects = send_message(&mut app, "next question");
+        let appended = effects.iter().find_map(|effect| match effect {
+            Effect::AppendHistory { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        });
+        assert_eq!(appended, Some(None), "no session id, so a new one is made");
+    }
+
+    #[test]
+    fn clear_mid_request_is_refused_and_changes_nothing() {
+        let mut app = chat_state();
+        send_message(&mut app, "a question");
+        let generation = app.conversation_generation;
+        let effects = send_message(&mut app, "/clear");
+        assert!(effects.is_empty());
+        assert_eq!(app.conversation_generation, generation);
+        assert_eq!(app.transcript.len(), 2, "nothing was discarded");
+        assert!(app
+            .notice_text()
+            .unwrap_or("")
+            .contains("Cancel the active request"));
+    }
+
+    #[test]
+    fn delete_confirmation_is_bound_to_the_target_selected_when_it_opened() {
+        let mut app = chat_state();
+        app.sidebar_open = true;
+        app.composer_focused = false;
+        app.sessions = vec![stored(0, 2), stored(1, 1)];
+        app.sidebar_selected = 0;
+        reduce(&mut app, AppEvent::Key(Key::Char('d')));
+        assert_eq!(app.sidebar_mode, SidebarMode::ConfirmDelete);
+        assert_eq!(app.sidebar_delete.as_ref().unwrap().id, "s0");
+        // A late refresh reorders the list and the selection moves.
+        app.sessions = vec![stored(1, 1), stored(0, 2)];
+        app.sidebar_selected = 0;
+        let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
+        assert!(
+            matches!(&effects[0], Effect::DeleteSession { id } if id == "s0"),
+            "the original target is deleted: {effects:?}"
+        );
+        assert!(app.sidebar_delete.is_none());
+    }
+
+    #[test]
+    fn any_other_key_cancels_the_delete_confirmation() {
+        let mut app = chat_state();
+        app.sidebar_open = true;
+        app.composer_focused = false;
+        app.sessions = vec![stored(0, 2)];
+        reduce(&mut app, AppEvent::Key(Key::Char('d')));
+        assert_eq!(app.sidebar_mode, SidebarMode::ConfirmDelete);
+        reduce(&mut app, AppEvent::Key(Key::Char('z')));
+        assert_eq!(app.sidebar_mode, SidebarMode::Browse);
+        assert!(app.sidebar_delete.is_none());
+    }
+
+    #[test]
+    fn a_transcript_carried_into_local_mode_is_not_saved_until_explicitly_saved() {
+        let mut app = chat_state();
+        app.history_mode = crate::session_store::HistoryMode::Local;
+        app.history_hold = true;
+        app.transcript
+            .push(TranscriptEntry::new(ChatRole::User, "earlier question"));
+        app.transcript
+            .push(TranscriptEntry::new(ChatRole::Assistant, "earlier answer"));
+        // New messages are sent but not persisted while the carried-over
+        // transcript waits for permission.
+        let effects = send_message(&mut app, "new question");
+        assert!(
+            effects
+                .iter()
+                .all(|effect| !matches!(effect, Effect::AppendHistory { .. })),
+            "nothing is persisted without explicit permission: {effects:?}"
+        );
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::SendChat { .. })));
+        finish(&mut app, 1, ChatOutcome::Completed);
+        // Explicit save offers the whole visible transcript.
+        let effects = send_message(&mut app, "/history save");
+        let (title, messages) = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::SaveConversation { title, messages } => {
+                    Some((title.clone(), messages.clone()))
+                }
+                _ => None,
+            })
+            .expect("a save effect");
+        assert_eq!(title, "earlier question");
+        let contents: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec!["earlier question", "earlier answer", "new question"]
+        );
+        assert_eq!(messages[0].turn, 1);
+        assert_eq!(messages[1].turn, 1);
+        assert_eq!(messages[2].turn, 2);
+    }
+
+    #[test]
+    fn history_save_is_refused_in_session_only_mode_and_while_busy() {
+        let mut app = chat_state();
+        app.history_mode = crate::session_store::HistoryMode::SessionOnly;
+        let effects = send_message(&mut app, "/history save");
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::SaveConversation { .. })));
+        assert!(app.notice_text().unwrap_or("").contains("session-only"));
+        app.history_mode = crate::session_store::HistoryMode::Local;
+        send_message(&mut app, "a question");
+        let effects = send_message(&mut app, "/history save");
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::SaveConversation { .. })));
+        assert!(app.notice_text().unwrap_or("").contains("Finish or cancel"));
     }
 
     #[test]

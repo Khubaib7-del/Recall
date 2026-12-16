@@ -949,8 +949,8 @@ fn execute(
             }
         }
         Effect::RefreshSessions { query } => refresh_sessions(state, store, &query),
-        Effect::OpenSession { id } => match store.load_messages(&id) {
-            Ok(messages) => match store.get_session(&id) {
+        Effect::OpenSession { id } => match store.load_messages(&state.project_id, &id) {
+            Ok(messages) => match store.get_session(&state.project_id, &id) {
                 Ok(Some(session)) => {
                     state.sidebar_open = false;
                     state.composer_focused = true;
@@ -1010,6 +1010,7 @@ fn execute(
             };
             if let Some(session_id) = session_id {
                 if let Err(error) = store.append_message(
+                    &state.project_id,
                     &session_id,
                     turn,
                     role,
@@ -1022,7 +1023,7 @@ fn execute(
             }
         }
         Effect::RenameSession { id, title } => {
-            if let Err(error) = store.rename_session(&id, &title) {
+            if let Err(error) = store.rename_session(&state.project_id, &id, &title) {
                 state.notify(app::NoticeKind::Error, format!("history error: {error}"));
             } else {
                 if let Some(active) = &mut state.active_session {
@@ -1039,7 +1040,7 @@ fn execute(
             }
         }
         Effect::DeleteSession { id } => {
-            if let Err(error) = store.delete_session(&id) {
+            if let Err(error) = store.delete_session(&state.project_id, &id) {
                 state.notify(app::NoticeKind::Error, format!("history error: {error}"));
             } else {
                 if state.active_session.as_ref().map(|s| s.id.as_str()) == Some(id.as_str()) {
@@ -1110,19 +1111,23 @@ fn execute(
                 return;
             }
             let opened = match mode {
-                HistoryMode::Local => {
-                    let path = crate::platform::PlatformPaths::resolve().history_db();
-                    SessionStore::open(&path)
-                }
+                HistoryMode::Local => match &state.history_db_path {
+                    Some(path) => SessionStore::open(path),
+                    None => Err(String::from("no local history store in this session")),
+                },
                 HistoryMode::SessionOnly => SessionStore::in_memory(),
             };
             match opened {
                 Ok(new_store) => {
+                    let had_transcript = !state.transcript.is_empty();
                     *store = new_store;
                     state.history_mode = mode;
-                    // The active conversation belonged to the old store; a
-                    // fresh one keeps identities honest in both directions.
-                    app::start_new_conversation(state);
+                    // Switching storage never discards the visible
+                    // conversation. It is detached from the old store's
+                    // session; in local mode it is only written again when the
+                    // owner explicitly saves it.
+                    state.active_session = None;
+                    state.history_hold = mode == HistoryMode::Local && had_transcript;
                     state.sessions.clear();
                     state.sidebar_selected = 0;
                     state.sidebar_scroll = 0;
@@ -1131,11 +1136,14 @@ fn execute(
                     state.notify(
                         app::NoticeKind::Info,
                         match mode {
+                            HistoryMode::Local if had_transcript => String::from(
+                                "History: saved locally. The conversation stays visible but is not saved yet: run /history save to store it, or /new to start a saved one.",
+                            ),
                             HistoryMode::Local => String::from(
-                                "History: saved locally on this machine. A new conversation was started; the previous one stays on disk if it was saved.",
+                                "History: saved locally on this machine.",
                             ),
                             HistoryMode::SessionOnly => String::from(
-                                "History: session only. Nothing new is written to disk; saved conversations remain on disk.",
+                                "History: session only. The conversation stays open in memory; nothing new is written to disk and saved conversations remain on disk.",
                             ),
                         },
                     );
@@ -1148,6 +1156,44 @@ fn execute(
                             state.history_mode.label()
                         ),
                     );
+                }
+            }
+        }
+        Effect::SaveConversation { title, messages } => {
+            let model = state
+                .last_model
+                .clone()
+                .unwrap_or_else(|| crate::provider::DEFAULT_MODEL.to_string());
+            match store.create_session(&state.project_id, &state.project, &title, &model) {
+                Ok(session) => {
+                    let id = session.id.clone();
+                    for effect in app::reduce(state, AppEvent::SessionAssigned(session)) {
+                        execute(effect, state, auth, worker, clipboard, store);
+                    }
+                    for message in messages {
+                        if let Err(error) = store.append_message(
+                            &state.project_id,
+                            &id,
+                            message.turn,
+                            message.role,
+                            &message.content,
+                            message.state,
+                            None,
+                        ) {
+                            state.notify(app::NoticeKind::Error, format!("history error: {error}"));
+                            break;
+                        }
+                    }
+                    state.history_hold = false;
+                    let query = state.sidebar_search.trimmed();
+                    refresh_sessions(state, store, &query);
+                    state.notify(
+                        app::NoticeKind::Success,
+                        "Conversation saved to local history.",
+                    );
+                }
+                Err(error) => {
+                    state.notify(app::NoticeKind::Error, format!("history error: {error}"))
                 }
             }
         }
@@ -1315,9 +1361,13 @@ pub fn run(theme: Theme, options: LaunchOptions) -> io::Result<()> {
 
     // History stays local. Session-only mode keeps an in-memory store so no
     // conversation text touches disk.
+    state.history_db_path = Some(crate::platform::PlatformPaths::resolve().history_db());
     let mut store = match state.history_mode {
         HistoryMode::Local => {
-            let path = crate::platform::PlatformPaths::resolve().history_db();
+            let path = state
+                .history_db_path
+                .clone()
+                .expect("just assigned a history path");
             SessionStore::open(&path).unwrap_or_else(|error| {
                 // Never claim local persistence when the disk store failed.
                 state.history_mode = HistoryMode::SessionOnly;
@@ -1395,7 +1445,7 @@ pub fn run(theme: Theme, options: LaunchOptions) -> io::Result<()> {
             .ok()
             .and_then(|sessions| sessions.into_iter().next())
         {
-            if let Ok(messages) = store.load_messages(&session.id) {
+            if let Ok(messages) = store.load_messages(&state.project_id, &session.id) {
                 for effect in
                     app::reduce(&mut state, AppEvent::SessionRestored { session, messages })
                 {
@@ -2027,7 +2077,7 @@ mod tests {
 
         fn messages(&self, id: &str) -> Vec<(String, String)> {
             self.store
-                .load_messages(id)
+                .load_messages(&self.state.project_id, id)
                 .expect("messages")
                 .into_iter()
                 .map(|message| (message.role, message.content))
@@ -2069,7 +2119,12 @@ mod tests {
                 .unwrap_or("")
                 .contains("No active conversation"));
             assert_eq!(
-                pipeline.store.get_session(&a_id).unwrap().unwrap().title,
+                pipeline
+                    .store
+                    .get_session(&pipeline.state.project_id, &a_id)
+                    .unwrap()
+                    .unwrap()
+                    .title,
                 "A question",
                 "the previous conversation was not renamed"
             );
@@ -2113,6 +2168,105 @@ mod tests {
             assert_eq!(pipeline.messages(&b_id).len(), 4);
             assert_eq!(pipeline.path.as_deref(), Some(path.as_path()));
         }
+        remove_database(&path);
+    }
+
+    #[test]
+    fn clear_detaches_and_the_old_conversation_survives_a_restart() {
+        let path = unique_db_path();
+        let (a_id, b_id);
+        {
+            let mut pipeline = Pipeline::new(Some(path.clone()));
+            pipeline.send("A question");
+            pipeline.reply(1, "A answer");
+            a_id = pipeline.active_id();
+            // /clear detaches instead of appending to the stored session.
+            pipeline.send("/clear");
+            assert!(pipeline.state.active_session.is_none());
+            assert!(pipeline.state.transcript.is_empty());
+            pipeline.send("B question");
+            pipeline.reply(2, "B answer");
+            b_id = pipeline.active_id();
+            assert_ne!(a_id, b_id);
+            assert_eq!(
+                pipeline.messages(&a_id),
+                vec![
+                    (String::from("user"), String::from("A question")),
+                    (String::from("assistant"), String::from("A answer")),
+                ],
+                "the cleared conversation was not appended to"
+            );
+        }
+        // Restart: the pre-clear conversation is still stored and restorable.
+        {
+            let mut pipeline = Pipeline::new(Some(path.clone()));
+            pipeline.open_session(&a_id);
+            assert_eq!(
+                pipeline.state.transcript.len(),
+                2,
+                "the cleared conversation restores intact"
+            );
+            assert!(!pipeline.state.history_hold);
+        }
+        remove_database(&path);
+    }
+
+    #[test]
+    fn switching_history_storage_keeps_the_transcript_and_saves_only_on_request() {
+        let path = unique_db_path();
+        let mut pipeline = Pipeline::new(Some(path.clone()));
+        pipeline.state.history_db_path = Some(path.clone());
+        pipeline.send("kept question");
+        pipeline.reply(1, "kept answer");
+        let saved_id = pipeline.active_id();
+        // Switch to session-only: the transcript stays visible.
+        pipeline.send("/history off");
+        assert_eq!(
+            pipeline.state.history_mode,
+            crate::session_store::HistoryMode::SessionOnly
+        );
+        assert_eq!(pipeline.state.transcript.len(), 2, "never discarded");
+        assert!(pipeline.state.active_session.is_none(), "detached");
+        // Back to local: the transcript is kept but held, not silently saved.
+        pipeline.send("/history on");
+        assert_eq!(
+            pipeline.state.history_mode,
+            crate::session_store::HistoryMode::Local
+        );
+        assert_eq!(pipeline.state.transcript.len(), 2);
+        assert!(pipeline.state.history_hold);
+        let sessions_before = pipeline.store.list_sessions("p-pipeline").unwrap().len();
+        // A new message is sent but not persisted while held.
+        pipeline.send("held question");
+        pipeline.reply(2, "held answer");
+        assert_eq!(
+            pipeline.store.list_sessions("p-pipeline").unwrap().len(),
+            sessions_before,
+            "no new conversation was persisted without explicit permission"
+        );
+        assert_eq!(
+            pipeline.messages(&saved_id).len(),
+            2,
+            "the stored conversation was not appended to"
+        );
+        // Explicit save stores the whole visible transcript as one session.
+        pipeline.send("/history save");
+        let sessions = pipeline.store.list_sessions("p-pipeline").unwrap();
+        assert_eq!(sessions.len(), sessions_before + 1);
+        let new_id = sessions[0].id.clone();
+        assert_ne!(new_id, saved_id, "a new conversation, not the old one");
+        assert!(!pipeline.state.history_hold);
+        assert_eq!(pipeline.messages(&new_id).len(), 4);
+        // Afterwards new messages append to that session normally.
+        pipeline.send("after question");
+        pipeline.reply(3, "after answer");
+        assert_eq!(pipeline.messages(&new_id).len(), 6);
+        // The originally saved conversation was not touched by the switch.
+        assert!(pipeline
+            .store
+            .get_session("p-pipeline", &saved_id)
+            .unwrap()
+            .is_some());
         remove_database(&path);
     }
 

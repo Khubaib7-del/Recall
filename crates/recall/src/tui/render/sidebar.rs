@@ -160,30 +160,36 @@ pub fn footer_lines(state: &AppState, width: usize) -> Vec<String> {
     let hint = match state.sidebar_mode {
         SidebarMode::Browse => {
             if compact {
-                " Enter r d n"
+                String::from(" Enter r d n")
             } else {
-                " Enter open · r rename · d delete · n new"
+                String::from(" Enter open · r rename · d delete · n new")
             }
         }
         SidebarMode::Search => {
             if compact {
-                " type · Enter · Esc"
+                String::from(" type · Enter · Esc")
             } else {
-                " type to filter · Enter apply · Esc"
+                String::from(" type to filter · Enter apply · Esc")
             }
         }
         SidebarMode::Rename => {
             if compact {
-                " title · Enter · Esc"
+                String::from(" title · Enter · Esc")
             } else {
-                " new title · Enter save · Esc"
+                String::from(" new title · Enter save · Esc")
             }
         }
         SidebarMode::ConfirmDelete => {
+            // The exact target, fixed when the confirmation opened.
+            let title = state
+                .sidebar_delete
+                .as_ref()
+                .map(|target| target.title.as_str())
+                .unwrap_or("?");
             if compact {
-                " Enter/y delete"
+                String::from(" Enter/y delete")
             } else {
-                " Enter/y delete · any key cancels"
+                format!(" delete \u{201c}{title}\u{201d}? Enter/y · any key cancels")
             }
         }
     };
@@ -198,7 +204,7 @@ pub fn footer_lines(state: &AppState, width: usize) -> Vec<String> {
     } else {
         format!(" history: {}", state.history_mode.label())
     };
-    vec![fit(hint, width), fit(&history, width)]
+    vec![fit(&hint, width), fit(&history, width)]
 }
 
 /// Files view: a lazy, expandable project tree over the authorized scope.
