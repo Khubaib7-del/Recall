@@ -1,4 +1,4 @@
-﻿//! Free-form Savant conversation.
+//! Free-form Savant conversation.
 //!
 //! Chat messages are plain text with their own history, kept separate from
 //! the fixture's structured decision parser. No model call happens at startup,
@@ -588,110 +588,206 @@ pub fn run_session<R: BufRead, W: Write>(
             Err(_) => return SessionExit::EndOfInput,
         }
         let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        match line {
-            "/quit" | "/exit" => return SessionExit::Quit,
-            "/help" => {
-                let _ = writeln!(
-                    output,
-                    "/login connect a SubQ key · /status credential and connection · /logout forget local credential\n/clear clear conversation · /quit exit\nAnything else is sent to the model with the conversation history."
-                );
-            }
-            "/status" => {
-                let _ = writeln!(
-                    output,
-                    "credential: {}\nstore: {} · model: {} · history: {} messages",
-                    auth.status().label(),
-                    auth.store_label(),
-                    DEFAULT_MODEL,
-                    session.history.len()
-                );
-            }
-            "/clear" => {
-                session.clear();
-                let _ = writeln!(output, "conversation cleared");
-            }
-            "/login" => {
-                if !options.interactive {
-                    let _ = writeln!(output, "login requires an interactive terminal");
+        match classify_plain_input(line) {
+            PlainInput::Empty => continue,
+            PlainInput::Local { name, argument } => {
+                if !argument.is_empty() {
+                    let _ = writeln!(output, "usage: {name} takes no arguments");
                     continue;
                 }
-                if let Err(error) = connect(auth, input, output, read_key) {
-                    let _ = writeln!(output, "login failed: {error}");
-                }
-            }
-            "/logout" => match auth.logout() {
-                Ok(()) => {
-                    let _ = writeln!(
-                        output,
-                        "local credential forgotten (no remote revocation was attempted)"
-                    );
-                }
-                Err(error) => {
-                    let _ = writeln!(output, "logout error: {error}");
-                }
-            },
-            text => {
-                let Some(key) = auth.key().map(str::to_string) else {
-                    let _ = writeln!(
-                        output,
-                        "No usable credential ({}). Use /login or set SUBQ_API_KEY.",
-                        auth.status().label()
-                    );
-                    continue;
-                };
-                // A credential-like paste is refused before it is sent or kept
-                // in history; the warning names the category, not the value.
-                if let Some(found) = crate::privacy::find(text) {
-                    let _ = writeln!(
-                        output,
-                        "This message looks like it contains a {}. It was not sent and not kept in history. Remove the credential or use /login.",
-                        found.kind.label()
-                    );
-                    continue;
-                }
-                if !announced {
-                    let _ = writeln!(
-                        output,
-                        "Sending the conversation ({} messages) to {} at api.subq.ai. Only conversation text is sent; no repository files are uploaded.",
-                        session.history.len() + 1,
-                        DEFAULT_MODEL
-                    );
-                    announced = true;
-                }
-                session.push_user(text);
-                cancel.store(false, Ordering::SeqCst);
-                let result = chat.send(&session.history, Some(&key), cancel, output);
-                let outcome = result.as_ref().map(|_| ()).map_err(|error| error.clone());
-                auth.record_provider_result(&outcome);
-                match result {
-                    Ok(_) if cancel.load(Ordering::SeqCst) => {
-                        let _ = writeln!(output, "[cancelled: response discarded]");
+                match name {
+                    "/quit" | "/exit" => return SessionExit::Quit,
+                    "/help" => {
+                        let _ = writeln!(output, "{PLAIN_HELP}");
                     }
-                    Ok(reply) => {
-                        session.push_assistant(&reply.text);
-                        if reply.streamed {
-                            let _ = writeln!(output);
-                        } else {
-                            let _ = writeln!(output, "{}", reply.text);
+                    "/status" => {
+                        let _ = writeln!(
+                            output,
+                            "credential: {}\nstore: {} · model: {} · history: {} messages",
+                            auth.status().label(),
+                            auth.store_label(),
+                            DEFAULT_MODEL,
+                            session.history.len()
+                        );
+                    }
+                    "/clear" => {
+                        session.clear();
+                        let _ = writeln!(output, "conversation cleared");
+                    }
+                    "/login" => {
+                        if !options.interactive {
+                            let _ = writeln!(output, "login requires an interactive terminal");
+                            continue;
+                        }
+                        if let Err(error) = connect(auth, input, output, read_key) {
+                            let _ = writeln!(output, "login failed: {error}");
                         }
                     }
-                    Err(ProviderError::Truncated) => {
+                    "/logout" => match auth.logout() {
+                        Ok(()) => {
+                            let _ = writeln!(
+                                output,
+                                "local credential forgotten (no remote revocation was attempted)"
+                            );
+                        }
+                        Err(error) => {
+                            let _ = writeln!(output, "logout error: {error}");
+                        }
+                    },
+                    "/demo" => {
+                        let _ = writeln!(output, "{}", crate::demo::render_report());
                         let _ = writeln!(
                             output,
-                            "The reply was truncated; partial output was discarded. The conversation history is unchanged."
+                            "This was the offline fixture demo, not a model answer."
                         );
                     }
-                    Err(error) => {
-                        let _ = writeln!(
-                            output,
-                            "Request failed: {error}. History kept; nothing was retried."
-                        );
-                    }
+                    _ => {}
                 }
             }
+            // A command that belongs to the full-screen workspace is answered
+            // here, locally: it never becomes provider-bound text.
+            PlainInput::TuiOnly { name } => {
+                let _ = writeln!(
+                    output,
+                    "{name} is available in the full-screen workspace. Run `recall tui` (or `recall chat` on a terminal) for commands, history and approvals. /help lists the plain-session commands."
+                );
+            }
+            PlainInput::Unknown { name } => {
+                let _ = writeln!(
+                    output,
+                    "Unknown command {name}. /help lists the plain-session commands. To send a message that starts with '/', begin it with '//'."
+                );
+            }
+            PlainInput::Literal(text) | PlainInput::Message(text) => {
+                send_plain_message(
+                    text,
+                    &mut session,
+                    auth,
+                    chat,
+                    cancel,
+                    output,
+                    &mut announced,
+                );
+            }
+        }
+    }
+}
+
+/// The plain session's own commands. The full-screen workspace has more;
+/// [`classify_plain_input`] answers those locally instead of sending them.
+const PLAIN_COMMANDS: [&str; 8] = [
+    "/quit", "/exit", "/help", "/status", "/clear", "/login", "/logout", "/demo",
+];
+
+const PLAIN_HELP: &str = "/login connect a SubQ key · /status credential and connection · /logout forget the local credential
+/clear clear the conversation · /demo offline fixture demo · /help this list · /quit exit (/exit is an alias)
+Anything else is sent to the model with the conversation history.
+Commands of the full-screen workspace (/history, /new, /chats, /atlas, ...) are answered locally, never sent.
+A message starting with '//' is sent literally: '//x' sends '/x'.";
+
+/// What one plain-session input line means. Slash-prefixed input is never
+/// provider-bound: it is either a local command, a known workspace-only
+/// command, an unknown command or an explicitly escaped literal message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlainInput<'a> {
+    Empty,
+    Local { name: &'a str, argument: &'a str },
+    TuiOnly { name: &'a str },
+    Unknown { name: &'a str },
+    Literal(&'a str),
+    Message(&'a str),
+}
+
+fn classify_plain_input(line: &str) -> PlainInput<'_> {
+    if line.is_empty() {
+        return PlainInput::Empty;
+    }
+    // The explicit escape: '//x' is the ordinary message '/x'.
+    if line.starts_with("//") {
+        return PlainInput::Literal(&line[1..]);
+    }
+    if !line.starts_with('/') {
+        return PlainInput::Message(line);
+    }
+    let (name, argument) = match line.split_once(char::is_whitespace) {
+        Some((name, rest)) => (name, rest.trim()),
+        None => (line, ""),
+    };
+    if PLAIN_COMMANDS.contains(&name) {
+        return PlainInput::Local { name, argument };
+    }
+    if crate::tui::commands::find(name).is_some() {
+        return PlainInput::TuiOnly { name };
+    }
+    PlainInput::Unknown { name }
+}
+
+/// Send one ordinary message and print the outcome. Shared by typed text and
+/// escaped literal text so both obey the same privacy and history rules.
+fn send_plain_message<W: Write>(
+    text: &str,
+    session: &mut Session,
+    auth: &mut AuthState,
+    chat: &mut dyn ChatTransport,
+    cancel: &AtomicBool,
+    output: &mut W,
+    announced: &mut bool,
+) {
+    let Some(key) = auth.key().map(str::to_string) else {
+        let _ = writeln!(
+            output,
+            "No usable credential ({}). Use /login or set SUBQ_API_KEY.",
+            auth.status().label()
+        );
+        return;
+    };
+    // A credential-like paste is refused before it is sent or kept in
+    // history; the warning names the category, not the value.
+    if let Some(found) = crate::privacy::find(text) {
+        let _ = writeln!(
+            output,
+            "This message looks like it contains a {}. It was not sent and not kept in history. Remove the credential or use /login.",
+            found.kind.label()
+        );
+        return;
+    }
+    if !*announced {
+        let _ = writeln!(
+            output,
+            "Sending the conversation ({} messages) to {} at api.subq.ai. Only conversation text is sent; no repository files are uploaded.",
+            session.history.len() + 1,
+            DEFAULT_MODEL
+        );
+        *announced = true;
+    }
+    session.push_user(text);
+    cancel.store(false, Ordering::SeqCst);
+    let result = chat.send(&session.history, Some(&key), cancel, output);
+    let outcome = result.as_ref().map(|_| ()).map_err(|error| error.clone());
+    auth.record_provider_result(&outcome);
+    match result {
+        Ok(_) if cancel.load(Ordering::SeqCst) => {
+            let _ = writeln!(output, "[cancelled: response discarded]");
+        }
+        Ok(reply) => {
+            session.push_assistant(&reply.text);
+            if reply.streamed {
+                let _ = writeln!(output);
+            } else {
+                let _ = writeln!(output, "{}", reply.text);
+            }
+        }
+        Err(ProviderError::Truncated) => {
+            let _ = writeln!(
+                output,
+                "The reply was truncated; partial output was discarded. The conversation history is unchanged."
+            );
+        }
+        Err(error) => {
+            let _ = writeln!(
+                output,
+                "Request failed: {error}. History kept; nothing was retried."
+            );
         }
     }
 }
@@ -1142,5 +1238,91 @@ mod tests {
         );
         assert!(output.contains("Key received"));
         assert!(!output.contains(SENTINEL));
+    }
+
+    #[test]
+    fn workspace_commands_are_answered_locally_never_sent() {
+        let mut auth = AuthState::with_fake(FakeStore::with(SENTINEL), None);
+        let mut chat = FakeChatTransport::reply("unused");
+        let (exit, output) = run(
+            "/history\n/new\n/chats\n/rename renamed\n/atlas stats\n/quit\n",
+            &mut auth,
+            &mut chat,
+            true,
+        );
+        assert_eq!(exit, SessionExit::Quit);
+        assert_eq!(chat.calls, 0, "no workspace command reaches the model");
+        assert!(output.contains("full-screen workspace"), "{output}");
+        assert!(output.contains("/history"), "{output}");
+    }
+
+    #[test]
+    fn unknown_slash_commands_stay_local() {
+        let mut auth = AuthState::with_fake(FakeStore::with(SENTINEL), None);
+        let mut chat = FakeChatTransport::reply("unused");
+        let (_, output) = run("/frobnicate now\n/quit\n", &mut auth, &mut chat, true);
+        assert_eq!(chat.calls, 0);
+        assert!(output.contains("Unknown command /frobnicate"), "{output}");
+        assert!(output.contains("'//'"), "{output}");
+    }
+
+    #[test]
+    fn double_slash_sends_a_literal_slash_message() {
+        let mut auth = AuthState::with_fake(FakeStore::with(SENTINEL), None);
+        let mut chat = FakeChatTransport::reply("ok");
+        run(
+            "//history is important here\n/quit\n",
+            &mut auth,
+            &mut chat,
+            true,
+        );
+        assert_eq!(chat.calls, 1);
+        assert_eq!(chat.seen[0][0].content, "/history is important here");
+    }
+
+    #[test]
+    fn local_command_arguments_are_validated() {
+        let mut auth = AuthState::with_fake(FakeStore::with(SENTINEL), None);
+        let mut chat = FakeChatTransport::reply("answer");
+        let (_, output) = run(
+            "hello\n/clear please\n/status\n/quit now\n/quit\n",
+            &mut auth,
+            &mut chat,
+            true,
+        );
+        assert_eq!(chat.calls, 1);
+        assert!(
+            output.contains("usage: /clear takes no arguments"),
+            "{output}"
+        );
+        assert!(
+            output.contains("history: 2 messages"),
+            "nothing was cleared"
+        );
+        assert!(
+            output.contains("usage: /quit takes no arguments"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn plain_help_lists_every_plain_command_and_no_workspace_claim() {
+        let mut auth = AuthState::with_fake(FakeStore::with(SENTINEL), None);
+        let mut chat = FakeChatTransport::reply("unused");
+        let (_, output) = run("/help\n/quit\n", &mut auth, &mut chat, true);
+        for command in PLAIN_COMMANDS {
+            assert!(output.contains(command), "{command} missing: {output}");
+        }
+        assert!(output.contains("full-screen workspace"), "{output}");
+        assert_eq!(chat.calls, 0);
+    }
+
+    #[test]
+    fn the_demo_command_runs_locally() {
+        let mut auth = AuthState::with_fake(FakeStore::with(SENTINEL), None);
+        let mut chat = FakeChatTransport::reply("unused");
+        let (_, output) = run("/demo\n/quit\n", &mut auth, &mut chat, true);
+        assert_eq!(chat.calls, 0);
+        assert!(output.contains("offline fixtures"), "{output}");
     }
 }
