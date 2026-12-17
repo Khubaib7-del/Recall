@@ -1380,8 +1380,7 @@ fn refresh_sessions(state: &mut AppState, store: &SessionStore, query: &str) {
     };
     match result {
         Ok(sessions) => {
-            state.sessions = sessions;
-            app::normalize_sidebar(state);
+            app::replace_sessions(state, sessions);
         }
         Err(error) => state.notify(app::NoticeKind::Error, format!("history error: {error}")),
     }

@@ -1605,7 +1605,14 @@ mod tests {
         state
             .transcript
             .push(TranscriptEntry::new(ChatRole::Assistant, "hi"));
-        for (w, h) in [(61, 19), (80, 24), (100, 30), (140, 40)] {
+        for (w, h) in [
+            (61, 19),
+            (80, 24),
+            (100, 30),
+            (120, 35),
+            (140, 40),
+            (180, 50),
+        ] {
             let text = render_at(&state, w, h);
             assert!(text.contains("hello"), "{w}x{h}");
         }

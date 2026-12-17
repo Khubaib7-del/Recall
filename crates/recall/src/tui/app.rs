@@ -2725,8 +2725,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             Vec::new()
         }
         AppEvent::SessionsLoaded(sessions) => {
-            state.sessions = sessions;
-            normalize_sidebar(state);
+            replace_sessions(state, sessions);
             Vec::new()
         }
         AppEvent::RecoveriesLoaded { entries, error } => {
@@ -3335,7 +3334,52 @@ fn activate_picker_entry(state: &mut AppState) -> Vec<Effect> {
     }
 }
 
+/// Lexically normalize a path: resolve `.` and `..` without touching the disk.
+fn normalize_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn navigate_picker(state: &mut AppState, path: std::path::PathBuf) -> Vec<Effect> {
+    // A relative entry is relative to the folder being browsed, not to the
+    // process directory; `.`/`..` are resolved lexically. A bare Windows
+    // drive ("D:") means the drive root, which is what the owner means.
+    let base = state
+        .picker
+        .as_ref()
+        .map(|picker| picker.current.clone())
+        .unwrap_or_default();
+    let mut path = if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    };
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let mut components = path.components();
+        let bare_drive = matches!(
+            (components.next(), components.next()),
+            (Some(Component::Prefix(prefix)), None)
+                if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+        );
+        if bare_drive {
+            path.push(String::from(std::path::MAIN_SEPARATOR));
+        }
+    }
+    let path = normalize_path(&path);
     let request_id = next_identity(state);
     let Some(picker) = &mut state.picker else {
         return Vec::new();
@@ -4075,6 +4119,28 @@ pub fn normalize_sidebar(state: &mut AppState) {
     state.sidebar_selected = state.sidebar_selected.min(count.saturating_sub(1));
     state.sidebar_hover = state.sidebar_hover.filter(|index| *index < count);
     keep_sidebar_selection_visible(state);
+}
+
+/// Replace the sidebar list while keeping the highlighted conversation the
+/// same one. Selection is an identity, not a row number: a refresh that
+/// reorders or inserts conversations must never redirect what the next
+/// Enter would open.
+pub fn replace_sessions(state: &mut AppState, sessions: Vec<crate::session_store::StoredSession>) {
+    let selected_id = state
+        .filtered_sessions()
+        .get(state.sidebar_selected)
+        .map(|session| session.id.clone());
+    state.sessions = sessions;
+    if let Some(id) = selected_id {
+        if let Some(index) = state
+            .filtered_sessions()
+            .iter()
+            .position(|session| session.id == id)
+        {
+            state.sidebar_selected = index;
+        }
+    }
+    normalize_sidebar(state);
 }
 
 /// Start a new conversation from the sidebar; the sidebar stays open so the
@@ -8112,6 +8178,26 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_keeps_the_selected_conversation_by_identity() {
+        let mut app = chat_state();
+        app.sidebar_open = true;
+        app.sessions = vec![stored(0, 2), stored(1, 1)];
+        app.sidebar_selected = 1;
+        assert_eq!(app.filtered_sessions()[1].id, "s1");
+        // A new conversation bumps the order: row 1 is now s0.
+        replace_sessions(&mut app, vec![stored(2, 3), stored(0, 2), stored(1, 1)]);
+        assert_eq!(
+            app.filtered_sessions()[app.sidebar_selected].id,
+            "s1",
+            "the highlight follows the conversation, not the row number"
+        );
+        // If the selected conversation disappears, the selection clamps.
+        replace_sessions(&mut app, vec![stored(2, 3)]);
+        assert_eq!(app.sidebar_selected, 0);
+        assert_eq!(app.filtered_sessions()[0].id, "s2");
+    }
+
+    #[test]
     fn a_transcript_carried_into_local_mode_is_not_saved_until_explicitly_saved() {
         let mut app = chat_state();
         app.history_mode = crate::session_store::HistoryMode::Local;
@@ -10527,6 +10613,50 @@ mod tests {
         assert!(!effects.is_empty());
         assert_eq!(app.screen, Screen::Chat);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn picker_paths_are_normalized_and_relative_entries_resolve_against_the_browsed_folder() {
+        use std::path::Path;
+        assert_eq!(
+            normalize_path(Path::new("a/./b/../c")),
+            std::path::PathBuf::from("a/c")
+        );
+        assert_eq!(
+            normalize_path(Path::new("..")),
+            std::path::PathBuf::from("..")
+        );
+        let dir = temp_project("picker-paths");
+        std::fs::create_dir_all(dir.join("nested").join("inner")).unwrap();
+        let mut app = chat_state();
+        open_picker(&mut app);
+        navigate_picker(&mut app, dir.join("nested"));
+        // A relative entry is relative to the folder on screen, not the
+        // process directory, and `.`/`..` are resolved lexically.
+        navigate_picker(&mut app, std::path::PathBuf::from("inner"));
+        assert_eq!(
+            app.picker.as_ref().unwrap().current,
+            normalize_path(&dir.join("nested").join("inner"))
+        );
+        navigate_picker(&mut app, std::path::PathBuf::from("../../."));
+        assert_eq!(
+            app.picker.as_ref().unwrap().current,
+            normalize_path(&dir),
+            "parent traversal stays lexical and bounded"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_bare_windows_drive_navigates_to_its_root() {
+        let mut app = chat_state();
+        open_picker(&mut app);
+        navigate_picker(&mut app, std::path::PathBuf::from("D:"));
+        assert_eq!(
+            app.picker.as_ref().unwrap().current,
+            std::path::PathBuf::from("D:\\")
+        );
     }
 
     #[test]

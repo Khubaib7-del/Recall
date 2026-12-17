@@ -240,7 +240,14 @@ mod tests {
 
     #[test]
     fn renders_at_every_supported_size() {
-        for (width, height) in [(61, 19), (80, 24), (100, 30), (140, 40)] {
+        for (width, height) in [
+            (61, 19),
+            (80, 24),
+            (100, 30),
+            (120, 35),
+            (140, 40),
+            (180, 50),
+        ] {
             let text = screen(prompt(), width, height);
             assert!(text.contains("a.txt"), "{width}x{height}");
             assert!(text.contains("Reject all"), "{width}x{height}");
@@ -338,7 +345,14 @@ mod tests {
             },
         };
         let prompt = PatchReviewPrompt::final_review(3, request);
-        for (width, height) in [(61, 19), (80, 24), (100, 30), (140, 40)] {
+        for (width, height) in [
+            (61, 19),
+            (80, 24),
+            (100, 30),
+            (120, 35),
+            (140, 40),
+            (180, 50),
+        ] {
             let text = screen_with(prompt.clone(), width, height);
             assert!(text.contains("Final review"), "{width}x{height}");
             assert!(text.contains("attempt 1"), "{width}x{height}");
