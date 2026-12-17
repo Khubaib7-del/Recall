@@ -3361,25 +3361,14 @@ fn navigate_picker(state: &mut AppState, path: std::path::PathBuf) -> Vec<Effect
         .as_ref()
         .map(|picker| picker.current.clone())
         .unwrap_or_default();
-    let mut path = if path.is_absolute() {
+    let joined = if path.is_absolute() {
         path
     } else {
         base.join(path)
     };
     #[cfg(windows)]
-    {
-        use std::path::Component;
-        let mut components = path.components();
-        let bare_drive = matches!(
-            (components.next(), components.next()),
-            (Some(Component::Prefix(prefix)), None)
-                if matches!(prefix.kind(), std::path::Prefix::Disk(_))
-        );
-        if bare_drive {
-            path.push(String::from(std::path::MAIN_SEPARATOR));
-        }
-    }
-    let path = normalize_path(&path);
+    let joined = drive_root(joined);
+    let path = normalize_path(&joined);
     let request_id = next_identity(state);
     let Some(picker) = &mut state.picker else {
         return Vec::new();
@@ -3392,6 +3381,22 @@ fn navigate_picker(state: &mut AppState, path: std::path::PathBuf) -> Vec<Effect
     picker.selected = 0;
     picker.scroll = 0;
     vec![Effect::ListDirectory { request_id, path }]
+}
+
+/// A bare drive ("D:") is drive-relative; navigating there shows the root.
+#[cfg(windows)]
+fn drive_root(mut path: std::path::PathBuf) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut components = path.components();
+    let bare_drive = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Prefix(prefix)), None)
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    );
+    if bare_drive {
+        path.push(String::from(std::path::MAIN_SEPARATOR));
+    }
+    path
 }
 
 fn directory_listed(
