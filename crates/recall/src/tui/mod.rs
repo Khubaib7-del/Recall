@@ -34,6 +34,7 @@ use crate::auth::{AuthState, CredentialStatus, SaveChoice};
 use crate::chat::Message;
 use crate::provider::ProviderError;
 use crate::session_store::{HistoryMode, SessionStore};
+use crate::tui::clipboard::Clipboard as _;
 use app::{AppEvent, AppState, ChatOutcome, Effect, FailureKind, Screen};
 use std::io;
 use std::time::Instant;
@@ -156,6 +157,18 @@ struct Worker {
     checkpoints_enabled: bool,
     /// This workspace's Atlas graph session, shared by runs and `/atlas`.
     atlas: crate::agent::atlas::AtlasHandle,
+    /// Run slow OS and disk operations on the blocking pool instead of the
+    /// interface thread. Off in unit tests, where `execute` stays synchronous
+    /// and deterministic; the production event loop turns it on.
+    defer: bool,
+    /// Latest credential decision, shared with in-flight background writes so
+    /// a slower earlier write is skipped instead of overwriting a newer key.
+    credential_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Constructor for the credential store used by background writes. The
+    /// production default is the OS keyring; tests substitute a fake so no
+    /// real credential is ever touched.
+    credential_store:
+        std::sync::Arc<dyn Fn() -> Box<dyn crate::auth::CredentialStore + Send> + Send + Sync>,
 }
 
 impl Worker {
@@ -181,7 +194,23 @@ impl Worker {
             checkpoint_root: None,
             checkpoints_enabled: true,
             atlas: crate::agent::atlas::new_handle(),
+            defer: false,
+            credential_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            credential_store: std::sync::Arc::new(|| Box::new(crate::auth::KeyringStore::new())),
         }
+    }
+
+    /// Run one slow operation on the blocking pool and deliver its answer as
+    /// a `Background` event. The interface thread never waits for it.
+    fn background(&mut self, job: impl FnOnce() -> app::BackgroundResult + Send + 'static) {
+        let ui = self.ui.clone();
+        self.runtime
+            .as_ref()
+            .expect("runtime lives until drop")
+            .spawn_blocking(move || {
+                let result = job();
+                let _ = ui.blocking_send(AppEvent::Background(Box::new(result)));
+            });
     }
 
     fn dispatch(&mut self, request_id: u64, messages: Vec<Message>, key: Option<String>) {
@@ -751,7 +780,11 @@ fn execute(
     match effect {
         Effect::Quit => state.should_quit = true,
         Effect::Connect { key, save } => {
-            let choice = if save {
+            // In the deferred path the session adopts the key at once and only
+            // the OS credential write moves to a worker: the interface never
+            // waits for a locked credential store.
+            let deferred = worker.defer;
+            let choice = if save && !deferred {
                 SaveChoice::Save
             } else {
                 SaveChoice::Once
@@ -759,8 +792,10 @@ fn execute(
             let result = auth.login(key.expose(), choice);
             match result {
                 Ok(()) => {
-                    state.auth_notice =
-                        Some(format!("Credential saved via {}.", auth.store_label()));
+                    if !deferred && save {
+                        state.auth_notice =
+                            Some(format!("Credential saved via {}.", auth.store_label()));
+                    }
                 }
                 Err(_) => {
                     // Never plaintext: fall back to session-only and say so.
@@ -773,6 +808,25 @@ fn execute(
                         Err(error) => state.auth_error = Some(error),
                     }
                 }
+            }
+            if deferred && save && state.auth_error.is_none() {
+                state.auth_generation += 1;
+                let generation = state.auth_generation;
+                let latest = worker.credential_generation.clone();
+                latest.store(generation, std::sync::atomic::Ordering::SeqCst);
+                let secret = key.clone();
+                let store_factory = worker.credential_store.clone();
+                worker.background(move || {
+                    use std::sync::atomic::Ordering;
+                    // Superseded by a newer decision: writing the older key
+                    // now could overwrite it.
+                    let result = if latest.load(Ordering::SeqCst) == generation {
+                        store_factory().set(&secret)
+                    } else {
+                        Ok(())
+                    };
+                    app::BackgroundResult::CredentialSaved { generation, result }
+                });
             }
             if state.auth_error.is_none() {
                 state.screen = state.auth_return;
@@ -930,22 +984,46 @@ fn execute(
                 state.notify(app::NoticeKind::Error, format!("history error: {error}"));
             }
         }
-        Effect::ClipboardRead => match clipboard.get_text() {
-            Ok(text) if !text.is_empty() => {
-                state.composer.insert(&text);
-                state.suggestions_dismissed = false;
+        Effect::ClipboardRead => {
+            if worker.defer {
+                worker.background(|| {
+                    let mut clipboard = crate::tui::clipboard::SystemClipboard::new();
+                    app::BackgroundResult::ClipboardRead(clipboard.get_text())
+                });
+                return;
             }
-            Ok(_) => state.notify(app::NoticeKind::Warning, "Clipboard is empty."),
-            Err(error) => state.notify(app::NoticeKind::Error, error),
-        },
+            for effect in app::reduce(
+                state,
+                AppEvent::Background(Box::new(app::BackgroundResult::ClipboardRead(
+                    clipboard.get_text(),
+                ))),
+            ) {
+                execute(effect, state, auth, worker, clipboard, store);
+            }
+        }
         Effect::ClipboardWrite { text, label } => {
             let shown = text.chars().count();
-            match clipboard.set_text(&text) {
-                Ok(()) => state.notify(
-                    app::NoticeKind::Success,
-                    format!("Copied {label} ({shown} characters)."),
-                ),
-                Err(error) => state.notify(app::NoticeKind::Error, error),
+            if worker.defer {
+                worker.background(move || {
+                    let mut clipboard = crate::tui::clipboard::SystemClipboard::new();
+                    let result = clipboard.set_text(&text);
+                    app::BackgroundResult::ClipboardWrite {
+                        label,
+                        shown,
+                        result,
+                    }
+                });
+                return;
+            }
+            for effect in app::reduce(
+                state,
+                AppEvent::Background(Box::new(app::BackgroundResult::ClipboardWrite {
+                    label,
+                    shown,
+                    result: clipboard.set_text(&text),
+                })),
+            ) {
+                execute(effect, state, auth, worker, clipboard, store);
             }
         }
         Effect::RefreshSessions { query } => refresh_sessions(state, store, &query),
@@ -1040,17 +1118,46 @@ fn execute(
             }
         }
         Effect::DeleteSession { id } => {
-            if let Err(error) = store.delete_session(&state.project_id, &id) {
-                state.notify(app::NoticeKind::Error, format!("history error: {error}"));
-            } else {
-                if state.active_session.as_ref().map(|s| s.id.as_str()) == Some(id.as_str()) {
-                    state.active_session = None;
-                    // Deleting the open conversation leaves a clean workspace.
-                    app::start_new_conversation(state);
+            // Deletion truncates the WAL and vacuums the database, which is
+            // unbounded work: in the deferred path it runs on a worker with its
+            // own connection, and the answer comes back as an event. The target
+            // id is pinned here; the workspace id pins the answer's owner.
+            if worker.defer && state.history_mode == HistoryMode::Local {
+                if let Some(path) = state.history_db_path.clone() {
+                    if state.pending_deletes.iter().any(|pending| pending == &id) {
+                        state.notify(
+                            app::NoticeKind::Info,
+                            "That conversation is already being deleted.",
+                        );
+                        return;
+                    }
+                    state.pending_deletes.push(id.clone());
+                    state.notify(app::NoticeKind::Info, "Deleting the conversation…");
+                    let project_id = state.project_id.clone();
+                    worker.background(move || {
+                        let result = match SessionStore::open(&path) {
+                            Ok(store) => store.delete_session(&project_id, &id),
+                            Err(error) => Err(error),
+                        };
+                        app::BackgroundResult::SessionDeleted {
+                            project_id,
+                            id,
+                            result,
+                        }
+                    });
+                    return;
                 }
-                let query = state.sidebar_search.trimmed();
-                refresh_sessions(state, store, &query);
-                state.notify(app::NoticeKind::Success, "Conversation deleted.");
+            }
+            let result = store.delete_session(&state.project_id, &id);
+            for effect in app::reduce(
+                state,
+                AppEvent::Background(Box::new(app::BackgroundResult::SessionDeleted {
+                    project_id: state.project_id.clone(),
+                    id,
+                    result,
+                })),
+            ) {
+                execute(effect, state, auth, worker, clipboard, store);
             }
         }
         Effect::ListLegacy { name } => match store.list_legacy(&name) {
@@ -1204,8 +1311,44 @@ fn execute(
                 format!("Reduced motion {}.", if enabled { "on" } else { "off" }),
             );
         }
-        Effect::SavePreferences => persist_preferences(state),
+        Effect::SavePreferences => {
+            if worker.defer {
+                let current = preferences::Preferences {
+                    reduced_motion: state.reduced_motion,
+                    history: state.history_mode,
+                    startup: state.startup,
+                };
+                worker.background(move || {
+                    app::BackgroundResult::PreferencesSaved(
+                        current.save(&preferences::Preferences::path()),
+                    )
+                });
+                return;
+            }
+            persist_preferences(state)
+        }
         Effect::Logout => {
+            if worker.defer {
+                // The session forgets the key at once; only the credential
+                // store deletion waits on the worker.
+                auth.forget_local();
+                state.auth_generation += 1;
+                let generation = state.auth_generation;
+                let latest = worker.credential_generation.clone();
+                latest.store(generation, std::sync::atomic::Ordering::SeqCst);
+                let store_factory = worker.credential_store.clone();
+                worker.background(move || {
+                    use std::sync::atomic::Ordering;
+                    let result = if latest.load(Ordering::SeqCst) == generation {
+                        store_factory().delete()
+                    } else {
+                        Ok(())
+                    };
+                    app::BackgroundResult::CredentialDeleted { generation, result }
+                });
+                state.connection = connection_from(auth);
+                return;
+            }
             if let Err(error) = auth.logout() {
                 state.notify(app::NoticeKind::Error, format!("logout error: {error}"));
             } else {
@@ -1276,6 +1419,42 @@ fn apply(
     // Checkpoints are conversation history: nothing is persisted when the
     // owner switched history off mid-session.
     worker.checkpoints_enabled = state.history_mode == HistoryMode::Local;
+    // A credential answer from a worker updates the auth state. A stale
+    // generation (a newer decision exists) is dropped, never applied.
+    if let AppEvent::Background(result) = &event {
+        match &**result {
+            app::BackgroundResult::CredentialSaved { generation, result }
+                if *generation == state.auth_generation =>
+            {
+                match result {
+                    Ok(()) => {
+                        state.auth_notice =
+                            Some(format!("Credential saved via {}.", auth.store_label()))
+                    }
+                    Err(_) => state.notify(
+                        app::NoticeKind::Warning,
+                        "The OS credential store could not save the key; it is kept for this session only.",
+                    ),
+                }
+                state.connection = connection_from(auth);
+            }
+            app::BackgroundResult::CredentialDeleted { generation, result }
+                if *generation == state.auth_generation =>
+            {
+                match result {
+                    Ok(()) => state.notify(
+                        app::NoticeKind::Info,
+                        "local credential forgotten; no remote revocation attempted",
+                    ),
+                    Err(error) => {
+                        state.notify(app::NoticeKind::Error, format!("logout error: {error}"))
+                    }
+                }
+                state.connection = connection_from(auth);
+            }
+            _ => {}
+        }
+    }
     // A real provider outcome is what verifies or rejects a credential; the
     // header must never keep saying "unverified" after a successful reply.
     if let AppEvent::ChatFinished { outcome, .. } = &event {
@@ -1434,6 +1613,8 @@ pub fn run(theme: Theme, options: LaunchOptions) -> io::Result<()> {
     let (ui_sender, mut ui_receiver) = async_mpsc::channel::<AppEvent>(EVENT_QUEUE);
     let transport = AsyncSubqTransport::new(TimeoutPolicy::defaults());
     let mut worker = Worker::new(transport, ui_sender);
+    // Slow OS and disk operations run on workers in the real interface.
+    worker.defer = true;
     let started = Instant::now();
     let mut clipboard = crate::tui::clipboard::SystemClipboard::new();
 
@@ -2434,6 +2615,278 @@ mod tests {
         assert_eq!(pipeline.state.chat_phase, app::ChatPhase::Idle);
         assert!(pipeline.state.transcript.is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Pump the UI queue until an event satisfies `done`, applying every event
+    /// through the production pipeline. Bounded so a hung worker fails.
+    fn pump_until(pipeline: &mut Pipeline, mut done: impl FnMut(&AppEvent) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            let mut events = Vec::new();
+            while let Ok(event) = pipeline._receiver.try_recv() {
+                events.push(event);
+            }
+            for event in events {
+                let finished = done(&event);
+                pipeline.feed(event);
+                if finished {
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// A credential store shared between the test and the worker thread.
+    #[derive(Clone, Default)]
+    struct SharedStore(std::sync::Arc<std::sync::Mutex<FakeStore>>);
+
+    impl crate::auth::CredentialStore for SharedStore {
+        fn get(&self) -> Result<Option<Secret>, String> {
+            crate::auth::CredentialStore::get(&*self.0.lock().expect("not poisoned"))
+        }
+
+        fn set(&mut self, secret: &Secret) -> Result<(), String> {
+            crate::auth::CredentialStore::set(&mut *self.0.lock().expect("not poisoned"), secret)
+        }
+
+        fn delete(&mut self) -> Result<(), String> {
+            crate::auth::CredentialStore::delete(&mut *self.0.lock().expect("not poisoned"))
+        }
+
+        fn is_persistent(&self) -> bool {
+            true
+        }
+
+        fn label(&self) -> &'static str {
+            "shared fake store"
+        }
+    }
+
+    #[test]
+    fn a_slow_delete_runs_in_the_background_and_applies_its_answer() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "recall-worker-delete-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.db");
+        let mut pipeline = Pipeline::new(Some(path.clone()));
+        pipeline.state.history_db_path = Some(path);
+        pipeline.worker.defer = true;
+        let session = pipeline
+            .store
+            .create_session("p-pipeline", "myapp", "Doomed", "m")
+            .unwrap();
+        refresh_sessions(&mut pipeline.state, &pipeline.store, "");
+        assert!(pipeline.state.sessions.iter().any(|s| s.id == session.id));
+
+        execute(
+            Effect::DeleteSession {
+                id: session.id.clone(),
+            },
+            &mut pipeline.state,
+            &mut pipeline.auth,
+            &mut pipeline.worker,
+            &mut pipeline.clipboard,
+            &mut pipeline.store,
+        );
+        // Dispatched, not done: the interface is free while the vacuum runs.
+        assert!(pipeline.state.pending_deletes.contains(&session.id));
+        assert!(pipeline.state.sessions.iter().any(|s| s.id == session.id));
+        assert!(pipeline
+            .state
+            .notice_text()
+            .unwrap_or("")
+            .contains("Deleting"));
+
+        let answered = pump_until(&mut pipeline, |event| {
+            matches!(event, AppEvent::Background(result)
+                if matches!(**result, app::BackgroundResult::SessionDeleted { .. }))
+        });
+        assert!(
+            answered,
+            "the background delete answered within the deadline"
+        );
+        assert!(pipeline.state.pending_deletes.is_empty());
+        assert!(!pipeline.state.sessions.iter().any(|s| s.id == session.id));
+        assert!(pipeline
+            .store
+            .get_session("p-pipeline", &session.id)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            pipeline.state.notice_text().unwrap_or(""),
+            "Conversation deleted."
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_failed_background_delete_is_reported_and_keeps_the_conversation() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "recall-worker-delete-fail-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let garbage = dir.join("history.db");
+        std::fs::write(&garbage, b"this is not a database").unwrap();
+
+        let mut pipeline = Pipeline::new(None);
+        pipeline.state.history_db_path = Some(garbage);
+        pipeline.worker.defer = true;
+        let session = pipeline
+            .store
+            .create_session("p-pipeline", "myapp", "Kept", "m")
+            .unwrap();
+        refresh_sessions(&mut pipeline.state, &pipeline.store, "");
+        execute(
+            Effect::DeleteSession {
+                id: session.id.clone(),
+            },
+            &mut pipeline.state,
+            &mut pipeline.auth,
+            &mut pipeline.worker,
+            &mut pipeline.clipboard,
+            &mut pipeline.store,
+        );
+        let answered = pump_until(&mut pipeline, |event| {
+            matches!(event, AppEvent::Background(result)
+                if matches!(**result, app::BackgroundResult::SessionDeleted { .. }))
+        });
+        assert!(answered);
+        // A failed write is never shown as a successful save.
+        assert!(pipeline.state.sessions.iter().any(|s| s.id == session.id));
+        let notice = pipeline.state.notice_text().unwrap_or("").to_string();
+        assert!(notice.contains("not deleted"), "{notice}");
+        assert!(!notice.contains("Conversation deleted."), "{notice}");
+        assert!(pipeline.state.pending_deletes.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_delete_answer_from_another_workspace_is_dropped() {
+        let mut pipeline = Pipeline::new(None);
+        let before = pipeline.state.sessions.len();
+        pipeline.feed(AppEvent::Background(Box::new(
+            app::BackgroundResult::SessionDeleted {
+                project_id: String::from("some-other-project"),
+                id: String::from("s-elsewhere"),
+                result: Ok(()),
+            },
+        )));
+        assert_eq!(pipeline.state.sessions.len(), before, "no refresh applied");
+        assert!(!pipeline
+            .state
+            .notice_text()
+            .unwrap_or("")
+            .contains("deleted"));
+    }
+
+    #[test]
+    fn a_deferred_clipboard_answer_applies_through_the_same_path() {
+        let mut pipeline = Pipeline::new(None);
+        pipeline.feed(AppEvent::Background(Box::new(
+            app::BackgroundResult::ClipboardRead(Ok(String::from("pasted text"))),
+        )));
+        assert_eq!(pipeline.state.composer.text(), "pasted text");
+        pipeline.feed(AppEvent::Background(Box::new(
+            app::BackgroundResult::ClipboardRead(Err(String::from("clipboard unavailable"))),
+        )));
+        assert!(pipeline
+            .state
+            .notice_text()
+            .unwrap_or("")
+            .contains("unavailable"));
+        pipeline.feed(AppEvent::Background(Box::new(
+            app::BackgroundResult::ClipboardWrite {
+                label: String::from("code block 1 (rust)"),
+                shown: 12,
+                result: Err(String::from("clipboard busy")),
+            },
+        )));
+        assert!(pipeline
+            .state
+            .notice_text()
+            .unwrap_or("")
+            .contains("clipboard busy"));
+    }
+
+    #[test]
+    fn a_deferred_credential_save_uses_the_injected_store_and_adopts_at_once() {
+        let mut pipeline = Pipeline::new(None);
+        pipeline.worker.defer = true;
+        let shared = SharedStore::default();
+        let written = shared.clone();
+        pipeline.worker.credential_store = std::sync::Arc::new(move || Box::new(written.clone()));
+        execute(
+            Effect::Connect {
+                key: Secret::new("test-key"),
+                save: true,
+            },
+            &mut pipeline.state,
+            &mut pipeline.auth,
+            &mut pipeline.worker,
+            &mut pipeline.clipboard,
+            &mut pipeline.store,
+        );
+        assert_eq!(
+            pipeline.auth.key(),
+            Some("test-key"),
+            "the session adopts the key without waiting for the OS"
+        );
+        let answered = pump_until(&mut pipeline, |event| {
+            matches!(event, AppEvent::Background(result)
+                if matches!(**result, app::BackgroundResult::CredentialSaved { .. }))
+        });
+        assert!(answered);
+        assert_eq!(
+            shared
+                .0
+                .lock()
+                .unwrap()
+                .secret
+                .as_ref()
+                .map(|secret| secret.expose().to_string()),
+            Some(String::from("test-key"))
+        );
+    }
+
+    #[test]
+    fn a_stale_credential_answer_is_dropped() {
+        let mut pipeline = Pipeline::new(None);
+        pipeline.state.auth_generation = 2;
+        pipeline.feed(AppEvent::Background(Box::new(
+            app::BackgroundResult::CredentialSaved {
+                generation: 1,
+                result: Err(String::from("locked")),
+            },
+        )));
+        assert!(!pipeline
+            .state
+            .notice_text()
+            .unwrap_or("")
+            .contains("could not save"));
+        pipeline.feed(AppEvent::Background(Box::new(
+            app::BackgroundResult::CredentialSaved {
+                generation: 2,
+                result: Err(String::from("locked")),
+            },
+        )));
+        assert!(pipeline
+            .state
+            .notice_text()
+            .unwrap_or("")
+            .contains("could not save"));
     }
 
     #[test]
