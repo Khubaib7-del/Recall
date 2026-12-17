@@ -35,3 +35,4 @@ not rewritten later: a superseding decision gets a new number.
 | [0027](0027-budget-aware-completion-and-truthful-clocks.md) | Budget-aware completion, evidence reuse and truthful clocks | Accepted |
 | [0028](0028-sensitive-data-policy.md) | One sensitive-data policy for outgoing and persisted text | Accepted |
 | [0029](0029-session-storage-lifecycle-and-cli-truthfulness.md) | Session storage lifecycle, record replay and truthful CLI arguments | Accepted |
+| [0030](0030-incremental-rendering-and-background-operations.md) | Incremental transcript rendering and background terminal operations | Accepted |

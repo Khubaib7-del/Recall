@@ -206,7 +206,14 @@ mod tests {
     #[test]
     fn renders_at_every_supported_size() {
         let state = state();
-        for (width, height) in [(61, 19), (80, 24), (100, 30), (140, 40)] {
+        for (width, height) in [
+            (61, 19),
+            (80, 24),
+            (100, 30),
+            (120, 35),
+            (140, 40),
+            (180, 50),
+        ] {
             let text = screen(&state, width, height);
             assert!(text.contains("src/"), "{width}x{height}");
             assert!(text.contains("Open this folder"), "{width}x{height}");

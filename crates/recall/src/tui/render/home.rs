@@ -299,7 +299,14 @@ mod tests {
     #[test]
     fn every_action_and_the_folder_are_visible_at_every_size() {
         let state = AppState::new(true, 100, 30);
-        for (width, height) in [(61, 19), (80, 24), (100, 30), (140, 40)] {
+        for (width, height) in [
+            (61, 19),
+            (80, 24),
+            (100, 30),
+            (120, 35),
+            (140, 40),
+            (180, 50),
+        ] {
             let text = screen(&state, width, height);
             for (index, option) in HOME_OPTIONS.iter().enumerate() {
                 let label = crate::tui::app::home_action_label(&state, index);

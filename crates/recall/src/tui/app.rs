@@ -251,6 +251,39 @@ pub enum AppEvent {
     },
     /// One checkpoint after inspection or reconciliation.
     RecoveryUpdated(Box<crate::checkpoint::RecoveryInspection>),
+    /// A slow operation finished on a worker thread.
+    Background(Box<BackgroundResult>),
+}
+
+/// A slow operation that ran off the interface thread. The UI thread never
+/// waits for the OS clipboard, the credential store or a database vacuum; it
+/// applies the answer when it arrives and shows the truthful outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundResult {
+    ClipboardRead(Result<String, String>),
+    ClipboardWrite {
+        label: String,
+        shown: usize,
+        result: Result<(), String>,
+    },
+    /// A background credential write finished. `generation` drops a late
+    /// answer after a newer credential decision.
+    CredentialSaved {
+        generation: u64,
+        result: Result<(), String>,
+    },
+    CredentialDeleted {
+        generation: u64,
+        result: Result<(), String>,
+    },
+    /// A stored conversation was deleted, including its disk cleanup.
+    /// `project_id` pins the workspace it belongs to.
+    SessionDeleted {
+        project_id: String,
+        id: String,
+        result: Result<(), String>,
+    },
+    PreferencesSaved(Result<(), String>),
 }
 
 /// The consent prompt shown while a run waits for provider authorization.
@@ -915,7 +948,7 @@ impl ChatPhase {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChatRole {
     User,
     Assistant,
@@ -943,6 +976,18 @@ pub struct TranscriptEntry {
     /// persistence only ever touch entries they own; `None` is user input or
     /// restored history.
     pub request_id: Option<u64>,
+    /// Stable identity for the render cache, unique for the process lifetime.
+    /// Entries are never reordered into a different identity: the cache can
+    /// key on it without hashing the message content every frame. The text of
+    /// an entry only grows (streaming) or is replaced by a longer final text,
+    /// so the cached key also includes the text length.
+    pub id: u64,
+}
+
+fn next_transcript_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl TranscriptEntry {
@@ -952,6 +997,7 @@ impl TranscriptEntry {
             text: text.to_string(),
             cancelled: false,
             request_id: None,
+            id: next_transcript_id(),
         }
     }
 
@@ -1535,6 +1581,12 @@ pub struct AppState {
     /// Incremented whenever the conversation identity changes (session
     /// switch, /new, /clear). The render cache resets on a change.
     pub conversation_generation: u64,
+    /// Latest background credential decision. A slower earlier write is
+    /// skipped and its answer dropped, so it can never overwrite a newer key.
+    pub auth_generation: u64,
+    /// Conversations whose deletion is running in the background; a second
+    /// delete of the same id is refused until the first answers.
+    pub pending_deletes: Vec<String>,
 
     // ---- Preferences overlay ----
     pub preferences_open: bool,
@@ -1958,6 +2010,8 @@ impl AppState {
             active_session: None,
             parked_draft: None,
             conversation_generation: 0,
+            auth_generation: 0,
+            pending_deletes: Vec::new(),
             preferences_open: false,
             preferences_selected: 0,
             preferences_hover: None,
@@ -2671,8 +2725,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             Vec::new()
         }
         AppEvent::SessionsLoaded(sessions) => {
-            state.sessions = sessions;
-            normalize_sidebar(state);
+            replace_sessions(state, sessions);
             Vec::new()
         }
         AppEvent::RecoveriesLoaded { entries, error } => {
@@ -2801,6 +2854,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             }
             Vec::new()
         }
+        AppEvent::Background(result) => background_result(state, *result),
         AppEvent::Key(key) => match state.screen {
             Screen::Chat => chat_key(state, key),
             Screen::Launch => {
@@ -3280,7 +3334,41 @@ fn activate_picker_entry(state: &mut AppState) -> Vec<Effect> {
     }
 }
 
+/// Lexically normalize a path: resolve `.` and `..` without touching the disk.
+fn normalize_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn navigate_picker(state: &mut AppState, path: std::path::PathBuf) -> Vec<Effect> {
+    // A relative entry is relative to the folder being browsed, not to the
+    // process directory; `.`/`..` are resolved lexically. A bare Windows
+    // drive ("D:") means the drive root, which is what the owner means.
+    let base = state
+        .picker
+        .as_ref()
+        .map(|picker| picker.current.clone())
+        .unwrap_or_default();
+    let joined = if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    };
+    #[cfg(windows)]
+    let joined = drive_root(joined);
+    let path = normalize_path(&joined);
     let request_id = next_identity(state);
     let Some(picker) = &mut state.picker else {
         return Vec::new();
@@ -3293,6 +3381,22 @@ fn navigate_picker(state: &mut AppState, path: std::path::PathBuf) -> Vec<Effect
     picker.selected = 0;
     picker.scroll = 0;
     vec![Effect::ListDirectory { request_id, path }]
+}
+
+/// A bare drive ("D:") is drive-relative; navigating there shows the root.
+#[cfg(windows)]
+fn drive_root(mut path: std::path::PathBuf) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut components = path.components();
+    let bare_drive = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Prefix(prefix)), None)
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    );
+    if bare_drive {
+        path.push(String::from(std::path::MAIN_SEPARATOR));
+    }
+    path
 }
 
 fn directory_listed(
@@ -4022,6 +4126,28 @@ pub fn normalize_sidebar(state: &mut AppState) {
     keep_sidebar_selection_visible(state);
 }
 
+/// Replace the sidebar list while keeping the highlighted conversation the
+/// same one. Selection is an identity, not a row number: a refresh that
+/// reorders or inserts conversations must never redirect what the next
+/// Enter would open.
+pub fn replace_sessions(state: &mut AppState, sessions: Vec<crate::session_store::StoredSession>) {
+    let selected_id = state
+        .filtered_sessions()
+        .get(state.sidebar_selected)
+        .map(|session| session.id.clone());
+    state.sessions = sessions;
+    if let Some(id) = selected_id {
+        if let Some(index) = state
+            .filtered_sessions()
+            .iter()
+            .position(|session| session.id == id)
+        {
+            state.sidebar_selected = index;
+        }
+    }
+    normalize_sidebar(state);
+}
+
 /// Start a new conversation from the sidebar; the sidebar stays open so the
 /// temporary entry is visible.
 fn new_chat_from_sidebar(state: &mut AppState) -> Vec<Effect> {
@@ -4302,6 +4428,89 @@ fn restore_viewport(state: &mut AppState) {
         }
     }
     state.max_scroll = 0;
+}
+
+/// Apply one finished background operation. The same path serves the
+/// synchronous test scheduler, so a deferred result cannot behave differently
+/// from an inline one.
+fn background_result(state: &mut AppState, result: BackgroundResult) -> Vec<Effect> {
+    match result {
+        BackgroundResult::ClipboardRead(read) => {
+            match read {
+                Ok(text) if !text.is_empty() => {
+                    state.composer.insert(&text);
+                    state.suggestions_dismissed = false;
+                }
+                Ok(_) => state.notify(NoticeKind::Warning, "Clipboard is empty."),
+                Err(error) => state.notify(NoticeKind::Error, error),
+            }
+            Vec::new()
+        }
+        BackgroundResult::ClipboardWrite {
+            label,
+            shown,
+            result,
+        } => {
+            match result {
+                Ok(()) => state.notify(
+                    NoticeKind::Success,
+                    format!("Copied {label} ({shown} characters)."),
+                ),
+                Err(error) => state.notify(NoticeKind::Error, error),
+            }
+            Vec::new()
+        }
+        BackgroundResult::PreferencesSaved(result) => {
+            if let Err(error) = result {
+                let note = format!("preference not saved: {error}");
+                match &mut state.notice {
+                    Some(notice) => {
+                        notice.text.push_str(" (");
+                        notice.text.push_str(&note);
+                        notice.text.push(')');
+                    }
+                    None => state.notify(NoticeKind::Warning, note),
+                }
+            }
+            Vec::new()
+        }
+        BackgroundResult::SessionDeleted {
+            project_id,
+            id,
+            result,
+        } => {
+            state.pending_deletes.retain(|pending| pending != &id);
+            // A newer workspace owns the screen: a late answer from the old
+            // one is dropped, never applied to the conversation now shown.
+            if state.project_id != project_id {
+                return Vec::new();
+            }
+            match result {
+                Ok(()) => {
+                    if state.active_session.as_ref().map(|s| s.id.as_str()) == Some(id.as_str()) {
+                        start_new_conversation(state);
+                    }
+                    state.notify(NoticeKind::Success, "Conversation deleted.");
+                    vec![Effect::RefreshSessions {
+                        query: state.sidebar_search.trimmed().to_string(),
+                    }]
+                }
+                Err(error) => {
+                    state.notify(
+                        NoticeKind::Error,
+                        format!(
+                            "history error: {error}. The conversation was not deleted and is still listed."
+                        ),
+                    );
+                    Vec::new()
+                }
+            }
+        }
+        // Credential outcomes are applied with the auth state by the caller.
+        BackgroundResult::CredentialSaved { .. } | BackgroundResult::CredentialDeleted { .. } => {
+            Vec::new()
+        }
+    }
 }
 
 /// The one transition for starting a new conversation, shared by `/new`, the
@@ -7974,6 +8183,26 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_keeps_the_selected_conversation_by_identity() {
+        let mut app = chat_state();
+        app.sidebar_open = true;
+        app.sessions = vec![stored(0, 2), stored(1, 1)];
+        app.sidebar_selected = 1;
+        assert_eq!(app.filtered_sessions()[1].id, "s1");
+        // A new conversation bumps the order: row 1 is now s0.
+        replace_sessions(&mut app, vec![stored(2, 3), stored(0, 2), stored(1, 1)]);
+        assert_eq!(
+            app.filtered_sessions()[app.sidebar_selected].id,
+            "s1",
+            "the highlight follows the conversation, not the row number"
+        );
+        // If the selected conversation disappears, the selection clamps.
+        replace_sessions(&mut app, vec![stored(2, 3)]);
+        assert_eq!(app.sidebar_selected, 0);
+        assert_eq!(app.filtered_sessions()[0].id, "s2");
+    }
+
+    #[test]
     fn a_transcript_carried_into_local_mode_is_not_saved_until_explicitly_saved() {
         let mut app = chat_state();
         app.history_mode = crate::session_store::HistoryMode::Local;
@@ -10389,6 +10618,50 @@ mod tests {
         assert!(!effects.is_empty());
         assert_eq!(app.screen, Screen::Chat);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn picker_paths_are_normalized_and_relative_entries_resolve_against_the_browsed_folder() {
+        use std::path::Path;
+        assert_eq!(
+            normalize_path(Path::new("a/./b/../c")),
+            std::path::PathBuf::from("a/c")
+        );
+        assert_eq!(
+            normalize_path(Path::new("..")),
+            std::path::PathBuf::from("..")
+        );
+        let dir = temp_project("picker-paths");
+        std::fs::create_dir_all(dir.join("nested").join("inner")).unwrap();
+        let mut app = chat_state();
+        open_picker(&mut app);
+        navigate_picker(&mut app, dir.join("nested"));
+        // A relative entry is relative to the folder on screen, not the
+        // process directory, and `.`/`..` are resolved lexically.
+        navigate_picker(&mut app, std::path::PathBuf::from("inner"));
+        assert_eq!(
+            app.picker.as_ref().unwrap().current,
+            normalize_path(&dir.join("nested").join("inner"))
+        );
+        navigate_picker(&mut app, std::path::PathBuf::from("../../."));
+        assert_eq!(
+            app.picker.as_ref().unwrap().current,
+            normalize_path(&dir),
+            "parent traversal stays lexical and bounded"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_bare_windows_drive_navigates_to_its_root() {
+        let mut app = chat_state();
+        open_picker(&mut app);
+        navigate_picker(&mut app, std::path::PathBuf::from("D:"));
+        assert_eq!(
+            app.picker.as_ref().unwrap().current,
+            std::path::PathBuf::from("D:\\")
+        );
     }
 
     #[test]

@@ -304,11 +304,17 @@ impl AuthState {
         Ok(())
     }
 
-    /// Forget local credentials. Remote revocation is not claimed.
-    pub fn logout(&mut self) -> Result<(), String> {
+    /// Forget the in-memory credential only. The saved copy is left to a
+    /// caller that removes it elsewhere (a background worker).
+    pub fn forget_local(&mut self) {
         self.session = None;
         self.env = None;
         self.status = CredentialStatus::Absent;
+    }
+
+    /// Forget local credentials. Remote revocation is not claimed.
+    pub fn logout(&mut self) -> Result<(), String> {
+        self.forget_local();
         self.store.delete()
     }
 

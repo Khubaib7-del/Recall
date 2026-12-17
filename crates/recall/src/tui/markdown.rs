@@ -40,6 +40,9 @@ pub struct CodeBlock {
 pub struct RenderedMarkdown {
     pub lines: Vec<Line<'static>>,
     pub code_blocks: Vec<CodeBlock>,
+    /// Line index of each code block's header row, parallel to `code_blocks`.
+    /// Recorded while rendering so a frame never has to search for it.
+    pub code_header_lines: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -64,6 +67,7 @@ struct Renderer<'a> {
     code_block: Option<(String, String)>,
     table: Option<TableState>,
     code_blocks: Vec<CodeBlock>,
+    code_header_lines: Vec<usize>,
     highlight: bool,
     link_target: Option<String>,
 }
@@ -109,6 +113,7 @@ impl<'a> Renderer<'a> {
             code_block: None,
             table: None,
             code_blocks: Vec::new(),
+            code_header_lines: Vec::new(),
             highlight,
             link_target: None,
         }
@@ -215,23 +220,6 @@ impl<'a> Renderer<'a> {
         if self.lines.last().map(|line| line.spans.is_empty()) != Some(true) {
             self.lines.push(Line::from(""));
         }
-    }
-
-    fn code_line(&mut self, text: &str, style: Style, background: ratatui::style::Color) {
-        let mut spans = vec![Span::styled(
-            format!("{} ", if self.quote_depth > 0 { "│" } else { " " }),
-            Style::default().fg(self.theme.iris).bg(background),
-        )];
-        spans.push(Span::styled(text.to_string(), style.bg(background)));
-        // Pad to the full reading width so the block is one rectangle.
-        let used = text.chars().count() + 1;
-        if used < self.width {
-            spans.push(Span::styled(
-                " ".repeat(self.width - used),
-                Style::default().bg(background),
-            ));
-        }
-        self.lines.push(Line::from(spans));
     }
 
     fn render_table(&mut self) {
@@ -487,20 +475,9 @@ impl<'a> Renderer<'a> {
             language: label.clone(),
             source: source.to_string(),
         });
+        self.code_header_lines.push(self.lines.len());
         // Header row: language label on a distinct background.
-        self.lines.push(Line::from(vec![
-            Span::styled(
-                format!(" {label} "),
-                Style::default()
-                    .fg(theme.ink)
-                    .bg(theme.iris)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                " ".repeat(self.width.saturating_sub(label.chars().count() + 2)),
-                Style::default().bg(background),
-            ),
-        ]));
+        self.lines.push(code_header_line(&label, self.width, theme));
         let highlighted = if self.highlight {
             highlight(source, language)
         } else {
@@ -533,16 +510,67 @@ impl<'a> Renderer<'a> {
             }
             None => {
                 for source_line in source.trim_end_matches('\n').split('\n') {
-                    self.code_line(source_line, Style::default().fg(theme.text), background);
+                    self.lines.push(code_source_line(
+                        source_line,
+                        self.width,
+                        self.quote_depth > 0,
+                        theme,
+                    ));
                 }
             }
         }
-        self.lines.push(Line::from(Span::styled(
-            " ".repeat(self.width),
-            Style::default().bg(background),
-        )));
+        self.lines.push(code_padding_line(self.width, theme));
         self.lines.push(Line::from(""));
     }
+}
+
+/// Header row of a fenced code block: the language label on the accent
+/// background. Shared with the incremental streaming renderer so both produce
+/// exactly the same rows.
+pub fn code_header_line(label: &str, width: usize, theme: &Theme) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            format!(" {label} "),
+            Style::default()
+                .fg(theme.ink)
+                .bg(theme.iris)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            " ".repeat(width.saturating_sub(label.chars().count() + 2)),
+            Style::default().bg(theme.code_bg),
+        ),
+    ])
+}
+
+/// One unhighlighted source row of a fenced code block, padded to the full
+/// reading width so the block stays one rectangle.
+pub fn code_source_line(text: &str, width: usize, quoted: bool, theme: &Theme) -> Line<'static> {
+    let background = theme.code_bg;
+    let mut spans = vec![Span::styled(
+        format!("{} ", if quoted { "│" } else { " " }),
+        Style::default().fg(theme.iris).bg(background),
+    )];
+    spans.push(Span::styled(
+        text.to_string(),
+        Style::default().fg(theme.text).bg(background),
+    ));
+    let used = text.chars().count() + 1;
+    if used < width {
+        spans.push(Span::styled(
+            " ".repeat(width - used),
+            Style::default().bg(background),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// Closing padding row of a fenced code block.
+pub fn code_padding_line(width: usize, theme: &Theme) -> Line<'static> {
+    Line::from(Span::styled(
+        " ".repeat(width),
+        Style::default().bg(theme.code_bg),
+    ))
 }
 
 /// Split into words while keeping trailing spaces, so joins are lossless.
@@ -655,6 +683,7 @@ pub fn render(text: &str, width: usize, theme: &Theme, complete: bool) -> Render
     RenderedMarkdown {
         lines: renderer.lines,
         code_blocks: renderer.code_blocks,
+        code_header_lines: renderer.code_header_lines,
     }
 }
 
