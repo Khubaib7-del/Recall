@@ -18,29 +18,332 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// Cache identity for one rendered message. Content, width, theme and
-/// completion state all change the output, so all of them are part of the key:
-/// two different messages of equal length can never share an entry.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct MarkdownKey {
-    content: String,
+/// Stable identity of one entry's rendered form. Entries are append-only in a
+/// conversation: text only grows while streaming, or is replaced by the final,
+/// longer text, and `complete` flips once at the end. Width and theme are part
+/// of the key, so a resize or a palette change never serves a render from
+/// another geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RenderKey {
+    id: u64,
+    role: ChatRole,
+    text_len: usize,
     width: u16,
     theme: u64,
     complete: bool,
 }
 
-/// Bounded cache of rendered Markdown, plus the last frame's measurements.
+/// One entry's rendered form.
+#[derive(Debug)]
+struct Rendered {
+    lines: Vec<Line<'static>>,
+    /// (line index in `lines`, block) for each fenced code block, recorded
+    /// while rendering so a frame never searches for the header row.
+    code_headers: Vec<(usize, crate::tui::markdown::CodeBlock)>,
+}
+
+#[derive(Debug)]
+struct Cached {
+    rendered: std::rc::Rc<Rendered>,
+    lines: usize,
+}
+
+/// Bounded cache of rendered entries plus the last frame's measurements.
+///
+/// Completed entries are keyed by entry identity and text length - never by
+/// re-hashing the message each frame - and only the entries that intersect the
+/// viewport are materialized. Heights survive line eviction, so scrolling a
+/// long conversation stays O(viewport) instead of O(transcript).
 #[derive(Debug, Default)]
 pub struct TranscriptCache {
     viewport: Option<(usize, usize)>,
-    markdown: std::collections::HashMap<MarkdownKey, crate::tui::markdown::RenderedMarkdown>,
-    order: std::collections::VecDeque<MarkdownKey>,
+    entries: std::collections::HashMap<RenderKey, Cached>,
+    order: std::collections::VecDeque<RenderKey>,
+    /// Measured height per key, kept after the lines themselves are evicted.
+    heights: std::collections::HashMap<RenderKey, usize>,
+    cached_lines: usize,
+    /// The one entry still being streamed: rendered incrementally.
+    tail: Option<StreamingTail>,
+    /// Whole-entry renders performed. Diagnostics and regression tests: a
+    /// completed message must never increase it twice.
+    pub full_renders: usize,
+    /// Bytes re-rendered in the streaming remainder. Diagnostics: it must stay
+    /// proportional to the new text, not to the message length.
+    pub tail_render_bytes: usize,
     /// Code blocks of the last frame with their screen rows, for copy clicks.
     pub code_blocks: Vec<(Rect, crate::tui::markdown::CodeBlock)>,
 }
 
 /// Upper bound on cached renders, so a long session cannot grow forever.
 pub const MAX_CACHED_RENDERS: usize = 256;
+
+/// Upper bound on cached rendered lines across all entries.
+pub const MAX_CACHED_LINES: usize = 200_000;
+
+/// The streaming tail: a stable rendered prefix plus the block still arriving.
+///
+/// The split only happens at a top-level block end confirmed by the same
+/// parser used for rendering, and only when a blank line already separates it
+/// from the rest. Constructs that span chunks therefore stay inside the
+/// unstable remainder and are re-rendered whole until they close, so an
+/// incomplete table, list or fence is never frozen half-rendered. An open
+/// fenced code block is streamed line by line, because unhighlighted code rows
+/// are independent of each other.
+#[derive(Debug)]
+struct StreamingTail {
+    key: RenderKey,
+    /// Sanitized text received so far (a prefix of the entry's sanitized text).
+    clean: String,
+    /// Bytes of the entry's original text already sanitized into `clean`.
+    clean_source: usize,
+    /// Rendered lines; `lines[..stable]` never changes again.
+    lines: Vec<Line<'static>>,
+    stable: usize,
+    /// Bytes of `clean` covered by the stable prefix.
+    consumed: usize,
+    fence: Option<OpenFence>,
+    /// A link reference definition exists: it can change earlier rendering,
+    /// so no prefix may be frozen for this message.
+    ref_def: bool,
+    /// Bytes of `clean` already scanned for a reference definition.
+    scanned: usize,
+    code_headers: Vec<(usize, crate::tui::markdown::CodeBlock)>,
+    /// Text length of the last incremental update, so an unchanged frame
+    /// costs nothing.
+    current: usize,
+}
+
+/// A top-level fenced code block streamed line by line.
+#[derive(Debug)]
+struct OpenFence {
+    marker: char,
+    len: usize,
+    language: String,
+    source: String,
+    /// Line index of the header row in `StreamingTail::lines`.
+    header: usize,
+}
+
+impl StreamingTail {
+    fn new(key: RenderKey) -> Self {
+        Self {
+            key,
+            clean: String::new(),
+            clean_source: 0,
+            lines: Vec::new(),
+            stable: 0,
+            consumed: 0,
+            fence: None,
+            ref_def: false,
+            scanned: 0,
+            code_headers: Vec::new(),
+            current: 0,
+        }
+    }
+
+    /// Number of display rows: trailing blank lines are not shown, exactly as
+    /// the whole-document render trims them.
+    fn display_len(&self) -> usize {
+        let mut len = self.lines.len();
+        while len > 0 && self.lines[len - 1].spans.is_empty() {
+            len -= 1;
+        }
+        len
+    }
+
+    /// Forget the frozen prefix; the next render starts from the beginning.
+    fn reset_prefix(&mut self) {
+        self.lines.clear();
+        self.stable = 0;
+        self.consumed = 0;
+        self.fence = None;
+        self.code_headers.clear();
+    }
+
+    /// Append one rendered block chunk. A blank line already ending the
+    /// previous chunk absorbs the next chunk's leading blanks, exactly like
+    /// the whole-document renderer's `blank_line`. Returns where the chunk
+    /// landed, for code-header bookkeeping.
+    fn append_block(&mut self, mut chunk: Vec<Line<'static>>) -> Option<usize> {
+        if chunk.is_empty() {
+            return None;
+        }
+        if self.lines.last().map(|line| line.spans.is_empty()) == Some(true) {
+            let lead = chunk
+                .iter()
+                .take_while(|line| line.spans.is_empty())
+                .count();
+            chunk.drain(..lead);
+            if chunk.is_empty() {
+                return None;
+            }
+        }
+        let base = self.lines.len();
+        self.lines.extend(chunk);
+        Some(base)
+    }
+
+    /// Stream the open fence line by line; complete source rows are final.
+    /// Returns whether the fence closed.
+    fn advance_fence(&mut self, theme: &Theme, width: usize) -> bool {
+        let Some(mut fence) = self.fence.take() else {
+            return false;
+        };
+        while let Some(newline) = self.clean[self.consumed..].find('\n') {
+            let line = self.clean[self.consumed..self.consumed + newline].to_string();
+            if is_closing_fence(&line, fence.marker, fence.len) {
+                self.consumed += newline + 1;
+                self.lines
+                    .push(crate::tui::markdown::code_padding_line(width, theme));
+                self.lines.push(Line::from(""));
+                self.code_headers.push((
+                    fence.header,
+                    crate::tui::markdown::CodeBlock {
+                        language: fence.language.clone(),
+                        source: fence.source.clone(),
+                    },
+                ));
+                self.stable = self.lines.len();
+                return true;
+            }
+            fence.source.push_str(&line);
+            fence.source.push('\n');
+            self.lines.push(crate::tui::markdown::code_source_line(
+                &line, width, false, theme,
+            ));
+            self.consumed += newline + 1;
+            self.stable = self.lines.len();
+        }
+        self.fence = Some(fence);
+        false
+    }
+
+    /// Freeze everything up to the last confirmed top-level block end.
+    fn advance_boundary(&mut self, theme: &Theme, width: usize) {
+        let Some(boundary) = top_level_block_end(&self.clean[self.consumed..])
+            .map(|end| self.consumed + end)
+            .filter(|end| *end > self.consumed)
+        else {
+            return;
+        };
+        let chunk =
+            crate::tui::markdown::render(&self.clean[self.consumed..boundary], width, theme, false);
+        if let Some(base) = self.append_block(chunk.lines) {
+            for (block, index) in chunk.code_blocks.into_iter().zip(chunk.code_header_lines) {
+                self.code_headers.push((base + index, block));
+            }
+        }
+        self.consumed = boundary;
+        self.stable = self.lines.len();
+    }
+
+    /// If the remainder starts with a fenced code block, stream it by line.
+    fn try_open_fence(&mut self, theme: &Theme, width: usize) -> bool {
+        let mut start = self.consumed;
+        loop {
+            let Some(newline) = self.clean[start..].find('\n') else {
+                return false;
+            };
+            let line = &self.clean[start..start + newline];
+            if line.trim().is_empty() {
+                start += newline + 1;
+                continue;
+            }
+            let Some((marker, len, info)) = fence_opener(line) else {
+                return false;
+            };
+            let language = match info.split_whitespace().next().unwrap_or("") {
+                "" => String::from("code"),
+                language => language.to_string(),
+            };
+            self.lines.push(crate::tui::markdown::code_header_line(
+                &language, width, theme,
+            ));
+            let header = self.lines.len() - 1;
+            self.consumed = start + newline + 1;
+            self.stable = self.lines.len();
+            self.fence = Some(OpenFence {
+                marker,
+                len,
+                language,
+                source: String::new(),
+                header,
+            });
+            return true;
+        }
+    }
+}
+
+/// Byte offset of the last top-level block end in `text`, when a blank line
+/// already separates it from the rest. `None` while the last block is still
+/// open - an incomplete paragraph, list, table or fence has no end event yet.
+fn top_level_block_end(text: &str) -> Option<usize> {
+    use pulldown_cmark::{Options, Parser};
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+    let mut depth = 0usize;
+    let mut last = None;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        match event {
+            pulldown_cmark::Event::Start(_) => depth += 1,
+            pulldown_cmark::Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                last = if depth == 0 { Some(range.end) } else { last };
+            }
+            pulldown_cmark::Event::Rule if depth == 0 => {
+                last = Some(range.end);
+            }
+            _ => {}
+        }
+    }
+    // Only a boundary already followed by a blank line is safe: the next block
+    // could otherwise still extend the block that just "ended" (a setext
+    // underline or a table delimiter row continues the previous lines).
+    last.filter(|end| text[*end..].starts_with("\n\n"))
+}
+
+/// Whether a line is a link reference definition (`[label]: target`), which
+/// can change the rendering of links anywhere in the document.
+fn is_reference_definition(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with('[') && line.contains("]:")
+}
+
+/// Opening fence of a fenced code block at top level, with its info string.
+fn fence_opener(line: &str) -> Option<(char, usize, &str)> {
+    let indent = line.len() - line.trim_start().len();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let marker = rest.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let run = rest.chars().take_while(|c| *c == marker).count();
+    if run < 3 {
+        return None;
+    }
+    let info = &rest[run..];
+    // A backtick fence's info string can never contain a backtick.
+    if marker == '`' && info.contains('`') {
+        return None;
+    }
+    Some((marker, run, info))
+}
+
+/// Whether a line closes a fence: same marker, at least as long, nothing but
+/// whitespace after it, and at most three spaces of indentation.
+fn is_closing_fence(line: &str, marker: char, len: usize) -> bool {
+    let trimmed = line.trim_end();
+    let run = trimmed
+        .bytes()
+        .take_while(|byte| *byte == marker as u8)
+        .count();
+    run >= len && trimmed[run..].trim().is_empty()
+}
 
 /// FNV-1a fingerprint of the theme, so a theme change invalidates renders.
 pub fn theme_fingerprint(theme: &Theme) -> u64 {
@@ -52,49 +355,280 @@ pub fn theme_fingerprint(theme: &Theme) -> u64 {
     hash
 }
 
+/// Render one entry to lines. `complete` is false only for the streaming tail,
+/// which the incremental path handles; this is the whole-entry render.
+fn render_entry(entry: &TranscriptEntry, width: usize, theme: &Theme, complete: bool) -> Rendered {
+    match entry.role {
+        ChatRole::User => Rendered {
+            lines: user_message(entry, width, theme),
+            code_headers: Vec::new(),
+        },
+        ChatRole::Assistant => {
+            let rendered = crate::tui::markdown::render(&entry.text, width, theme, complete);
+            let mut lines = vec![Line::from(vec![
+                silk::inline_mark(theme),
+                Span::styled(
+                    " Recall",
+                    Style::default()
+                        .fg(theme.assistant)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ])];
+            lines.extend(rendered.lines);
+            if entry.cancelled {
+                lines.push(Line::from(Span::styled(
+                    " [cancelled]",
+                    Style::default().fg(theme.rose),
+                )));
+            }
+            Rendered {
+                lines,
+                // The model header row is prepended above the Markdown lines.
+                code_headers: rendered
+                    .code_blocks
+                    .into_iter()
+                    .zip(rendered.code_header_lines)
+                    .map(|(block, line)| (line + 1, block))
+                    .collect(),
+            }
+        }
+        ChatRole::Activity => {
+            // Compact operation lines: plain text, no Markdown, no model
+            // identity. Only real execution appears here.
+            let mut lines = Vec::new();
+            for line in entry.text.lines() {
+                let style = if line.contains('✓') {
+                    Style::default().fg(theme.mint)
+                } else if line.contains('✗') || line.trim_start().starts_with("stopped:") {
+                    Style::default().fg(theme.peach)
+                } else if line.trim_start().starts_with('…') {
+                    Style::default().fg(theme.muted)
+                } else {
+                    Style::default().fg(theme.text)
+                };
+                lines.push(Line::from(Span::styled(format!(" {line}"), style)));
+            }
+            if lines.is_empty() {
+                lines.push(Line::from(""));
+            }
+            Rendered {
+                lines,
+                code_headers: Vec::new(),
+            }
+        }
+    }
+}
+
 impl TranscriptCache {
     /// Drop everything. Called when the conversation identity changes
     /// (session switch, /new, /clear), never on ordinary streaming.
     pub fn reset(&mut self) {
-        self.markdown.clear();
+        self.entries.clear();
         self.order.clear();
+        self.heights.clear();
+        self.cached_lines = 0;
+        self.tail = None;
         self.code_blocks.clear();
         self.viewport = None;
     }
 
-    /// Rendered Markdown for an entry, keyed by content fingerprint.
-    /// Completed entries are cached; the streaming tail is always fresh.
-    pub fn markdown(
+    pub fn viewport(&self) -> Option<(usize, usize)> {
+        self.viewport
+    }
+
+    fn key(entry: &TranscriptEntry, width: u16, theme: u64, complete: bool) -> RenderKey {
+        RenderKey {
+            id: entry.id,
+            role: entry.role,
+            text_len: entry.text.len(),
+            width,
+            theme,
+            complete,
+        }
+    }
+
+    /// Height of one entry in rows. Completed entries render at most once per
+    /// identity; afterwards the measured height is served without touching the
+    /// content. The streaming tail is updated incrementally.
+    pub fn height(
         &mut self,
         entry: &TranscriptEntry,
         width: u16,
+        theme_id: u64,
         theme: &Theme,
         complete: bool,
-    ) -> crate::tui::markdown::RenderedMarkdown {
-        let key = MarkdownKey {
-            content: crate::sha256::sha256_hex(entry.text.as_bytes()),
-            width,
-            theme: theme_fingerprint(theme),
-            complete,
-        };
-        if let Some(rendered) = self.markdown.get(&key) {
-            return rendered.clone();
+    ) -> usize {
+        let key = Self::key(entry, width, theme_id, complete);
+        if !complete {
+            return self.update_tail(entry, key, theme);
         }
-        let rendered = crate::tui::markdown::render(&entry.text, width as usize, theme, complete);
-        if complete {
-            if self.order.len() >= MAX_CACHED_RENDERS {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.markdown.remove(&oldest);
-                }
-            }
-            self.order.push_back(key.clone());
-            self.markdown.insert(key, rendered.clone());
+        if let Some(height) = self.heights.get(&key) {
+            return *height;
         }
-        rendered
+        let rendered = std::rc::Rc::new(render_entry(entry, width as usize, theme, complete));
+        self.full_renders += 1;
+        let height = rendered.lines.len();
+        self.heights.insert(key, height);
+        if self.heights.len() > MAX_CACHED_RENDERS * 32 {
+            // The keys only exist to skip re-measuring; a rare full reset is
+            // better than unbounded growth across resizes and sessions.
+            self.heights.clear();
+            self.heights.insert(key, height);
+        }
+        self.insert(key, rendered);
+        height
     }
 
-    pub fn viewport(&self) -> Option<(usize, usize)> {
-        self.viewport
+    /// Materialize the rows of one entry that fall in `window` (a row range
+    /// within the entry) and its code block header rows in the same
+    /// coordinates. Never copies content outside the window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn entry_rows(
+        &mut self,
+        entry: &TranscriptEntry,
+        width: u16,
+        theme_id: u64,
+        theme: &Theme,
+        complete: bool,
+        window: std::ops::Range<usize>,
+        rows: &mut Vec<Line<'static>>,
+        blocks: &mut Vec<(usize, crate::tui::markdown::CodeBlock)>,
+    ) -> usize {
+        if !complete {
+            let height =
+                self.update_tail(entry, Self::key(entry, width, theme_id, complete), theme);
+            let tail = self.tail.as_ref().expect("updated above");
+            for (index, block) in &tail.code_headers {
+                if window.contains(index) {
+                    blocks.push((*index, block.clone()));
+                }
+            }
+            for line in tail.lines.get(window).unwrap_or_default() {
+                rows.push(line.clone());
+            }
+            return height;
+        }
+        let key = Self::key(entry, width, theme_id, complete);
+        if let Some(cached) = self.entries.get(&key) {
+            let rendered = cached.rendered.clone();
+            for (index, block) in &rendered.code_headers {
+                if window.contains(index) {
+                    blocks.push((*index, block.clone()));
+                }
+            }
+            for line in rendered.lines.get(window).unwrap_or_default() {
+                rows.push(line.clone());
+            }
+            return rendered.lines.len();
+        }
+        let rendered = std::rc::Rc::new(render_entry(entry, width as usize, theme, complete));
+        self.full_renders += 1;
+        let height = rendered.lines.len();
+        self.heights.insert(key, height);
+        self.insert(key, rendered.clone());
+        for (index, block) in &rendered.code_headers {
+            if window.contains(index) {
+                blocks.push((*index, block.clone()));
+            }
+        }
+        for line in rendered.lines.get(window).unwrap_or_default() {
+            rows.push(line.clone());
+        }
+        height
+    }
+
+    fn insert(&mut self, key: RenderKey, rendered: std::rc::Rc<Rendered>) {
+        let lines = rendered.lines.len();
+        if let Some(existing) = self.entries.remove(&key) {
+            self.cached_lines = self.cached_lines.saturating_sub(existing.lines);
+        }
+        while !self.order.is_empty()
+            && (self.entries.len() >= MAX_CACHED_RENDERS
+                || self.cached_lines + lines > MAX_CACHED_LINES)
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(cached) = self.entries.remove(&oldest) {
+                self.cached_lines = self.cached_lines.saturating_sub(cached.lines);
+            }
+        }
+        self.cached_lines += lines;
+        self.order.push_back(key);
+        self.entries.insert(key, Cached { rendered, lines });
+    }
+
+    /// Update the incremental render of the streaming entry; returns its
+    /// display height.
+    fn update_tail(&mut self, entry: &TranscriptEntry, key: RenderKey, theme: &Theme) -> usize {
+        let width = key.width as usize;
+        let restart = match &self.tail {
+            Some(tail) => {
+                tail.key.id != key.id
+                    || tail.key.role != key.role
+                    || tail.key.width != key.width
+                    || tail.key.theme != key.theme
+                    || entry.text.len() < tail.clean_source
+            }
+            None => true,
+        };
+        if restart {
+            self.tail = Some(StreamingTail::new(key));
+        }
+        let tail = self.tail.as_mut().expect("just ensured");
+        tail.key.text_len = entry.text.len();
+        if tail.current == entry.text.len() {
+            return tail.display_len();
+        }
+        // Sanitize only the new bytes: sanitizing is per character, so the
+        // concatenation equals sanitizing the whole text.
+        tail.clean.push_str(&crate::tui::markdown::sanitize(
+            &entry.text[tail.clean_source..],
+        ));
+        tail.clean_source = entry.text.len();
+        // Latch reference definitions: they can change earlier rendering.
+        let mut latched = tail.ref_def;
+        while let Some(newline) = tail.clean[tail.scanned..].find('\n') {
+            if is_reference_definition(&tail.clean[tail.scanned..tail.scanned + newline]) {
+                latched = true;
+            }
+            tail.scanned += newline + 1;
+        }
+        if latched && !tail.ref_def {
+            tail.ref_def = true;
+            tail.reset_prefix();
+        }
+        if tail.fence.is_some() {
+            tail.advance_fence(theme, width);
+        }
+        if tail.fence.is_none() {
+            if !tail.ref_def {
+                tail.advance_boundary(theme, width);
+            }
+            if tail.try_open_fence(theme, width) {
+                tail.advance_fence(theme, width);
+            }
+        }
+        // The unstable remainder is always re-rendered whole.
+        tail.lines.truncate(tail.stable);
+        let mut rendered_bytes = 0;
+        if tail.fence.is_none() {
+            let rest_text = &tail.clean[tail.consumed..];
+            rendered_bytes += rest_text.len();
+            let rest = crate::tui::markdown::render(rest_text, width, theme, false);
+            tail.append_block(rest.lines);
+        } else if !tail.clean[tail.consumed..].contains('\n')
+            && !tail.clean[tail.consumed..].is_empty()
+        {
+            let partial = tail.clean[tail.consumed..].to_string();
+            rendered_bytes += partial.len();
+            tail.lines.push(crate::tui::markdown::code_source_line(
+                &partial, width, false, theme,
+            ));
+        }
+        self.tail_render_bytes += rendered_bytes;
+        tail.current = entry.text.len();
+        tail.display_len()
     }
 }
 /// Word-wrap text by display width, preserving explicit newlines and
@@ -274,13 +808,36 @@ fn conversational_label(state: &AppState, base: &str) -> String {
     }
 }
 
-fn format_remaining(ms: u64) -> String {
+pub fn format_remaining(ms: u64) -> String {
     let seconds = ms.div_ceil(1000);
     if seconds >= 60 {
         format!("{}m {:02}s", seconds / 60, seconds % 60)
     } else {
         format!("{seconds}s")
     }
+}
+
+/// Whether an owner prompt is open. An owner prompt suspends active work: the
+/// engine extends the run deadline by exactly the time the owner spends
+/// deciding, so no countdown of the execution allowance may drain meanwhile.
+pub fn awaiting_owner(state: &AppState) -> bool {
+    state.approval.is_some()
+        || state.patch_review.is_some()
+        || state.verification.is_some()
+        || state.isolation.is_some()
+}
+
+/// The engine execution allowance still available, as the latest progress
+/// report said, aged by the quiet time since it arrived. While the owner is
+/// deciding the wait is not charged, so the figure is held.
+pub fn execution_remaining_ms(state: &AppState) -> Option<u64> {
+    let remaining = state.agent_progress.as_ref()?.remaining_ms?;
+    let quiet = if awaiting_owner(state) {
+        0
+    } else {
+        state.elapsed_ms.saturating_sub(state.agent_last_event_ms)
+    };
+    Some(remaining.saturating_sub(quiet))
 }
 
 /// One row of the activity indicator: an animated silk mark, the measured
@@ -375,30 +932,12 @@ pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
     // Optional segments, most valuable first. On a narrow terminal they are
     // dropped from the end of this list before the cancel affordance can be
     // pushed off screen.
-    // An owner prompt suspends active work: the engine extends the run
-    // deadline by exactly the time the owner spends deciding, so the
-    // countdown must not keep draining while it waits for a person.
-    let awaiting_owner = state.approval.is_some()
-        || state.patch_review.is_some()
-        || state.verification.is_some()
-        || state.isolation.is_some();
     let mut optional: Vec<Span<'static>> = Vec::new();
     if let Some(progress) = &state.agent_progress {
         if active {
             optional.push(muted(format!("  request {}", progress.request)));
-            if let Some(remaining) = progress.remaining_ms {
-                // The report is a snapshot: subtract the quiet time since it
-                // arrived so the remaining time never freezes - except while
-                // the run is waiting for its owner, which is not charged.
-                let quiet = if awaiting_owner {
-                    0
-                } else {
-                    state.elapsed_ms.saturating_sub(state.agent_last_event_ms)
-                };
-                optional.push(muted(format!(
-                    " · {} left",
-                    format_remaining(remaining.saturating_sub(quiet))
-                )));
+            if let Some(remaining) = execution_remaining_ms(state) {
+                optional.push(muted(format!(" · {} left", format_remaining(remaining))));
             }
             if !progress.detail.is_empty() {
                 optional.push(muted(format!(" · {}", progress.detail)));
@@ -426,7 +965,7 @@ pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
         let quiet = state.elapsed_ms.saturating_sub(state.agent_last_event_ms);
         // Silence while the owner is being asked something is not provider
         // slowness; the prompt itself is the explanation.
-        if !awaiting_owner && quiet >= DELAY_NOTICE_MS {
+        if !awaiting_owner(state) && quiet >= DELAY_NOTICE_MS {
             tail.push(Span::styled(
                 format!(" · quiet {}s - provider slow", quiet / 1000),
                 Style::default().fg(theme.rose),
@@ -727,74 +1266,16 @@ fn draw_conversation(
 
     let last = state.transcript.len().saturating_sub(1);
     let streaming = state.chat_phase.is_active();
-    // (entry index, line index within the entry, block) for copy hit-testing.
-    let mut blocks: Vec<(usize, usize, crate::tui::markdown::CodeBlock)> = Vec::new();
-    let mut rendered_entries: Vec<Vec<Line<'static>>> = Vec::with_capacity(state.transcript.len());
-    for (entry_index, entry) in state.transcript.iter().enumerate() {
-        match entry.role {
-            ChatRole::User => rendered_entries.push(user_message(entry, reading, theme)),
-            ChatRole::Assistant => {
-                let complete = !(streaming && entry_index == last);
-                let rendered = cache.markdown(entry, reading as u16, theme, complete);
-                let mut lines = vec![Line::from(vec![
-                    silk::inline_mark(theme),
-                    Span::styled(
-                        " Recall",
-                        Style::default()
-                            .fg(theme.assistant)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ])];
-                // The language header of each code block is its first line
-                // whose leading span is " lang "; record each in order.
-                let mut search_from = 0usize;
-                for block in &rendered.code_blocks {
-                    let needle = format!(" {} ", block.language);
-                    if let Some(found) = rendered.lines[search_from..].iter().position(|line| {
-                        line.spans.first().map(|span| span.content.as_ref())
-                            == Some(needle.as_str())
-                    }) {
-                        let at = search_from + found;
-                        blocks.push((entry_index, at + 1, block.clone()));
-                        search_from = at + 1;
-                    }
-                }
-                lines.extend(rendered.lines.iter().cloned());
-                if entry.cancelled {
-                    lines.push(Line::from(Span::styled(
-                        " [cancelled]",
-                        Style::default().fg(theme.rose),
-                    )));
-                }
-                rendered_entries.push(lines);
-            }
-            ChatRole::Activity => {
-                // Compact operation lines: plain text, no Markdown, no model
-                // identity. Only real execution appears here.
-                let mut lines = Vec::new();
-                for line in entry.text.lines() {
-                    let style = if line.contains('✓') {
-                        Style::default().fg(theme.mint)
-                    } else if line.contains('✗') || line.trim_start().starts_with("stopped:") {
-                        Style::default().fg(theme.peach)
-                    } else if line.trim_start().starts_with('…') {
-                        Style::default().fg(theme.muted)
-                    } else {
-                        Style::default().fg(theme.text)
-                    };
-                    lines.push(Line::from(Span::styled(format!(" {line}"), style)));
-                }
-                if lines.is_empty() {
-                    lines.push(Line::from(""));
-                }
-                rendered_entries.push(lines);
-            }
-        }
+    let complete_at = |index: usize| !(streaming && index == last);
+    // One fingerprint per frame, not one per message.
+    let theme_id = theme_fingerprint(theme);
+
+    // First pass: heights only. A completed entry is measured once per
+    // identity and width; nothing off screen is ever materialized again.
+    let mut heights: Vec<usize> = Vec::with_capacity(state.transcript.len());
+    for (index, entry) in state.transcript.iter().enumerate() {
+        heights.push(cache.height(entry, reading as u16, theme_id, theme, complete_at(index)) + 2);
     }
-    let heights: Vec<usize> = rendered_entries
-        .iter()
-        .map(|lines| lines.len() + 2)
-        .collect();
     let total: usize = heights.iter().sum();
     let view = transcript_rect.height as usize;
     let max_offset = total.saturating_sub(view);
@@ -805,10 +1286,12 @@ fn draw_conversation(
     };
     cache.viewport = Some((total, view));
 
+    // Second pass: only the rows inside the viewport are copied, and only
+    // from the entries that intersect it.
     let mut rows: Vec<Line> = Vec::new();
     let mut position = 0usize;
     let mut code_targets: Vec<(Rect, crate::tui::markdown::CodeBlock)> = Vec::new();
-    for (index, lines) in rendered_entries.into_iter().enumerate() {
+    for (index, entry) in state.transcript.iter().enumerate() {
         let height = heights[index];
         if position + height <= offset {
             position += height;
@@ -817,26 +1300,34 @@ fn draw_conversation(
         if position >= offset + view {
             break;
         }
-        for (line_index, line) in lines.into_iter().enumerate() {
-            let global = position + line_index;
-            if global >= offset && global < offset + view {
-                rows.push(line);
-            }
-        }
+        let start = offset.max(position);
+        let end = (offset + view).min(position + height);
+        // The window applies to the entry's own rows, not its trailing margin.
+        let entry_height = height.saturating_sub(2);
+        let from = start.saturating_sub(position).min(entry_height);
+        let to = end.saturating_sub(position).min(entry_height);
+        let mut blocks = Vec::new();
+        cache.entry_rows(
+            entry,
+            reading as u16,
+            theme_id,
+            theme,
+            complete_at(index),
+            from..to,
+            &mut rows,
+            &mut blocks,
+        );
         // Map code block header lines to their on-screen row for copying.
-        for (_, line_index, block) in blocks.iter().filter(|(owner, _, _)| *owner == index) {
-            let global = position + line_index;
-            if global >= offset && global < offset + view {
-                code_targets.push((
-                    Rect {
-                        x: transcript_rect.x + left,
-                        y: transcript_rect.y + (global - offset) as u16,
-                        width: reading as u16,
-                        height: 1,
-                    },
-                    block.clone(),
-                ));
-            }
+        for (line_index, block) in blocks {
+            code_targets.push((
+                Rect {
+                    x: transcript_rect.x + left,
+                    y: transcript_rect.y + (position + line_index - offset) as u16,
+                    width: reading as u16,
+                    height: 1,
+                },
+                block,
+            ));
         }
         if position + height > offset && position + height <= offset + view {
             rows.push(Line::from(""));
@@ -1135,6 +1626,30 @@ mod tests {
         assert_eq!(lines, vec!["xxxxxxxxxx", "xxxxxxxxxx", "xxxxx"]);
     }
 
+    fn rows_of(
+        cache: &mut TranscriptCache,
+        entry: &TranscriptEntry,
+        width: u16,
+        theme: &Theme,
+        complete: bool,
+    ) -> Vec<Line<'static>> {
+        let theme_id = theme_fingerprint(theme);
+        let height = cache.height(entry, width, theme_id, theme, complete);
+        let mut rows = Vec::new();
+        let mut blocks = Vec::new();
+        cache.entry_rows(
+            entry,
+            width,
+            theme_id,
+            theme,
+            complete,
+            0..height,
+            &mut rows,
+            &mut blocks,
+        );
+        rows
+    }
+
     #[test]
     fn cache_identity_is_content_not_index_or_length() {
         // The reproduced bug: two sessions whose assistant messages have the
@@ -1148,17 +1663,17 @@ mod tests {
             second.text.len(),
             "the trap is equal length"
         );
-        let rendered_first = cache.markdown(&first, 40, &theme, true);
-        let rendered_second = cache.markdown(&second, 40, &theme, true);
-        assert_ne!(rendered_first.lines, rendered_second.lines);
+        let rendered_first = rows_of(&mut cache, &first, 40, &theme, true);
+        let rendered_second = rows_of(&mut cache, &second, 40, &theme, true);
+        assert_ne!(rendered_first, rendered_second);
         assert_eq!(
-            rendered_second.lines,
+            rendered_second[1..],
             crate::tui::markdown::render(&second.text, 40, &theme, true).lines
         );
         // And the first entry is still served correctly afterwards.
         assert_eq!(
-            cache.markdown(&first, 40, &theme, true).lines,
-            rendered_first.lines
+            rows_of(&mut cache, &first, 40, &theme, true),
+            rendered_first
         );
     }
 
@@ -1168,30 +1683,25 @@ mod tests {
         let mut cache = TranscriptCache::default();
         let entry =
             TranscriptEntry::new(ChatRole::Assistant, "# heading with a long line that wraps");
-        let narrow = cache.markdown(&entry, 12, &theme, true);
-        let wide = cache.markdown(&entry, 80, &theme, true);
-        assert_ne!(
-            narrow.lines.len(),
-            wide.lines.len(),
-            "width changes the render"
-        );
-        let mono = cache.markdown(&entry, 12, &Theme::mono(), true);
-        assert_ne!(mono.lines, narrow.lines, "theme changes the render");
+        let narrow = rows_of(&mut cache, &entry, 12, &theme, true);
+        let wide = rows_of(&mut cache, &entry, 80, &theme, true);
+        assert_ne!(narrow.len(), wide.len(), "width changes the render");
+        let mono = rows_of(&mut cache, &entry, 12, &Theme::mono(), true);
+        assert_ne!(mono, narrow, "theme changes the render");
         // Completion affects code highlighting: the streaming tail is plain.
         let code = TranscriptEntry::new(
             ChatRole::Assistant,
             "```rust\nfn main() { let x = 1; }\n```",
         );
-        let streaming = cache.markdown(&code, 60, &theme, false);
-        let finished = cache.markdown(&code, 60, &theme, true);
-        let styled = |rendered: &crate::tui::markdown::RenderedMarkdown| {
-            rendered
-                .lines
+        let styled = |lines: &[Line<'static>]| {
+            lines
                 .iter()
                 .flat_map(|line| line.spans.iter())
                 .filter(|span| span.style.fg.is_some())
                 .count()
         };
+        let streaming = rows_of(&mut cache, &code, 60, &theme, false);
+        let finished = rows_of(&mut cache, &code, 60, &theme, true);
         assert!(
             styled(&finished) > styled(&streaming),
             "completion enables highlighting"
@@ -1204,12 +1714,108 @@ mod tests {
         let mut cache = TranscriptCache::default();
         for index in 0..(MAX_CACHED_RENDERS + 20) {
             let entry = TranscriptEntry::new(ChatRole::Assistant, &format!("message {index}"));
-            cache.markdown(&entry, 40, &theme, true);
+            rows_of(&mut cache, &entry, 40, &theme, true);
         }
-        assert!(cache.markdown.len() <= MAX_CACHED_RENDERS);
+        assert!(cache.entries.len() <= MAX_CACHED_RENDERS);
+        assert!(cache.cached_lines <= MAX_CACHED_LINES);
         cache.reset();
-        assert!(cache.markdown.is_empty());
+        assert!(cache.entries.is_empty());
         assert!(cache.order.is_empty());
+        assert!(cache.heights.is_empty());
+        assert!(cache.tail.is_none());
+    }
+
+    #[test]
+    fn a_completed_message_is_rendered_once() {
+        let theme = Theme::graphite();
+        let mut cache = TranscriptCache::default();
+        let entry = TranscriptEntry::new(ChatRole::Assistant, "# Title\n\n```rust\nfn f() {}\n```");
+        let first = rows_of(&mut cache, &entry, 40, &theme, true);
+        let renders = cache.full_renders;
+        assert!(renders >= 1);
+        for _ in 0..5 {
+            assert_eq!(rows_of(&mut cache, &entry, 40, &theme, true), first);
+        }
+        assert_eq!(
+            cache.full_renders, renders,
+            "a completed message is never re-rendered"
+        );
+        // A resize is a different geometry: it renders once, then caches.
+        rows_of(&mut cache, &entry, 60, &theme, true);
+        let resized = cache.full_renders;
+        rows_of(&mut cache, &entry, 60, &theme, true);
+        assert_eq!(cache.full_renders, resized);
+    }
+
+    /// The incremental tail must produce exactly what a full render of the
+    /// same text produces at every step of a stream - including while a
+    /// construct spans chunks, and when it becomes complete.
+    #[test]
+    fn incremental_streaming_matches_a_full_render_at_every_step() {
+        let documents = [
+            "# Heading\n\nA paragraph with **bold** and `code` that keeps going\nand wraps.\n\n```rust\nfn main() {\n    let x = 1;\n}\n```\n\nAfter the block.\n",
+            "| Name | Value |\n|---|---|\n| a | 1 |\n| longer | 22 |\n\n- one\n- two\n  - nested\n\n> quote\n\n---\n\nTail paragraph.\n",
+            "Intro\r\n\r\nUnicode: 日本語 and 😀 emoji\r\n\r\n```python\r\ndef f():\r\n    return 1\r\n```\r\n",
+            "[link]: https://example.com\n\nSee [link] and [other](https://x.y).\n\nDone.\n",
+        ];
+        let theme = Theme::graphite();
+        for document in documents {
+            // Stream in irregular chunks so constructs are split mid-token.
+            let mut cache = TranscriptCache::default();
+            let mut entry = TranscriptEntry::new(ChatRole::Assistant, "");
+            let mut text = String::new();
+            let mut offset = 0;
+            let mut step = 1;
+            while offset < document.len() {
+                let end = (offset + step).min(document.len());
+                let end = document
+                    .char_indices()
+                    .map(|(index, _)| index)
+                    .take_while(|index| *index <= end)
+                    .last()
+                    .unwrap_or(offset)
+                    .max(offset);
+                let end = if end == offset { document.len() } else { end };
+                text.push_str(&document[offset..end]);
+                offset = end;
+                step = step * 3 % 17 + 1;
+                entry.text = text.clone();
+                let streamed = rows_of(&mut cache, &entry, 48, &theme, false);
+                let full = crate::tui::markdown::render(&text, 48, &theme, false).lines;
+                // The frame trims trailing blank rows like the full render.
+                let mut trimmed = streamed.clone();
+                while trimmed.last().map(|line| line.spans.is_empty()) == Some(true) {
+                    trimmed.pop();
+                }
+                assert_eq!(
+                    trimmed,
+                    full,
+                    "stream diverged at {} bytes of {document:?}",
+                    text.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_fence_streams_line_by_line() {
+        let theme = Theme::graphite();
+        let mut cache = TranscriptCache::default();
+        let mut entry = TranscriptEntry::new(ChatRole::Assistant, "```rust\n");
+        let mut last_bytes = 0;
+        for index in 0..500 {
+            entry
+                .text
+                .push_str(&format!("let value_{index} = {index};\n"));
+            rows_of(&mut cache, &entry, 80, &theme, false);
+            // Only the newly arrived line is re-rendered, never the fence.
+            let bytes = cache.tail_render_bytes - last_bytes;
+            last_bytes = cache.tail_render_bytes;
+            assert!(
+                bytes <= 64,
+                "line {index} re-rendered {bytes} bytes of the fence"
+            );
+        }
     }
 
     #[test]

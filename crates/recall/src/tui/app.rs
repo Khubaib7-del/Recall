@@ -251,6 +251,39 @@ pub enum AppEvent {
     },
     /// One checkpoint after inspection or reconciliation.
     RecoveryUpdated(Box<crate::checkpoint::RecoveryInspection>),
+    /// A slow operation finished on a worker thread.
+    Background(Box<BackgroundResult>),
+}
+
+/// A slow operation that ran off the interface thread. The UI thread never
+/// waits for the OS clipboard, the credential store or a database vacuum; it
+/// applies the answer when it arrives and shows the truthful outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundResult {
+    ClipboardRead(Result<String, String>),
+    ClipboardWrite {
+        label: String,
+        shown: usize,
+        result: Result<(), String>,
+    },
+    /// A background credential write finished. `generation` drops a late
+    /// answer after a newer credential decision.
+    CredentialSaved {
+        generation: u64,
+        result: Result<(), String>,
+    },
+    CredentialDeleted {
+        generation: u64,
+        result: Result<(), String>,
+    },
+    /// A stored conversation was deleted, including its disk cleanup.
+    /// `project_id` pins the workspace it belongs to.
+    SessionDeleted {
+        project_id: String,
+        id: String,
+        result: Result<(), String>,
+    },
+    PreferencesSaved(Result<(), String>),
 }
 
 /// The consent prompt shown while a run waits for provider authorization.
@@ -915,7 +948,7 @@ impl ChatPhase {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChatRole {
     User,
     Assistant,
@@ -943,6 +976,18 @@ pub struct TranscriptEntry {
     /// persistence only ever touch entries they own; `None` is user input or
     /// restored history.
     pub request_id: Option<u64>,
+    /// Stable identity for the render cache, unique for the process lifetime.
+    /// Entries are never reordered into a different identity: the cache can
+    /// key on it without hashing the message content every frame. The text of
+    /// an entry only grows (streaming) or is replaced by a longer final text,
+    /// so the cached key also includes the text length.
+    pub id: u64,
+}
+
+fn next_transcript_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl TranscriptEntry {
@@ -952,6 +997,7 @@ impl TranscriptEntry {
             text: text.to_string(),
             cancelled: false,
             request_id: None,
+            id: next_transcript_id(),
         }
     }
 
@@ -1535,6 +1581,12 @@ pub struct AppState {
     /// Incremented whenever the conversation identity changes (session
     /// switch, /new, /clear). The render cache resets on a change.
     pub conversation_generation: u64,
+    /// Latest background credential decision. A slower earlier write is
+    /// skipped and its answer dropped, so it can never overwrite a newer key.
+    pub auth_generation: u64,
+    /// Conversations whose deletion is running in the background; a second
+    /// delete of the same id is refused until the first answers.
+    pub pending_deletes: Vec<String>,
 
     // ---- Preferences overlay ----
     pub preferences_open: bool,
@@ -1958,6 +2010,8 @@ impl AppState {
             active_session: None,
             parked_draft: None,
             conversation_generation: 0,
+            auth_generation: 0,
+            pending_deletes: Vec::new(),
             preferences_open: false,
             preferences_selected: 0,
             preferences_hover: None,
@@ -2801,6 +2855,7 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
             }
             Vec::new()
         }
+        AppEvent::Background(result) => background_result(state, *result),
         AppEvent::Key(key) => match state.screen {
             Screen::Chat => chat_key(state, key),
             Screen::Launch => {
@@ -4302,6 +4357,89 @@ fn restore_viewport(state: &mut AppState) {
         }
     }
     state.max_scroll = 0;
+}
+
+/// Apply one finished background operation. The same path serves the
+/// synchronous test scheduler, so a deferred result cannot behave differently
+/// from an inline one.
+fn background_result(state: &mut AppState, result: BackgroundResult) -> Vec<Effect> {
+    match result {
+        BackgroundResult::ClipboardRead(read) => {
+            match read {
+                Ok(text) if !text.is_empty() => {
+                    state.composer.insert(&text);
+                    state.suggestions_dismissed = false;
+                }
+                Ok(_) => state.notify(NoticeKind::Warning, "Clipboard is empty."),
+                Err(error) => state.notify(NoticeKind::Error, error),
+            }
+            Vec::new()
+        }
+        BackgroundResult::ClipboardWrite {
+            label,
+            shown,
+            result,
+        } => {
+            match result {
+                Ok(()) => state.notify(
+                    NoticeKind::Success,
+                    format!("Copied {label} ({shown} characters)."),
+                ),
+                Err(error) => state.notify(NoticeKind::Error, error),
+            }
+            Vec::new()
+        }
+        BackgroundResult::PreferencesSaved(result) => {
+            if let Err(error) = result {
+                let note = format!("preference not saved: {error}");
+                match &mut state.notice {
+                    Some(notice) => {
+                        notice.text.push_str(" (");
+                        notice.text.push_str(&note);
+                        notice.text.push(')');
+                    }
+                    None => state.notify(NoticeKind::Warning, note),
+                }
+            }
+            Vec::new()
+        }
+        BackgroundResult::SessionDeleted {
+            project_id,
+            id,
+            result,
+        } => {
+            state.pending_deletes.retain(|pending| pending != &id);
+            // A newer workspace owns the screen: a late answer from the old
+            // one is dropped, never applied to the conversation now shown.
+            if state.project_id != project_id {
+                return Vec::new();
+            }
+            match result {
+                Ok(()) => {
+                    if state.active_session.as_ref().map(|s| s.id.as_str()) == Some(id.as_str()) {
+                        start_new_conversation(state);
+                    }
+                    state.notify(NoticeKind::Success, "Conversation deleted.");
+                    vec![Effect::RefreshSessions {
+                        query: state.sidebar_search.trimmed().to_string(),
+                    }]
+                }
+                Err(error) => {
+                    state.notify(
+                        NoticeKind::Error,
+                        format!(
+                            "history error: {error}. The conversation was not deleted and is still listed."
+                        ),
+                    );
+                    Vec::new()
+                }
+            }
+        }
+        // Credential outcomes are applied with the auth state by the caller.
+        BackgroundResult::CredentialSaved { .. } | BackgroundResult::CredentialDeleted { .. } => {
+            Vec::new()
+        }
+    }
 }
 
 /// The one transition for starting a new conversation, shared by `/new`, the

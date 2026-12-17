@@ -121,15 +121,23 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
     {
         parts.push(format!("WARNING: {warning}"));
     }
-    // The review allowance is bounded and shown, separate from active work.
+    // Two different quantities, never one countdown: the owner's decision
+    // time is wall time (it counts up against the bounded review allowance),
+    // while the engine's execution allowance does not drain while the owner
+    // decides, because the engine extends its deadline by exactly that wait.
     let allowance = crate::agent::REVIEW_ALLOWANCE.as_millis() as u64;
-    let waited = state.elapsed_ms.saturating_sub(prompt.opened_ms);
-    let remaining_s = allowance.saturating_sub(waited) / 1000;
+    let deciding = state.elapsed_ms.saturating_sub(prompt.opened_ms);
     parts.push(format!(
-        "review {:02}:{:02} left",
-        remaining_s / 60,
-        remaining_s % 60
+        "review {}/{}",
+        super::chat::format_remaining(deciding.min(allowance)),
+        super::chat::format_remaining(allowance)
     ));
+    if let Some(remaining) = super::chat::execution_remaining_ms(state) {
+        parts.push(format!(
+            "run {} left",
+            super::chat::format_remaining(remaining)
+        ));
+    }
     parts.push(format!("scroll {}/{}", scroll + 1, max_scroll + 1));
     lines.push(Line::from(Span::styled(
         format!(" {} ", parts.join(" · ")),
@@ -163,6 +171,36 @@ mod tests {
             1,
             PatchReviewRequest::new("demo", crate::tools::edit::sample_proposal("render")),
         )
+    }
+
+    fn screen_with_progress(
+        prompt: PatchReviewPrompt,
+        elapsed_ms: u64,
+        last_event_ms: u64,
+        remaining_ms: u64,
+        width: u16,
+        height: u16,
+    ) -> String {
+        let mut state = AppState::new(true, width, height);
+        state.elapsed_ms = elapsed_ms;
+        state.agent_last_event_ms = last_event_ms;
+        state.agent_progress = Some(crate::agent::ProgressUpdate {
+            request: 1,
+            remaining_ms: Some(remaining_ms),
+            detail: String::from("reading src/lib.rs"),
+        });
+        state.patch_review = Some(prompt);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        terminal
+            .draw(|frame| draw(frame, &state, &Theme::graphite(), frame.area()))
+            .expect("draw");
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
     }
 
     fn screen_with(prompt: PatchReviewPrompt, width: u16, height: u16) -> String {
@@ -306,5 +344,40 @@ mod tests {
             assert!(text.contains("attempt 1"), "{width}x{height}");
             assert!(text.contains("NOT confined"), "{width}x{height}");
         }
+    }
+
+    #[test]
+    fn the_footer_separates_owner_decision_time_from_the_execution_allowance() {
+        // 30 s into the review, 20 s of which passed since the last engine
+        // report: the owner's clock counts up in wall time, the run allowance
+        // is held because the engine extends the deadline by the wait.
+        let text = screen_with_progress(prompt(), 30_000, 10_000, 90_000, 180, 50);
+        assert!(text.contains("review 30s/10m 00s"), "{text}");
+        assert!(text.contains("run 1m 30s left"), "{text}");
+    }
+
+    #[test]
+    fn the_run_allowance_ages_again_once_the_owner_is_not_deciding() {
+        let mut prompt = prompt();
+        prompt.opened_ms = 0;
+        let mut state = AppState::new(true, 140, 40);
+        state.elapsed_ms = 40_000;
+        state.agent_last_event_ms = 10_000;
+        state.agent_progress = Some(crate::agent::ProgressUpdate {
+            request: 1,
+            remaining_ms: Some(90_000),
+            detail: String::new(),
+        });
+        // With no prompt open, 30 s of quiet time are charged.
+        assert_eq!(
+            super::super::chat::execution_remaining_ms(&state),
+            Some(60_000)
+        );
+        state.patch_review = Some(prompt);
+        assert_eq!(
+            super::super::chat::execution_remaining_ms(&state),
+            Some(90_000),
+            "the decision wait is not charged"
+        );
     }
 }
