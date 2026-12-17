@@ -570,6 +570,22 @@ and `Debug`/diagnostic output redacts them. Short examples, placeholders and
 ordinary source text are accepted. Detection is pattern-based and documented
 as such - it is not a guarantee that every secret is recognized.
 
+Transcript rendering is incremental and viewport-bounded (ADR 0030): entries
+carry a stable identity, completed renders are cached by identity, width and
+theme instead of re-hashing content, heights survive cache eviction, and only
+the entries intersecting the viewport are copied into the frame. The streaming
+tail freezes a parser-confirmed prefix at top-level block ends and re-renders
+only the unfinished remainder; an open code fence streams line by line. The
+plain `recall chat --plain` REPL answers slash input locally: recognized
+commands run, full-screen-only commands explain where they exist, unknown
+ones get a hint, and `//text` is the deliberate way to send a literal
+slash-prefixed message. Slow OS and disk operations - conversation deletion
+with its WAL checkpoint and vacuum, clipboard access, credential-store writes
+and preference saves - run on the worker's blocking pool and report back as
+bounded events; deletion answers are pinned to their workspace and dropped
+after a switch, and credential writes carry a generation so a late write can
+never replace a newer key.
+
 ## SubQ roles
 
 - **Savant 1.4** performs long-context interpretation: reconstruct applicable

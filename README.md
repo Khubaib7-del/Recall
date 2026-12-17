@@ -182,6 +182,8 @@ Commands reject unknown and incompatible arguments with exit code 2 instead of i
 
 Slash commands in the workspace: `/home` `/open` `/projects` `/explorer` `/account` `/project [trust|untrust|share ...]` `/files [path] [--depth N]` `/search-code <query> [--regex] [-i] [--glob G] [--path P] [--context N]` `/read <path> [start end]` `/atlas [symbols|inspect|callers|deps|tests|impact|duplicates|reuse|stats|help] [target]` `/evidence` `/recover` `/new` `/clear` `/chats` `/resume` `/search` `/rename` `/history` `/settings` `/copy [n]` `/legacy` `/status` `/login` `/logout` `/demo` `/help` `/quit` (alias `/exit`).
 
+In the line-based REPL (`recall chat --plain`) only `/help` `/status` `/clear` `/login` `/logout` `/demo` `/quit` (`/exit`) are available; any other command of the workspace, and any unknown slash command, is answered locally with guidance and is never sent to the model. To send a message that starts with `/`, begin it with `//` (`//x` sends `/x`).
+
 Keyboard:
 
 - **Composer** - `Ctrl+S` (or `Ctrl+Enter`) sends in either mode; on Windows the composer starts in safe multiline mode: `Enter` adds a line, `Ctrl+E` toggles the single-line binding (`Enter` sends, `Alt+Enter` adds a line), `Alt+Enter`/`Shift+Enter` add a line, and the clickable `[ Send ]` button on the composer border always sends. `Ctrl+V` paste, `Ctrl+X` cut, `Ctrl+Z` undo, `Ctrl+Y` redo, `Ctrl+A` select all, `Shift+arrows` select, `Ctrl+arrows` words, `Ctrl+Home/End` draft boundaries.
