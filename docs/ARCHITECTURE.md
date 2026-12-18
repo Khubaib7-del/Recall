@@ -482,14 +482,20 @@ Windows PowerShell installer downloads a verified GitHub release archive. No
 agent logic is duplicated in JavaScript or PowerShell - every channel runs the
 same `recall` binary built from the same commit.
 
-Versioned native artifacts (`recall-<version>-<target>.zip|tar.gz`) and
-`SHA256SUMS` are attached to GitHub Releases by the owner. The manual release
-workflow only builds and uploads workflow artifacts with read-only repository
-permission; it never tags, creates a release or publishes a package. The
-workspace version in `Cargo.toml` is the single version source: in-app surfaces
-read `CARGO_PKG_VERSION`, npm metadata is generated from it and the installer
-takes an explicit version. Nothing is published yet; see
-[docs/RELEASING.md](RELEASING.md).
+Versioned native artifacts (`recall-<version>-<target>.zip|tar.gz`),
+`SHA256SUMS` and a `RELEASE-MANIFEST.json` are attached to GitHub Releases by
+the owner. The manual release workflow only builds and uploads workflow
+artifacts with read-only repository permission; it never tags, creates a
+release or publishes a package. Four targets are built (Windows x64 MSVC,
+Linux x64 GNU, macOS ARM64 and x64); a platform appears in the npm launcher
+only when an artifact exists. The workspace version in `Cargo.toml` is the
+single version source: in-app surfaces read `CARGO_PKG_VERSION`, npm metadata
+is generated from it and the installer takes an explicit version. A version is
+not tree identity: the workflow refuses an existing tag of the same version
+that points at another commit, and every archive is bound to its commit,
+target and SHA-256 ([ADR 0031](adr/0031-preview-distribution-version-msrv-and-manifests.md)).
+The declared minimum Rust version (1.90) is tested on that exact toolchain in
+CI. Nothing is published yet; see [docs/RELEASING.md](RELEASING.md).
 
 ## Interactive session
 

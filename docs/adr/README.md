@@ -26,7 +26,7 @@ not rewritten later: a superseding decision gets a new number.
 | [0018](0018-process-runtime-for-trusted-verification.md) | Process runtime for trusted verification programs | Accepted (containment and isolation amended by 0022) |
 | [0019](0019-atlas-source-graph-and-project-memory-foundation.md) | Atlas source graph and project-memory foundation | Accepted |
 | [0020](0020-verified-coding-loop-integration.md) | Verified coding loop: binding verification to a proposal | Accepted (implemented by PR #31) |
-| [0021](0021-distribution-channels-and-native-packaging.md) | Distribution channels and native packaging | Proposed |
+| [0021](0021-distribution-channels-and-native-packaging.md) | Distribution channels and native packaging | Proposed (release identity refined by 0031) |
 | [0022](0022-execution-containment-and-permissions.md) | Execution containment, permissions and platform guarantees | Accepted |
 | [0023](0023-bounded-repair-and-final-write-approval.md) | Bounded repair, final write approval and live read identity | Accepted |
 | [0024](0024-accounted-budgets-and-approval-interface.md) | Accounted repair budgets, honest failure classes and one approval interface | Accepted |
@@ -36,3 +36,4 @@ not rewritten later: a superseding decision gets a new number.
 | [0028](0028-sensitive-data-policy.md) | One sensitive-data policy for outgoing and persisted text | Accepted |
 | [0029](0029-session-storage-lifecycle-and-cli-truthfulness.md) | Session storage lifecycle, record replay and truthful CLI arguments | Accepted |
 | [0030](0030-incremental-rendering-and-background-operations.md) | Incremental transcript rendering and background terminal operations | Accepted |
+| [0031](0031-preview-distribution-version-msrv-and-manifests.md) | Preview distribution: one version, a truthful MSRV and manifest-bound artifacts | Proposed |

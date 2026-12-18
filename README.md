@@ -6,7 +6,7 @@
   <a href="https://github.com/Khubaib7-del/Recall/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Khubaib7-del/Recall/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <a href="https://github.com/Khubaib7-del/Recall/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/Khubaib7-del/Recall?include_prereleases&label=release"></a>
-  <img alt="Rust 1.85+" src="https://img.shields.io/badge/rust-1.85%2B-orange.svg">
+  <img alt="Rust 1.90+" src="https://img.shields.io/badge/rust-1.90%2B-orange.svg">
 </p>
 
 **A coding agent with project memory.**
@@ -60,17 +60,39 @@ Statuses are explicit: **implemented** (in the code, tested), **experimental** (
 
 ## Installation
 
-Recall builds from source today. There is no published package on crates.io, Homebrew or npm, and releases carry no prebuilt binaries.
+Recall builds from source today. The first packaged preview (`0.3.0-beta.1`)
+is prepared for owner review in three channels - a Windows PowerShell
+installer, npm and Cargo/crates.io - but **nothing is published yet**. Every
+channel command below is therefore labeled *pending* and will fail until the
+owner publishes the release. There is no Homebrew formula, MSI or other package
+manager. [docs/RELEASING.md](docs/RELEASING.md) records the package names, the
+supported targets and the maintainer checklist.
 
-Three installation channels are planned for the first packaged preview - a Windows PowerShell installer, npm and Cargo/crates.io - all delivering the same native `recall` executable. The packaging infrastructure exists in the repository, but nothing is published: no install command for those channels works yet. [docs/RELEASING.md](docs/RELEASING.md) records the design, the package-name research and the maintainer checklist.
+One command per channel, once that channel is published:
+
+| Channel | Command | Status |
+|---|---|---|
+| Windows PowerShell | `powershell -ExecutionPolicy Bypass -Command "iwr https://raw.githubusercontent.com/Khubaib7-del/Recall/v0.3.0-beta.1/scripts/install.ps1 -OutFile $env:TEMP\recall-install.ps1; & $env:TEMP\recall-install.ps1 -Version 0.3.0-beta.1"` | Pending |
+| npm | `npm install -g recall-agent@0.3.0-beta.1` | Pending |
+| Cargo | `cargo install recall-agent --version 0.3.0-beta.1 --locked` | Pending |
+
+The PowerShell installer fetches the verified GitHub release archive for
+Windows x64, checks its SHA-256 and the executable's reported version before
+changing anything, and uninstalls with `-Uninstall` while preserving user data.
+The npm package is a launcher plus one native package for the current platform
+(Windows x64, Linux x64 glibc, macOS Apple Silicon or Intel). `cargo install`
+builds from source. Windows ARM64 and Linux ARM64 have no release artifact.
 
 Requirements:
 
-- Rust 1.85 or newer ([rustup](https://rustup.rs)).
+- Rust 1.90 or newer ([rustup](https://rustup.rs)) - the locked dependency
+  tree requires it.
 - An interactive terminal for the workspace; the CLI commands also work piped.
-- No native build dependencies: SQLite is bundled and TLS is pure Rust.
+- A C compiler for the bundled SQLite and tree-sitter sources when building
+  from source (the MSVC build tools on Windows). TLS is pure Rust, and the
+  binary channels need no compiler at all.
 
-Build and install (identical on Windows, macOS and Linux):
+Build and install from source (identical on Windows, macOS and Linux):
 
 ```sh
 git clone https://github.com/Khubaib7-del/Recall.git
