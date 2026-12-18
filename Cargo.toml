@@ -3,9 +3,9 @@ resolver = "2"
 members = ["crates/recall"]
 
 [workspace.package]
-version = "0.2.0-alpha.1"
+version = "0.3.0-beta.1"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.90"
 license = "MIT"
 authors = ["Khubaib Nazeer"]
 repository = "https://github.com/Khubaib7-del/Recall"
