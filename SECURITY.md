@@ -168,7 +168,8 @@ history.
 
 A trusted project is not consent to send its content to a model. Selected
 project excerpts reach a provider only after an explicit approval (once or for
-the session) that shows the workspace, provider and receiving host. Approval
+the session) that shows the workspace name, the local folder root (display only
+- it is never transmitted), the provider and the receiving host. Approval
 can be revoked at any time and a running agent stops before its next transfer.
 Answers carry host-assigned evidence ids (`[E1]`); a valid citation means the
 source was observed in this run, not that the model's interpretation is
@@ -184,6 +185,12 @@ from outside the workspace reaches an outgoing request.
 ### File edits
 
 The agent can propose creating or replacing files, but it cannot write them.
+An explicit no-write instruction from the owner is a host constraint, not a
+hint: when the request says not to modify files (including a negated form such
+as "do not modify any files"), a proposed edit is refused before it is staged,
+even if the model proposes one. A scoped prohibition ("fix A but do not modify
+B") is not read as a global one, and a request that both asks for a change and
+forbids writing is clarified before anything runs.
 A proposal is prepared read-only and staged in a disposable copy; the exact
 diff is reviewed in the terminal and each patch is approved or rejected
 individually. Long lines wrap so the complete proposed text can be inspected;

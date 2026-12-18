@@ -216,7 +216,15 @@ them.
   provider-data consent. `ProviderConsent` is shared and revocable; a run checks
   it before every tool and every transfer. The approval prompt names the
   workspace, provider, host, first operation, what may be sent and what never
-  is.
+  is; the workspace's local folder root is shown to the owner alongside the
+  name and is never part of a request.
+- **Read-only requests** - the host reads the owner's message for intent
+  metadata, not authority: an explicit no-write instruction (including a
+  negated one) marks the run read-only, a scoped prohibition does not cancel a
+  positive change request, and a contradictory message is clarified by the
+  terminal before dispatch. A read-only run refuses any proposed edit call
+  before it is staged, and a valid diagnostic answer is `Completed`, never the
+  `NoChanges` outcome reserved for a change request that produced only reads.
 - **Observations** - each executed tool gets a host-assigned evidence id and a
   bounded model representation: reference, status, digest scope, revision,
   truncation markers and consolidated search context. Repository text is
@@ -368,11 +376,12 @@ The terminal is a client of one shared workspace model (ADR 0015):
   `ProjectIdentity` and the current Git branch. Opening it changes no
   process-wide state, and the process working directory is never mutated.
 - `switch_workspace` - the one transition that applies a handle and resets
-  every workspace-scoped value: conversation, sessions, drafts, tool output,
-  agent state, evidence, local trust and provider sharing. Credentials and
-  unrelated preferences are preserved. It refuses while an operation is
-  active, keeps the previous workspace on a failed open and drops late results
-  by request identity.
+  every workspace-scoped value: conversation, sessions, parked drafts, tool
+  output, agent state, evidence, local trust and provider sharing. The unsent
+  composer draft is the owner's own text: it is kept for review, never sent,
+  and credentials and unrelated preferences are preserved. It refuses while an
+  operation is active, keeps the previous workspace on a failed open and drops
+  late results by request identity.
 - `Screen::Home` - the workspace home (current folder, connection state and
   all workspace actions). Workspace actions are disabled in broad locations.
 - `Screen::Picker` - a terminal-native, lazily enumerated folder browser. It is
@@ -544,15 +553,22 @@ available permanently.
 Conversations are stored per workspace identity in SQLite (ADR 0010, 0011),
 listed in a sidebar that is docked on wide terminals and an overlay drawer on
 narrow ones. `/new` and `/clear` share one lifecycle transition that clears the
-visible context and detaches the previous session; the stored conversation is
-never appended to and never deleted by either (deletion is separate). Stored
-messages restore in insertion order, so several messages within one second
-cannot come back reversed; the database initializes under an exclusive lock so
-concurrent first launches serialize instead of racing; and every stored-session
-operation is scoped to the owning workspace at the storage boundary. Switching
-history storage keeps the open conversation on screen and writes it only after
-explicit permission (`/history save`). Notifications are typed, dismissible and
-never enter the transcript or model context (ADR 0012). A bracketed paste is
+visible context, detaches the previous session and resets run-owned
+presentation (outcome, usage, evidence, timing, progress, stale filter); the
+stored conversation is never appended to and never deleted by either (deletion
+is separate). Sidebar filtering is an explicit state: `Ctrl+F` starts it, a
+slash typed while browsing goes to the composer instead of becoming filter
+text, filtered emptiness is worded as such, and `Esc` (or a click on the
+filter row) clears an applied filter before it closes the sidebar. Credentials,
+workspace policy and monotonic request ids keep their own scope across the
+transition. Stored messages restore in insertion order, so several messages
+within one second cannot come back reversed; the database initializes under an
+exclusive lock so concurrent first launches serialize instead of racing; and
+every stored-session operation is scoped to the owning workspace at the storage
+boundary. Switching history storage keeps the open conversation on screen and
+writes it only after explicit permission (`/history save`). Notifications are
+typed, dismissible and never enter the transcript or model context (ADR 0012);
+a truncated notice keeps its full text one click away in the output panel. A bracketed paste is
 one draft insertion and never submits. On Windows the composer starts in safe
 multiline mode, because a Win+V paste arrives there as characters plus Enter:
 Enter only adds a line, Ctrl+E toggles the single-line binding, and an explicit
