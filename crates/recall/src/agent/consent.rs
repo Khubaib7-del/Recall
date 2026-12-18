@@ -128,8 +128,11 @@ impl RunConsent {
 /// What the user is approving.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRequest {
-    /// Workspace display name (never its absolute path).
+    /// Workspace display name.
     pub workspace: String,
+    /// Canonical workspace root, shown to the owner before sharing. This is
+    /// display-only: it is never part of a provider request.
+    pub root: Option<String>,
     /// Provider name, e.g. `SubQ Savant 1.4`.
     pub provider: String,
     /// Host that will receive the data.
@@ -146,6 +149,7 @@ impl ApprovalRequest {
     pub fn new(workspace: &str, provider: &str, host: &str, first_operation: &str) -> Self {
         Self {
             workspace: workspace.to_string(),
+            root: None,
             provider: provider.to_string(),
             host: host.to_string(),
             first_operation: first_operation.to_string(),
@@ -162,14 +166,22 @@ impl ApprovalRequest {
         }
     }
 
+    /// Name the actual folder whose content could be shared, so the owner
+    /// approves a path, not just a display name.
+    pub fn with_root(mut self, root: impl Into<String>) -> Self {
+        self.root = Some(root.into());
+        self
+    }
+
     /// Compact lines for the approval overlay.
     pub fn lines(&self) -> Vec<String> {
-        let mut lines = vec![
-            format!("workspace  {}", self.workspace),
-            format!("provider   {} ({})", self.provider, self.host),
-            format!("requested  {}", self.first_operation),
-            String::from("may send:"),
-        ];
+        let mut lines = vec![format!("workspace  {}", self.workspace)];
+        if let Some(root) = &self.root {
+            lines.push(format!("folder     {root}"));
+        }
+        lines.push(format!("provider   {} ({})", self.provider, self.host));
+        lines.push(format!("requested  {}", self.first_operation));
+        lines.push(String::from("may send:"));
         for item in &self.data_summary {
             lines.push(format!("  · {item}"));
         }

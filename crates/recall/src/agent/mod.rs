@@ -380,7 +380,7 @@ fn derive_task_outcome(
     answer: Option<&AgentAnswer>,
     observations: &[Observation],
     last_verification: Option<VerificationOutcome>,
-    edit_intent: Option<&'static str>,
+    edit_intent: EditIntent,
 ) -> TaskOutcome {
     match stop {
         AgentStopReason::Cancelled => TaskOutcome::Cancelled,
@@ -445,7 +445,9 @@ fn derive_task_outcome(
                 // A read-only answer or ordinary conversation: nothing was
                 // promised to be written. But a request to change something
                 // that produced only reads made no changes - never "completed".
-                if edit_intent.is_some() {
+                // An explicit no-write instruction is a valid task of its own,
+                // so a diagnostic answer is not a failed edit.
+                if edit_intent.verb.is_some() && !edit_intent.read_only {
                     return TaskOutcome::NoChanges;
                 }
                 return TaskOutcome::Completed;
@@ -613,6 +615,54 @@ const EDIT_VERBS: &[&str] = &[
     "clean up",
 ];
 
+/// A contrast starts a new instruction: a negation before "but" does not
+/// scope over the verb after it.
+const CONTRAST_WORDS: &[&str] = &[
+    "but", "however", "instead", "except", "rather", "though", "although", "yet", "whereas",
+];
+
+/// Objects of a negated change verb that make it a workspace-wide constraint.
+/// A specific named target ("do not modify B", "do not touch tests/") is a
+/// scoped prohibition, not a global one.
+const GLOBAL_OBJECTS: &[&str] = &[
+    "any file",
+    "any files",
+    "anything",
+    "everything",
+    "all files",
+    "the files",
+    "the file",
+    "files",
+    "file",
+    "the code",
+    "code",
+    "the source",
+    "the project",
+    "the repository",
+    "the workspace",
+    "the tree",
+    "changes",
+    "the filesystem",
+    "filesystem",
+    "disk",
+];
+
+/// Explicit no-write instructions that are unambiguous on their own.
+const READ_ONLY_PHRASES: &[&str] = &[
+    "make no changes",
+    "make no edits",
+    "no file changes",
+    "no writes",
+    "without modification",
+    "without modifying",
+    "without changing",
+    "without editing",
+    "without writing",
+    "leave it unchanged",
+    "leave them unchanged",
+    "leave the files unchanged",
+];
+
 fn contains_word(haystack: &str, needle: &str) -> bool {
     let boundary = |character: Option<char>| {
         character.is_none_or(|character| !character.is_alphanumeric() && character != '_')
@@ -631,26 +681,232 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
     false
 }
 
-/// The change-request verb in a question, if the message asks for an edit.
-///
-/// A genuine question ("how do I fix X?", "where is the parser?") stays a
-/// question: only imperative requests count as edit intent.
-pub fn edit_intent(question: &str) -> Option<&'static str> {
-    let lower = question.trim().to_lowercase();
-    let interrogative = lower.ends_with('?')
-        && [
-            "how ", "what ", "where ", "why ", "which ", "who ", "when ", "does ", "do ", "is ",
-            "are ", "should ", "can i ",
+/// What the owner's message asks the run to do about writing, as far as the
+/// host can tell without a model call. Intent metadata only: authorization
+/// stays with the separate approval boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EditIntent {
+    /// The change-request verb of an imperative request, if any.
+    pub verb: Option<&'static str>,
+    /// The owner explicitly asked that nothing be written (including a
+    /// negated request). This is a host constraint, not a hint: a proposed
+    /// mutation is refused before anything is staged.
+    pub read_only: bool,
+}
+
+impl EditIntent {
+    /// A change request and a global no-write constraint at once: the
+    /// instruction is contradictory, so the terminal asks before any
+    /// mutation instead of guessing.
+    pub fn is_conflict(self) -> bool {
+        self.verb.is_some() && self.read_only
+    }
+}
+
+/// Remove quoted code (fenced blocks and inline spans) so a verb inside an
+/// example is never read as an instruction. Replaced by spaces so offsets and
+/// word boundaries stay intact.
+fn mask_quoted_code(text: &str) -> String {
+    let mut masked = String::with_capacity(text.len());
+    let mut fenced = false;
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        let _ = index;
+        let marker = line.trim_start().starts_with("```");
+        if marker {
+            fenced = !fenced;
+            masked.extend(line.chars().map(|_| ' '));
+            continue;
+        }
+        if fenced {
+            masked.extend(line.chars().map(|_| ' '));
+        } else {
+            masked.push_str(line);
+        }
+    }
+    // Inline code spans: everything between paired backticks.
+    let mut result = String::with_capacity(masked.len());
+    let mut inside = false;
+    for character in masked.chars() {
+        if character == '`' {
+            inside = !inside;
+            result.push(' ');
+            continue;
+        }
+        if inside && character != '\n' {
+            result.push(' ');
+        } else {
+            result.push(character);
+        }
+    }
+    result
+}
+
+/// The sentence-bounded text before `start`, after the last contrast word.
+fn instruction_window(lower: &str, start: usize) -> &str {
+    let before = &lower[..start];
+    let mut begin = 0;
+    for (index, character) in before.char_indices().rev() {
+        if matches!(character, '.' | '!' | '?' | ';' | '\n') {
+            begin = index + character.len_utf8();
+            break;
+        }
+    }
+    let window = &before[begin..];
+    let words: Vec<&str> = window.split_whitespace().collect();
+    if let Some(position) = words.iter().rposition(|word| {
+        CONTRAST_WORDS
+            .iter()
+            .any(|contrast| word.trim_matches(|c: char| !c.is_alphanumeric()) == *contrast)
+    }) {
+        let contrast = words[position];
+        if let Some(index) = window.rfind(contrast) {
+            return &window[index + contrast.len()..];
+        }
+    }
+    window
+}
+
+/// Whether an edit verb at this position is negated in its instruction.
+fn negated_before(lower: &str, start: usize) -> bool {
+    let window = instruction_window(lower, start);
+    let negated = ["not", "never", "without", "avoid", "cannot", "no"]
+        .iter()
+        .any(|marker| contains_word(window, marker))
+        || window.contains("n't");
+    negated
+}
+
+/// Whether an informational phrase ("how to", "explain", ...) directly
+/// governs the verb, so it describes rather than requests.
+fn informational_before(lower: &str, start: usize) -> bool {
+    let window = instruction_window(lower, start);
+    [
+        "how to",
+        "how do i",
+        "how can i",
+        "how should i",
+        "how would i",
+        "ways to",
+        "explain",
+        "describe",
+        "what happens if i",
+    ]
+    .iter()
+    .any(|phrase| contains_word(window, phrase))
+}
+
+/// Whether the verb sits in a question sentence ("what files would you
+/// change?"), which asks for information rather than an edit.
+fn in_question(lower: &str, start: usize) -> bool {
+    let before = &lower[..start];
+    let begin = before
+        .char_indices()
+        .rev()
+        .find(|(_, character)| matches!(character, '.' | '!' | '?' | ';' | '\n'))
+        .map(|(index, character)| index + character.len_utf8())
+        .unwrap_or(0);
+    let rest = &lower[start..];
+    let end = rest
+        .char_indices()
+        .find(|(_, character)| matches!(character, '.' | '!' | '?' | ';' | '\n'))
+        .map(|(index, _)| index)
+        .unwrap_or(rest.len());
+    let sentence = &lower[begin..start + end];
+    if !sentence.contains('?') && !lower[start + end..].starts_with('?') {
+        return false;
+    }
+    sentence.split_whitespace().next().is_some_and(|first| {
+        [
+            "how", "what", "where", "why", "which", "who", "when", "does", "do", "is", "are",
+            "should", "can", "could", "would", "explain", "describe",
         ]
         .iter()
-        .any(|prefix| lower.starts_with(prefix));
-    if interrogative {
-        return None;
+        .any(|prefix| first.trim_matches(|c: char| !c.is_alphanumeric()) == *prefix)
+    })
+}
+
+/// The object of a negated change verb, as a workspace-wide constraint?
+fn object_is_global(lower: &str, after: usize) -> bool {
+    let rest = &lower[after..];
+    let end = rest
+        .char_indices()
+        .find(|(_, character)| matches!(character, '.' | '!' | '?' | ';' | '\n'))
+        .map(|(index, _)| index)
+        .unwrap_or(rest.len());
+    let mut window = &rest[..end];
+    if let Some((index, _)) = window
+        .match_indices(char::is_whitespace)
+        .find(|(index, _)| {
+            CONTRAST_WORDS
+                .iter()
+                .any(|c| window[*index..].trim_start().starts_with(c))
+        })
+    {
+        window = &window[..index];
     }
-    EDIT_VERBS
+    let window = window.trim();
+    if window.is_empty() {
+        return true;
+    }
+    if window.starts_with("any ") || window.contains(" at all") {
+        return true;
+    }
+    GLOBAL_OBJECTS
         .iter()
-        .find(|verb| contains_word(&lower, verb))
-        .copied()
+        .any(|object| contains_word(window, object))
+}
+
+/// What the message asks for: a change-request verb and/or an explicit
+/// workspace-wide no-write constraint.
+///
+/// A genuine question ("how do I fix X?", "where is the parser?") stays a
+/// question: only imperative requests count as edit intent. A negated request
+/// ("do not modify any files") is a read-only instruction, while a scoped
+/// prohibition ("fix A but do not modify B") keeps the positive request.
+pub fn edit_intent(question: &str) -> EditIntent {
+    let masked = mask_quoted_code(question);
+    let lower = masked.to_lowercase();
+    let mut intent = EditIntent::default();
+    if READ_ONLY_PHRASES
+        .iter()
+        .any(|phrase| contains_word(&lower, phrase))
+    {
+        intent.read_only = true;
+    }
+    let mut cursor = 0;
+    while let Some(index) = lower[cursor..].find(char::is_alphabetic) {
+        let start = cursor + index;
+        // Longest verb first so "clean up" wins over "clean".
+        let found = EDIT_VERBS
+            .iter()
+            .filter(|verb| lower[start..].starts_with(**verb))
+            .filter(|verb| {
+                let end = start + verb.len();
+                let boundary = |character: Option<char>| {
+                    character.is_none_or(|c| !c.is_alphanumeric() && c != '_')
+                };
+                boundary(lower[..start].chars().next_back())
+                    && boundary(lower[end..].chars().next())
+            })
+            .max_by_key(|verb| verb.len());
+        let Some(verb) = found else {
+            cursor = start + 1;
+            continue;
+        };
+        let end = start + verb.len();
+        if negated_before(&lower, start) {
+            if object_is_global(&lower, end) {
+                intent.read_only = true;
+            }
+        } else if !informational_before(&lower, start)
+            && !in_question(&lower, start)
+            && intent.verb.is_none()
+        {
+            intent.verb = Some(*verb);
+        }
+        cursor = end;
+    }
+    intent
 }
 
 /// What a run learned about the credential, from real provider responses.
@@ -692,7 +948,7 @@ impl AgentOutcome {
             AgentStopReason::BudgetExhausted(_) => AgentState::BudgetExhausted,
             _ => AgentState::Failed,
         };
-        let task = derive_task_outcome(&stop, None, &[], None, None);
+        let task = derive_task_outcome(&stop, None, &[], None, EditIntent::default());
         Self {
             run_id: run_id.into(),
             state,
@@ -918,9 +1174,11 @@ struct Progress {
     last_verification: Option<VerificationOutcome>,
     /// What the provider responses have said about the credential.
     credential: CredentialOutcome,
-    /// The change-request verb found in the question, if any. A run that only
-    /// read files after such a request made no changes - it did not complete it.
-    edit_intent: Option<&'static str>,
+    /// What the question asked for: a change-request verb and/or an explicit
+    /// no-write constraint. A run that only read files after a change request
+    /// made no changes - it did not complete it - while a read-only request
+    /// answered by reads is complete.
+    edit_intent: EditIntent,
 }
 
 impl Progress {
@@ -1582,6 +1840,23 @@ pub async fn run_agent<T: AgentTransport>(
                 continue 'run;
             }
 
+            // The owner may have asked for no writes at all. That is a host
+            // constraint, not a suggestion: a proposed mutation is refused
+            // before anything is staged, whatever the model intended.
+            if progress.edit_intent.read_only
+                && call.tool_kind() == Some(crate::tools::ToolKind::Edit)
+            {
+                group.push(AgentMessage::ToolResult {
+                    call_id: raw.id.clone(),
+                    content: String::from(
+                        "[read-only] Not executed: the request explicitly asked for no file \
+                         changes. Do not propose edits; answer the request from what you have \
+                         already read.",
+                    ),
+                });
+                continue;
+            }
+
             // Provider-bound content needs consent; local trust is not enough.
             if !run_consent.is_authorized() {
                 if run_consent.was_revoked() {
@@ -1594,7 +1869,8 @@ pub async fn run_agent<T: AgentTransport>(
                     &profile.name,
                     &profile.host,
                     &call.label(),
-                );
+                )
+                .with_root(scope.root().display().to_string());
                 emit(
                     events,
                     AgentEvent::ApprovalNeeded {
@@ -3431,5 +3707,41 @@ mod tests {
         assert!(receipt.contains("run=run-1"));
         assert!(receipt.contains("requests=2"));
         assert!(!receipt.contains('\n'));
+    }
+
+    #[test]
+    fn edit_intent_reads_negation_scope_not_just_verbs() {
+        // The recorded reproduction: a read-only investigation.
+        let read_only = edit_intent(
+            "Investigate how Recall protects project information. Use Atlas.\n\
+             Include a table and code excerpts.\n\nDo not modify any files.",
+        );
+        assert_eq!(read_only.verb, None, "{read_only:?}");
+        assert!(read_only.read_only);
+        assert!(!read_only.is_conflict());
+
+        // A scoped prohibition keeps the positive request.
+        let scoped = edit_intent("Fix the failing test in A but do not modify B.");
+        assert_eq!(scoped.verb, Some("fix"));
+        assert!(!scoped.read_only, "{scoped:?}");
+
+        // Informational questions describe, they do not request.
+        assert_eq!(edit_intent("Explain how to modify X.").verb, None);
+        assert_eq!(edit_intent("What files would you change?").verb, None);
+
+        // A plain change request stays one.
+        assert_eq!(edit_intent("Create index.html").verb, Some("create"));
+
+        // Quoted code is data, not an instruction.
+        let quoted = edit_intent("Why does `rm -rf` delete everything? Explain `modify`.");
+        assert_eq!(quoted.verb, None, "{quoted:?}");
+        assert!(!quoted.read_only, "{quoted:?}");
+
+        // A bare negation without a target is still a no-write instruction.
+        assert!(edit_intent("Look around, then do not modify.").read_only);
+
+        // A contradictory instruction is a conflict, never a guess.
+        let conflict = edit_intent("Fix the bug but do not modify any files.");
+        assert!(conflict.is_conflict(), "{conflict:?}");
     }
 }
