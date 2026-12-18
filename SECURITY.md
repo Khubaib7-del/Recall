@@ -4,7 +4,8 @@
 
 Recall has two published previews (`v0.1.0-alpha.1`, `v0.2.0-alpha.1`) and no
 stable release yet. Security fixes are applied to `main` and to the latest
-preview.
+preview. A packaged preview (`0.3.0-beta.1`) is prepared but not published;
+this table changes only when it actually is.
 
 | Version | Supported |
 |---|---|
@@ -253,21 +254,25 @@ included and indexed file counts agree.
 
 ### Release artifacts and installation channels
 
-Nothing is published yet; the first packaged preview is planned after the
-Atlas-in-chat milestone. When it exists, the same `recall` executable will be
-delivered through GitHub Releases (Windows PowerShell installer), npm
-(launcher plus per-platform binary packages) and crates.io (source build). The
-PowerShell installer accepts HTTPS sources only, verifies SHA-256 against the
-release's `SHA256SUMS`, and checks that the executable reports exactly the
-requested version before changing the destination, the previous installation
-or PATH. It records ownership in a manifest (`recall-install.json`), never
-overwrites files it does not own, and an uninstall removes only files whose
-bytes still match that manifest. npm binaries arrive inside registry tarballs
-with no runtime download. Binaries are currently unsigned, so Windows
-SmartScreen and macOS Gatekeeper will warn about them. Report a checksum
-mismatch, a non-HTTPS download, an artifact with unexpected files, a launcher
-that runs a different executable than the one installed, or an install or
-uninstall that touches a file it does not own.
+No package channel is published yet; the first packaged preview
+(`0.3.0-beta.1`) is prepared for owner review. When it is published, the same
+`recall` executable will be delivered through GitHub Releases (Windows
+PowerShell installer), npm (launcher plus per-platform binary packages for
+Windows x64, Linux x64 glibc and macOS ARM64/x64) and crates.io (source build,
+Rust 1.90+). The PowerShell installer accepts HTTPS sources only, verifies
+SHA-256 against the release's `SHA256SUMS`, and checks that the executable
+reports exactly the requested version before changing the destination, the
+previous installation or PATH. It records ownership in a manifest
+(`recall-install.json`), never overwrites files it does not own, and an
+uninstall removes only files whose bytes still match that manifest. npm
+binaries arrive inside registry tarballs with no postinstall download. Each
+archive is bound to its version, source commit, target and SHA-256 by a release
+manifest. Binaries are currently unsigned, so Windows SmartScreen and macOS
+Gatekeeper will warn about them; a matching checksum proves integrity, not
+publisher identity. Report a checksum mismatch, a non-HTTPS download, an
+artifact with unexpected files, a manifest that disagrees with its archive, a
+launcher that runs a different executable than the one installed, or an
+install or uninstall that touches a file it does not own.
 
 ## Handling secrets
 

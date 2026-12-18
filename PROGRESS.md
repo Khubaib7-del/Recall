@@ -3,6 +3,17 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-18 · PR #40: distribution engineering and release candidate
+
+Branch `release/preview-distribution` from verified main `4c0469b` (the 1,085-test baseline was reproduced before any change). Prepares the first three-channel preview for owner-controlled publication; nothing is published and no tag is created.
+
+- **Version (R36-N1).** `0.3.0-beta.1` is set once in `[workspace.package] version`; `Cargo.lock` changed only for the workspace package. Every in-app surface reads `CARGO_PKG_VERSION` (the release executable reports `recall 0.3.0-beta.1`), npm metadata is generated from it and the installer verifies the executable's reported version. The release workflow refuses an existing `v<version>` tag that points at another commit and binds each archive to version, commit, target and SHA-256 in a manifest.
+- **MSRV (R36-N3).** Reproduced: the locked graph needs 1.90 (`tree-sitter-language` 0.1.9 via tree-sitter/tree-sitter-rust) and 1.88 (`globset`/`ignore`), and cargo 1.85.1 refuses the lockfile by name. `rust-version` is now 1.90: the workspace checks (all targets) on 1.90.0 and the packaged crate installs and runs on it. CI pins the declared value and tests both instead of trusting the number.
+- **npm matrix (R36-N2).** Linux ARM64 is removed from the builder and launcher; release mode requires exactly the four built targets, fixture mode is explicit, and binaries are validated for target name, executable name, embedded version and duplicate bytes. The offline install rehearsal checks exact optional dependencies and a prefix with a space and Unicode.
+- **Evidence (local, Windows 11, rustc 1.100.1):** 1,086 workspace tests pass (877 unit, 22 transport, 12 CLI, 37 input pipeline, 33 process, 12 project tools, 24 read-to-edit, 5 real toolchain, 1 recovery restart, 9 render bench, 33 Atlas, 18 verification, 3 doc); formatting and strict Clippy clean; release build; TUI acceptance 5/5; demo and support run; npm launcher/build/matrix tests 17/17; release manifest/tree tests 14/14; npm distribution rehearsal passes; installer rehearsal passes (PowerShell 5.1, every check); `cargo package --list` shows 111 files with no private artifacts, and the unpacked crate installs and runs on stable and on 1.90.
+- **Not verified:** PowerShell 7 locally (not installed; hosted CI runs the installer under it), the full four-target release-mode npm build and the release workflow itself (owner dispatch), macOS/Linux native artifacts, code signing/notarization, and the real Windows console paste/clipboard behavior.
+- **Next:** owner review of the draft PR, then publication by the owner (tag, GitHub prerelease, npm beta, crates.io).
+
 ## 2026-12-18 · PR #39: Windows interaction regressions and integrated acceptance
 
 Branch `fix/windows-interaction-and-acceptance` from verified main `d1b2ddd` (the 1,068-test baseline was reproduced before any change). Inputs: the owner's real Windows terminal acceptance and recording (17 December, reviewed 18 December) plus the independent review list.

@@ -1543,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "recall-agent"
-version = "0.2.0-alpha.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "arboard",
  "cap-std",

@@ -289,14 +289,14 @@ pub fn support_matrix() -> Vec<SupportRow> {
             cli: SupportLevel::Pending,
             desktop: SupportLevel::Pending,
             credential_store: "Windows Credential Manager",
-            notes: "Untested architecture",
+            notes: "Untested architecture; no release artifact is built",
         },
         SupportRow {
             target: "Linux ARM64",
             cli: SupportLevel::Pending,
             desktop: SupportLevel::Pending,
             credential_store: "Secret Service or session-only",
-            notes: "Untested architecture",
+            notes: "Untested architecture; no release artifact is built",
         },
     ]
 }
@@ -442,6 +442,29 @@ mod tests {
             lexical_normalize(&path),
             std::path::PathBuf::from("does-not-exist").join("file.txt")
         );
+    }
+
+    #[test]
+    fn the_support_matrix_never_advertises_an_untested_architecture() {
+        let rows = support_matrix();
+        for row in &rows {
+            if row.target.contains("ARM64") {
+                assert_eq!(
+                    row.cli,
+                    SupportLevel::Pending,
+                    "{} has no release artifact",
+                    row.target
+                );
+                assert!(
+                    row.notes.contains("no release artifact"),
+                    "{} must say why",
+                    row.target
+                );
+            } else {
+                assert_eq!(row.cli, SupportLevel::CiTested, "{}", row.target);
+            }
+        }
+        assert_eq!(rows.len(), 5);
     }
 
     #[test]
