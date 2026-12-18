@@ -22,10 +22,14 @@ env:
 
 jobs:
   verify-version:
-    name: Version contract
+    name: Version and tree contract
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          # Tags are the tree identity: the guard below must see them.
+          fetch-depth: 0
+          fetch-tags: true
       - name: The requested version must match the workspace and the lockfile
         shell: bash
         env:
@@ -49,6 +53,26 @@ jobs:
             echo "::error::Cargo.lock disagrees with Cargo.toml; run cargo update --workspace and commit the lockfile."
             exit 1
           fi
+      - name: An existing tag of this version must be this exact tree
+        shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          # A version string is not tree identity. Refuse when v<version>
+          # already exists locally or remotely and points at another commit;
+          # a tag at HEAD is an intentional rebuild and is allowed.
+          head=$(git rev-parse HEAD)
+          local_tag=$(git rev-parse -q --verify "refs/tags/v$REQUESTED_VERSION^{commit}" || true)
+          remote_tag=""
+          while read -r sha ref; do
+            case "$ref" in
+              "refs/tags/v$REQUESTED_VERSION^{}") remote_tag=$sha ;;
+              "refs/tags/v$REQUESTED_VERSION") if [ -z "$remote_tag" ]; then remote_tag=$sha; fi ;;
+            esac
+          done <<< "$(git ls-remote --tags origin "refs/tags/v$REQUESTED_VERSION*")"
+          echo "head: $head · local tag: ${local_tag:-none} · remote tag: ${remote_tag:-none}"
+          node packaging/release/tree.mjs --version "$REQUESTED_VERSION" --head "$head" --tag "$local_tag" --remote-tag "$remote_tag"
 
   build:
     name: Package (${{ matrix.target }})
@@ -147,6 +171,29 @@ jobs:
           else
             shasum -a 256 "$stage.tar.gz" > "$stage.tar.gz.sha256"
           fi
+      - name: Bind the artifact to version, commit, target and SHA-256
+        shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            archive="recall-$REQUESTED_VERSION-$TARGET.zip"
+            executable="target/release/recall.exe"
+          else
+            archive="recall-$REQUESTED_VERSION-$TARGET.tar.gz"
+            executable="target/release/recall"
+          fi
+          node packaging/release/manifest.mjs create \
+            --version "$REQUESTED_VERSION" \
+            --target "$TARGET" \
+            --commit "$GITHUB_SHA" \
+            --archive "$archive" \
+            --executable "$executable" \
+            --rustc "$(rustc --version)" \
+            --runner "$RUNNER_OS" \
+            --out "$archive.manifest.json"
       - name: Keep the artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -155,33 +202,41 @@ jobs:
             recall-*.zip
             recall-*.tar.gz
             recall-*.sha256
+            recall-*.manifest.json
           if-no-files-found: error
 
   checksums:
-    name: Combined SHA256SUMS
+    name: Combined SHA256SUMS and release manifest
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Combine and verify the per-artifact checksums
+      - name: Verify the complete artifact set and write SHA256SUMS
         shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          cat artifacts/*.sha256 | sort -k2 > artifacts/SHA256SUMS
+          # Exactly the expected set: no missing target, no unexpected or
+          # duplicated asset, no unsafe path, and every manifest must agree
+          # with its archive's name, target, version, commit and SHA-256.
+          node packaging/release/manifest.mjs verify \
+            --dir artifacts \
+            --version "$REQUESTED_VERSION" \
+            --commit "$GITHUB_SHA" \
+            --targets "x86_64-pc-windows-msvc,x86_64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-apple-darwin" \
+            --sums artifacts/SHA256SUMS \
+            --manifest artifacts/RELEASE-MANIFEST.json
           cat artifacts/SHA256SUMS
-          # Every archive must have exactly one entry, and the combined file
-          # must verify against the archives as downloaded.
+          # Independent confirmation of the bytes just described.
           (cd artifacts && sha256sum --check --strict SHA256SUMS)
-          archives=$(ls artifacts/*.zip artifacts/*.tar.gz 2>/dev/null | wc -l)
-          entries=$(wc -l < artifacts/SHA256SUMS)
-          if [ "$archives" -ne "$entries" ]; then
-            echo "::error::$archives archives but $entries checksum entries."
-            exit 1
-          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: SHA256SUMS
-          path: artifacts/SHA256SUMS
+          name: release-metadata
+          path: |
+            artifacts/SHA256SUMS
+            artifacts/RELEASE-MANIFEST.json
