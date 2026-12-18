@@ -57,6 +57,18 @@ fn fit_label(label: &str, width: usize) -> String {
     text
 }
 
+/// The one-sentence reason from a blocked-workspace message, without the
+/// surrounding guidance (the prompt already gives the next action).
+fn blocked_reason(blocked: &str) -> &str {
+    let rest = blocked
+        .strip_prefix("refusing to inspect this location: ")
+        .unwrap_or(blocked);
+    rest.split(". ")
+        .next()
+        .unwrap_or(rest)
+        .trim_end_matches('.')
+}
+
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     let area = frame.area();
     let width = area.width as usize;
@@ -98,7 +110,9 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         layout.directory,
     );
 
-    let mut status = vec![
+    // Credential status only: whether the workspace is usable is a separate
+    // fact, shown on its own row below.
+    let status = vec![
         Span::styled("connection: ", Style::default().fg(theme.muted)),
         Span::styled(
             state.connection.label.clone(),
@@ -109,12 +123,6 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
             }),
         ),
     ];
-    if let Some(blocked) = &state.project_blocked {
-        status.push(Span::styled(
-            format!("  ·  workspace unavailable: {blocked}"),
-            Style::default().fg(theme.rose),
-        ));
-    }
     frame.render_widget(
         Paragraph::new(Line::from(status)).alignment(Alignment::Center),
         layout.status,
@@ -122,10 +130,10 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
 
     // A broad location gets one clear instruction instead of a wall of
     // disabled actions; Open folder is what the focus is on.
-    if state.project_blocked.is_some() {
+    if let Some(blocked) = &state.project_blocked {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "Choose a project folder to start.",
+                "Choose a project folder",
                 Style::default()
                     .fg(theme.peach)
                     .add_modifier(Modifier::BOLD),
@@ -133,6 +141,21 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
             .alignment(Alignment::Center),
             layout.prompt,
         );
+        // The reason gets its own row (the notice row while it is free) so
+        // neither the connection status nor the path pushes it off screen.
+        if area.height >= 12 && state.notice.is_none() {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    fit_label(
+                        &format!("workspace unavailable: {}", blocked_reason(blocked)),
+                        width.saturating_sub(2),
+                    ),
+                    Style::default().fg(theme.rose),
+                )))
+                .alignment(Alignment::Center),
+                layout.notice,
+            );
+        }
     }
 
     for (index, rect) in layout.options.iter().enumerate() {
@@ -240,17 +263,20 @@ pub mod recent {
                     theme.muted
                 })
             };
-            let availability = if entry.available { "" } else { "  [missing]" };
+            let width = inner.width.saturating_sub(2) as usize;
+            // Each part gets its own budget: the path keeps its tail and the
+            // availability marker is never the thing that is cut off.
+            let availability = if entry.available { "" } else { " [missing]" };
             let chat = entry
                 .latest_chat
                 .as_deref()
-                .map(|title| format!("  · {title}"))
+                .map(|title| format!(" · {title}"))
                 .unwrap_or_default();
-            let width = inner.width.saturating_sub(2) as usize;
-            let mut text = format!(" {}  {}{}{}", entry.name, entry.root, chat, availability);
-            if text.chars().count() > width {
-                text = text.chars().take(width).collect();
-            }
+            let prefix = format!(" {}  ", entry.name);
+            let suffix = format!("{chat}{availability}");
+            let budget = width.saturating_sub(prefix.chars().count() + suffix.chars().count());
+            let text = format!("{prefix}{}{suffix}", fit_path(&entry.root, budget));
+            let text = fit_label(&text, width);
             lines.push(Line::from(Span::styled(text, style)));
         }
         frame.render_widget(
@@ -348,7 +374,7 @@ mod tests {
         crate::tui::app::enter_home(&mut state);
         assert_eq!(state.selected, 1, "Open folder is focused");
         let text = screen(&state, 100, 30);
-        assert!(text.contains("Choose a project folder to start."), "{text}");
+        assert!(text.contains("Choose a project folder"), "{text}");
         assert!(text.contains("workspace unavailable"));
         // Settings, connection and help stay reachable.
         assert!(text.contains("Settings"));
@@ -369,6 +395,20 @@ mod tests {
             "opening a folder still works"
         );
         assert!(!home_action_enabled(&state, 3));
+    }
+
+    #[test]
+    fn the_broad_location_reason_has_its_own_row_at_the_minimum_size() {
+        let mut state = AppState::new(true, 100, 30);
+        state.project_blocked = Some(String::from(
+            "refusing to inspect this location: it is your home directory. \
+             Open Recall inside a project directory.",
+        ));
+        crate::tui::app::enter_home(&mut state);
+        let text = screen(&state, 61, 19);
+        assert!(text.contains("connection:"), "{text}");
+        assert!(text.contains("Choose a project folder"), "{text}");
+        assert!(text.contains("it is your home directory"), "{text}");
     }
 
     #[test]

@@ -1391,6 +1391,31 @@ fn draw_conversation(
     frame.render_widget(Paragraph::new(footer_line(state, theme)), rects.footer);
 }
 
+/// The one-row notification area for the current state. Shared by rendering
+/// and pointer hit-testing so a click always lands on the notice it shows.
+pub fn notice_rect(state: &AppState, area: Rect) -> Rect {
+    let composer_layout = state.composer_layout();
+    let rects = layout::workspace(
+        area.width,
+        area.height,
+        state.sidebar_open,
+        state.sidebar_docked(),
+        composer_layout.visible_rows as u16,
+    );
+    if state.transcript.is_empty() && state.composer.is_empty() {
+        let home_rects =
+            layout::home_layout(rects.conversation, composer_layout.visible_rows as u16);
+        Rect {
+            x: rects.conversation.x,
+            y: home_rects.composer.y.saturating_sub(1),
+            width: rects.conversation.width,
+            height: 1,
+        }
+    } else {
+        rects.status
+    }
+}
+
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut TranscriptCache) {
     // One geometry for rendering and hit-testing: a docked sidebar shrinks the
     // conversation column, an overlay drawer floats above it. The composer's
@@ -1417,14 +1442,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme, cache: &mut Tran
 
     // One notification row immediately above the composer, wherever the
     // composer is; the activity line takes the status row otherwise.
-    let notice_rect = home_rects
-        .map(|home| Rect {
-            x: rects.conversation.x,
-            y: home.composer.y.saturating_sub(1),
-            width: rects.conversation.width,
-            height: 1,
-        })
-        .unwrap_or(rects.status);
+    let notice_rect = notice_rect(state, frame.area());
     if let Some(notice) = &state.notice {
         frame.render_widget(
             Paragraph::new(crate::tui::render::notice::line(

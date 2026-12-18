@@ -152,35 +152,50 @@ pub fn session_row_at(state: &AppState, column: u16, row: u16) -> Option<usize> 
     }
 }
 
+/// Whether the pointer is on the search/filter row, which is also the mouse
+/// clear action for an applied filter.
+pub fn search_row_at(state: &AppState, column: u16, row: u16) -> bool {
+    let rect = sidebar_rect(state, Rect::new(0, 0, state.width, state.height));
+    column < rect.width.saturating_sub(1) && row == rect.y + NEW_CHAT_ROW + 1
+}
+
 /// Footer hints that fit the available width. Narrow sidebars get compact
 /// variants, and the final guard truncates with an ellipsis so text is never
 /// silently clipped mid-word.
 pub fn footer_lines(state: &AppState, width: usize) -> Vec<String> {
-    let compact = width < 26;
+    let compact = width < 20;
     let hint = match state.sidebar_mode {
         SidebarMode::Browse => {
-            if compact {
+            if !state.sidebar_search.trimmed().is_empty() {
+                if compact {
+                    String::from(" Esc clear · ^B close")
+                } else {
+                    String::from(" Esc clears filter · ^B closes")
+                }
+            } else if compact {
                 String::from(" Enter r d n")
             } else {
-                String::from(" Enter open · r rename · d delete · n new")
+                // Fits the default sidebar width with every shortcut intact.
+                String::from(" Enter r rename d del n new")
             }
         }
         SidebarMode::Search => {
             if compact {
                 String::from(" type · Enter · Esc")
             } else {
-                String::from(" type to filter · Enter apply · Esc")
+                String::from(" filter · Enter apply · Esc")
             }
         }
         SidebarMode::Rename => {
             if compact {
                 String::from(" title · Enter · Esc")
             } else {
-                String::from(" new title · Enter save · Esc")
+                String::from(" new title · Enter · Esc")
             }
         }
         SidebarMode::ConfirmDelete => {
-            // The exact target, fixed when the confirmation opened.
+            // The exact target, fixed when the confirmation opened. The
+            // action comes first so a long title cannot truncate it away.
             let title = state
                 .sidebar_delete
                 .as_ref()
@@ -189,7 +204,7 @@ pub fn footer_lines(state: &AppState, width: usize) -> Vec<String> {
             if compact {
                 String::from(" Enter/y delete")
             } else {
-                format!(" delete \u{201c}{title}\u{201d}? Enter/y · any key cancels")
+                format!(" Enter/y deletes \u{201c}{title}\u{201d}")
             }
         }
     };
@@ -356,27 +371,47 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         ]),
         Line::from(Span::styled(" + New chat", new_chat_style)),
     ];
-    let search_style = if state.sidebar_mode == SidebarMode::Search {
+    let search_active = state.sidebar_mode == SidebarMode::Search;
+    let query = state.sidebar_search.trimmed();
+    let search_style = if search_active {
         Style::default().fg(theme.peach)
-    } else {
+    } else if query.is_empty() {
         Style::default().fg(theme.muted)
+    } else {
+        // An applied filter is its own visible state, not an empty prompt.
+        Style::default().fg(theme.mint)
     };
+    let cursor = if search_active { "▏" } else { "" };
+    let clear = if query.is_empty() { "" } else { " ×" };
     lines.push(Line::from(Span::styled(
-        format!(" / {}", state.sidebar_search.text()),
+        format!(" / {}{cursor}{clear}", state.sidebar_search.text()),
         search_style,
     )));
 
     let filtered = state.filtered_sessions();
     if filtered.is_empty() {
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            " No conversations yet.",
-            Style::default().fg(theme.muted),
-        )));
-        lines.push(Line::from(Span::styled(
-            " Ask something to start one.",
-            Style::default().fg(theme.muted),
-        )));
+        if query.is_empty() {
+            lines.push(Line::from(Span::styled(
+                " No conversations yet.",
+                Style::default().fg(theme.muted),
+            )));
+            lines.push(Line::from(Span::styled(
+                " Ask something to start one.",
+                Style::default().fg(theme.muted),
+            )));
+        } else {
+            // Emptiness caused by the filter is stated as such: the stored
+            // conversations are not gone.
+            lines.push(Line::from(Span::styled(
+                format!(" No results for \u{201c}{query}\u{201d}."),
+                Style::default().fg(theme.muted),
+            )));
+            lines.push(Line::from(Span::styled(
+                " Esc or × clears the filter.",
+                Style::default().fg(theme.muted),
+            )));
+        }
     } else {
         let rows = sidebar_rows(state);
         let visible = list_rows(state);
@@ -680,6 +715,45 @@ mod tests {
         assert_ne!(active.bg, theme.peach, "active is not the selected fill");
         assert_eq!(selected.bg, theme.peach, "selected is filled");
         assert_eq!(hovered.bg, theme.iris, "hover is its own color");
+    }
+
+    #[test]
+    fn filtered_emptiness_is_stated_as_a_filter_not_an_empty_history() {
+        use crate::tui::text::TextBuffer;
+        use crate::tui::theme::Theme;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut state = AppState::new(true, 100, 30);
+        state.screen = crate::tui::app::Screen::Chat;
+        state.sidebar_open = true;
+        state.sessions = vec![StoredSession {
+            id: String::from("s0"),
+            project: String::from("recall"),
+            title: String::from("kept conversation"),
+            model: String::from("m"),
+            created_at: 0,
+            updated_at: 0,
+        }];
+        state.sidebar_search = TextBuffer::with_text("absent");
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+        terminal
+            .draw(|frame| draw(frame, &state, &Theme::graphite()))
+            .expect("draw");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("No results for"), "{text}");
+        assert!(
+            !text.contains("No conversations yet"),
+            "a filter is not an empty history: {text}"
+        );
+        // The visible × row is the mouse clear action.
+        assert!(search_row_at(&state, 5, NEW_CHAT_ROW + 1));
+        assert!(!search_row_at(&state, 5, NEW_CHAT_ROW));
     }
 
     #[test]
