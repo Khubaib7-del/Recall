@@ -56,17 +56,63 @@ jobs:
         run: cargo run --locked --bin recall -- demo
         shell: bash
 
+  msrv:
+    name: MSRV (declared minimum rust-version)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Read the declared minimum and install exactly that toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          declared=$(sed -n '/^\[workspace.package\]/,/^\[/p' Cargo.toml | sed -n 's/^rust-version = "\(.*\)"/\1/p' | head -n1)
+          if [ -z "$declared" ]; then
+            echo "::error::Cargo.toml declares no rust-version."
+            exit 1
+          fi
+          echo "declared minimum: $declared"
+          rustup toolchain install "$declared" --profile minimal
+          rustup default "$declared"
+          actual=$(rustc --version | awk '{print $2}' | cut -d. -f1,2)
+          if [ "$actual" != "$declared" ]; then
+            echo "::error::installed Rust $actual does not match the declared minimum $declared."
+            exit 1
+          fi
+      - name: Cache Cargo and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: msrv-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+      - name: The locked workspace builds on the minimum
+        run: cargo check --locked --workspace --all-targets
+        shell: bash
+      - name: The packaged source installs and runs on the minimum
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo package -p recall-agent --locked
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/p' Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -n1)
+          root="$RUNNER_TEMP/msrv-install"
+          cargo install --locked --path "target/package/recall-agent-$version" --root "$root"
+          "$root/bin/recall" --version
+          "$root/bin/recall" demo > /dev/null
+
   packaging:
     name: Packaging metadata
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Launcher unit tests
-        run: node --test packaging/npm/test/launcher.test.mjs
+      - name: Packaging unit tests
+        run: node --test packaging/npm/test/*.test.mjs packaging/release/test/*.test.mjs
       - name: JavaScript syntax
         run: |
           node --check packaging/npm/launcher.js
           node --check packaging/npm/build.mjs
+          node --check packaging/release/manifest.mjs
+          node --check packaging/release/tree.mjs
       - name: Workflow runner labels are supported
         run: |
           set -euo pipefail
