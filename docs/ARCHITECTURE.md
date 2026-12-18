@@ -360,7 +360,7 @@ It is independent of the TUI, any model provider and any desktop framework:
    operation it bounds (program launches through a `LaunchBudget` hook reserved
    before dispatch), and successful revisions are charged like failed ones.
    Each revision is a new proposal; a passing one is then re-approved by the
-   owner, bound to the exact bytes and evidence, and its live inputs are
+   owner, bound to the proposal digests and evidence, and its live inputs are
    recomputed before the write. A changed subset is re-verified first.
 
 The engine exposes `invalidate_after_application`, which re-indexes exactly
@@ -495,7 +495,8 @@ not tree identity: the workflow refuses an existing tag of the same version
 that points at another commit, and every archive is bound to its commit,
 target and SHA-256 ([ADR 0031](adr/0031-preview-distribution-version-msrv-and-manifests.md)).
 The declared minimum Rust version (1.90) is tested on that exact toolchain in
-CI. Nothing is published yet; see [docs/RELEASING.md](RELEASING.md).
+CI. The first preview, `0.3.0-beta.1`, is published on GitHub Releases, npm
+(under the `beta` tag) and crates.io; see [docs/RELEASING.md](RELEASING.md).
 
 ## Interactive session
 

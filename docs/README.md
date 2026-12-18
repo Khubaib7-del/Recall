@@ -11,7 +11,7 @@ kept outside this repository.
 | [VERIFICATION.md](VERIFICATION.md) | Compile-and-test verification: lifecycle, outcomes, platform guarantees, acceptance commands |
 | [RELEASING.md](RELEASING.md) | Versioning, release readiness and the maintainer procedure |
 | [adr/](adr/) | Architecture decision records |
-| [media/](media/) | Demonstration media, hosting instructions and recording checklist |
+| [media/](media/) | Demonstration video, poster, measured context figures and recording checklist |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | Branch, commit, PR and check expectations |
 | [../SECURITY.md](../SECURITY.md) | Supported versions, private reporting, credential handling |
 | [../PROGRESS.md](../PROGRESS.md) | Current status and continuity between sessions |

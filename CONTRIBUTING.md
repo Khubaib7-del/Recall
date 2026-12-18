@@ -1,10 +1,15 @@
 # Contributing to Recall
 
-Thanks for your interest. Recall is an early-stage project: the engine has a
-first implemented slice (the terminal workspace, local conversation history
-and the offline evidence pipeline), so the most useful contributions right now
-are design discussions, documentation fixes and small, well-tested code
-changes.
+Thanks for your interest. Recall is an early-stage project with a published
+beta (`0.3.0-beta.1`): the engine already covers the terminal workspace,
+project tools, the Atlas source graph, reviewed and compiler-verified edits
+with recovery checkpoints, and three distribution channels. The most useful
+contributions right now are design discussions, documentation fixes and small,
+well-tested code changes.
+
+Try the beta with `npm install -g recall-agent@beta`,
+`cargo install recall-agent --version 0.3.0-beta.1 --locked`, or the Windows
+installer attached to the [release](https://github.com/Khubaib7-del/Recall/releases).
 
 ## Ground rules
 

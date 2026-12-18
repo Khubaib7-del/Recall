@@ -14,9 +14,8 @@ formats.
 - `PATCH` for backward-compatible fixes.
 - Pre-release identifiers (`-alpha.N`, `-beta.N`, `-rc.N`) until the engine
   contract is stable. `v0.1.0-alpha.1` was the first preview;
-  `v0.2.0-alpha.1` is the latest published one. `0.3.0-beta.1` is the proposed
-  first packaged preview, pending owner approval and publication. Existing
-  annotated tags are immutable.
+  `v0.3.0-beta.1` (18 December 2026) is the latest published one and the first
+  with packaged binaries. Existing annotated tags are immutable.
 
 The minimum supported Rust version is declared once (`rust-version` in
 `[workspace.package]`) and is currently **1.90**, verified by compiling the
@@ -48,23 +47,31 @@ available.
 
 ## Distribution channels
 
-Three installation channels are planned, all delivering the same native
-`recall` executable built from one Rust engine:
+Three installation channels are published for `0.3.0-beta.1`, all delivering
+the same native `recall` executable built from one Rust engine:
 
 | Channel | Platform | Mechanism | Status |
 |---|---|---|---|
-| PowerShell installer | Windows x64 | Downloads the verified GitHub release archive | Rehearsed locally, not published |
-| npm | Windows x64, Linux x64 (glibc), macOS ARM64/x64 | Launcher package plus per-platform binary packages | Rehearsed locally, not published |
-| Cargo (crates.io) | Windows, Linux, macOS | Builds from source with the user's Rust toolchain (1.90+) | Rehearsed locally, not published |
+| PowerShell installer | Windows x64 | Downloads the verified GitHub release archive | Published 2026-12-18 |
+| npm | Windows x64, Linux x64 (glibc), macOS ARM64/x64 | Launcher package plus per-platform binary packages | Published 2026-12-18 (beta tag) |
+| Cargo (crates.io) | Windows, Linux, macOS | Builds from source with the user's Rust toolchain (1.90+) | Published 2026-12-18 |
 
 GitHub Releases hosts the versioned native artifacts for the installer and for
 manual downloads. There is no Homebrew formula, MSI or other package manager.
 
-**No package channel is published yet.** Two GitHub prereleases
-(`v0.1.0-alpha.1`, `v0.2.0-alpha.1`) exist with no attached binaries. The first
-packaged preview is prepared as `0.3.0-beta.1` for owner review; it is not
-published and no channel command works yet. Until publication the only working
-installation is from source:
+**All three channels are published for `0.3.0-beta.1`** (18 December 2026).
+Earlier GitHub prereleases (`v0.1.0-alpha.1`, `v0.2.0-alpha.1`) have no
+attached binaries. npm carries the beta under the `beta` tag because `latest`
+points at a staging placeholder - keep `@beta` explicit in every instruction
+until a stable release replaces it.
+
+| Channel | One-line command |
+|---|---|
+| Windows PowerShell | `powershell -ExecutionPolicy Bypass -Command "iwr https://github.com/Khubaib7-del/Recall/releases/download/v0.3.0-beta.1/install.ps1 -OutFile $env:TEMP\recall-install.ps1; & $env:TEMP\recall-install.ps1 -Version 0.3.0-beta.1"` |
+| npm | `npm install -g recall-agent@beta` |
+| Cargo | `cargo install recall-agent --version 0.3.0-beta.1 --locked` |
+
+Without a registry:
 
 ```powershell
 git clone https://github.com/Khubaib7-del/Recall.git
@@ -72,31 +79,18 @@ cd Recall
 cargo install --locked --path crates/recall
 ```
 
-The commands each channel will use after publication (all **pending**):
-
-| Channel | One-line command |
-|---|---|
-| Windows PowerShell | `powershell -ExecutionPolicy Bypass -Command "iwr https://raw.githubusercontent.com/Khubaib7-del/Recall/v0.3.0-beta.1/scripts/install.ps1 -OutFile $env:TEMP\recall-install.ps1; & $env:TEMP\recall-install.ps1 -Version 0.3.0-beta.1"` |
-| npm | `npm install -g recall-agent@0.3.0-beta.1` |
-| Cargo | `cargo install recall-agent --version 0.3.0-beta.1 --locked` |
-
 ## Package names
 
-Checked against the public registries on 2026-12-14 (point-in-time evidence;
-verify again before publishing):
+Checked against the public registries on 2026-12-14 (point-in-time evidence):
 
 | Name | crates.io | npm |
 |---|---|---|
 | `recall` | Taken (pimlabs) | Taken (fouad) |
 | `recall-cli` | Taken (OriginalMHV) | Taken (srcspider) |
-| `recall-agent` | Available | Available |
+| `recall-agent` | Owned by this project | Owned by this project |
 | `recall-code` | Available | Available |
 
-The recommended registry name is `recall-agent` on both registries, because
-the same name then works everywhere. `recall-code` is the alternative. An
-owner-scoped npm package (for example `@<owner>/recall`) may be preferable once
-the owner confirms their npm username - it is not assumed to equal the GitHub
-username. The Cargo package can be renamed independently; the executable stays
+`recall-agent` is the published name on both registries. The executable stays
 `recall` and the Rust library stays `recall`.
 
 ## Native artifacts
@@ -193,9 +187,11 @@ cargo install --locked --path target\package\recall-agent-<version> --root <temp
 cargo +1.90 install --locked --path target\package\recall-agent-<version> --root <temporary directory>
 ```
 
-## Maintainer checklist for the first preview
+## Maintainer checklist for a preview
 
-Only after the roadmap milestones, acceptance and an explicit owner decision:
+The first preview (`0.3.0-beta.1`) followed this checklist and was published on
+2026-12-18; keep it for the next release. Only after the roadmap milestones,
+acceptance and an explicit owner decision:
 
 1. **Freeze the commit.** Merge every needed change, then verify `main` at the
    exact commit. Re-run on that commit: formatting, strict Clippy, the locked
@@ -229,8 +225,7 @@ Only after the roadmap milestones, acceptance and an explicit owner decision:
    that actually work. If a channel fails, stop promotion, keep the tag and say
    which channels are unavailable. Use a new version for changed artifacts.
 
-Owner-specific inputs still needed: the npm username (scope decision), the
-crates.io account confirmation, and a decision on Windows code signing / macOS
+Owner-specific input still needed: a decision on Windows code signing / macOS
 notarization (without them SmartScreen and Gatekeeper warn about the unsigned
 binary; matching checksums prove integrity, not publisher identity).
 

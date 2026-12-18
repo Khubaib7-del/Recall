@@ -8,18 +8,18 @@ testable and useful.
 
 ## Where we are
 
-`v0.2.0-alpha.1` is the latest published preview; `0.3.0-beta.1` is the
-proposed first packaged preview, prepared but not published. The main branch
-through PR #39 (`4c0469b`) includes project tools, reviewed edits, process
-containment with typed execution approvals, offline Rust graph queries, local
-packaging preparation, agent-driven verification with bounded repair and a
+`v0.3.0-beta.1` is the latest published preview (18 December 2026, on GitHub
+Releases, npm under the `beta` tag and crates.io); no stable release exists
+yet. The main branch through PR #40 (`92cfb72`) includes project tools,
+reviewed edits, process containment with typed execution approvals, offline
+Rust graph queries, agent-driven verification with bounded repair and a
 separate final write approval, recovery checkpoints with an explicit
 `/recover` prompt, a measured activity line, Atlas in the agent and the
 terminal, the privacy, integrity and terminal-performance stabilization passes,
-and the Windows interaction corrections with the integrated engine acceptance
-(Windows isolation remains unavailable and is refused). PR #40 prepares
-distribution: one preview version, a verified Rust 1.90 minimum and
-manifest-bound release artifacts. Public live evidence is pending.
+the Windows interaction corrections with the integrated engine acceptance,
+and the three-channel distribution with one preview version, a verified Rust
+1.90 minimum and manifest-bound release artifacts (Windows isolation remains
+unavailable and is refused). Public live model evidence is still pending.
 
 | # | Milestone | Status | Exit condition |
 |---|---|---|---|
@@ -50,9 +50,9 @@ evidence.
 
 | Target | CLI | Desktop | Credential store | Notes |
 |---|---|---|---|---|
-| Windows x64 | CI-tested | Pending | Windows Credential Manager | Primary development platform; clean-machine run not yet recorded |
-| macOS (Apple Silicon / Intel) | CI-tested | Pending | Keychain | CI build and test only so far |
-| Linux x64 | CI-tested | Pending | Secret Service or session-only | Headless sessions fall back to session-only credentials |
+| Windows x64 | CI-tested | Pending | Windows Credential Manager | Primary development platform; beta installer tested; clean-machine run not recorded |
+| macOS (Apple Silicon / Intel) | CI-tested | Pending | Keychain | CI build and test only; beta artifacts published, no manual run yet |
+| Linux x64 | CI-tested | Pending | Secret Service or session-only | Headless sessions fall back to session-only credentials; beta artifacts published |
 | Windows ARM64 | Pending | Pending | Windows Credential Manager | Untested architecture; no release artifact |
 | Linux ARM64 | Pending | Pending | Secret Service or session-only | Untested architecture; no release artifact |
 
@@ -86,22 +86,13 @@ numbers change. The capability table above has its own numbering.
 
 | Target PR | Work | Acceptance |
 |---|---|---|
-| 29 | Atlas correction and local packaging | Restore a renamed definition and compare incremental callers with a fresh scan. Rehearse installation without publishing. |
-| 30 | Containment and permissions | Check process descendants, resource limits and access policies on each supported platform. |
-| 31 | Agent verification | Run authorized checks on a disposable project and bind results to the exact proposed changes. |
-| 32 | Bounded repair | Merged | Use diagnostics to retry within budget and verify the new snapshot. |
-| 33 | End-to-end acceptance | Merged | Demonstrate a failed check, repair, passing tests and owner-approved application on a real project. |
-| 34 | Checkpoints | Merged | Resume after interruption without repeating a write. |
-| 35 | Atlas in chat | Merged (#35) | Ask for callers and dependencies in natural language, or use `/atlas`; cite current source spans, disclose ambiguity and keep trust and sharing separate. |
-| 36 | Stabilization and audit | This PR | Budget-aware completion, evidence reuse, truthful clocks and diagnostics; a comprehensive audit of PRs #1-35 with release-blocking findings classified. |
-| 37-39 | Remaining stabilization | This PR | TUI/interaction, engine integrity and security corrections from the audit, then Windows interaction regressions plus the integrated engine acceptance. |
-| 40 | Distribution readiness | This PR | One preview version, truthful MSRV with pinned CI, npm platform metadata and manifest-bound release artifacts. |
-| 41+ | Deferred milestones | Planned | Durable jobs, reconciliation, rewind, resource accounting and fault injection resume in order after distribution. |
-| 41–43 | Project memory | Persistent Atlas, reuse before writing and change-impact analysis, respectively. |
+| 36-40 | Stabilization and distribution | Merged: budget-aware completion, truthful clocks, TUI and engine corrections, Windows interaction acceptance, one preview version with a tested MSRV and manifest-bound release artifacts. |
+| 41+ | Deferred milestones | Planned: durable jobs, reconciliation, rewind, resource accounting and fault injection resume in order after distribution. |
+| - | Project memory | Design slots for persistent Atlas graph memory, reuse before writing and change-impact analysis. |
 
-The first packaged preview is targeted after the Atlas chat milestone.
-See [release conditions](RELEASING.md). The long-context comparison still
-needs matched runs and replay evidence.
+The beta is published; the next milestone is project memory (persistent Atlas
+and decision export). See [release conditions](RELEASING.md) for the stable
+release.
 
 ## Outstanding after agent verification
 
