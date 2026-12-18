@@ -1010,8 +1010,10 @@ pub fn activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
         })
     };
     if let Some(usage_text) = usage_text {
+        // The figure is this run's cumulative provider-reported usage, not a
+        // single request's: say so.
         tail.push(Span::styled(
-            format!("  · tokens {usage_text}"),
+            format!("  · run tokens {usage_text}"),
             Style::default().fg(theme.muted),
         ));
     }
