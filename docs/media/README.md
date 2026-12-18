@@ -12,8 +12,9 @@ after the section of the README that uses it.
 | `recall-demo-poster.png` | 1920x1080 still from the demonstration (the apply review with the verification receipt) | A frame of `recall-demo.mp4` |
 
 The README shows the poster and links it to the video file. GitHub Markdown
-does not embed a committed video inline, so no inline playback is claimed; the
-file link opens the video in GitHub's file viewer.
+does not embed a committed video inline, so no inline playback is claimed: the
+link opens the committed video file on GitHub, where it can be downloaded or
+played by the viewer if the browser supports it.
 
 ## What the demonstration shows
 

@@ -25,7 +25,7 @@ Recall treats that as an engineering problem. Evidence is tied to the exact snap
   <a href="docs/media/recall-demo.mp4"><img src="docs/media/recall-demo-poster.png" alt="Recall's apply review: a verified ticket-pricing patch with its Cargo test receipt" width="100%"></a>
 </p>
 
-<p align="center"><sub>60 s · a real Savant session on Windows · click the poster to open the recording</sub></p>
+<p align="center"><sub>60 s · a real Savant session on Windows · click the poster to open the video file</sub></p>
 
 The recording follows one change end to end: two failing tests in a Rust ticket-pricing project, a request to fix `ticket_total` without touching the tests, the proposed diff, separate approvals for sharing content, running Cargo and applying the patch, then three passing tests and a clean Clippy run.
 
