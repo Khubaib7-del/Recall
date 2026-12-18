@@ -3,6 +3,17 @@
 Continuity file for development sessions. One entry per session, newest
 first. Keep it short: what changed, the evidence, and the next step.
 
+## 2026-12-19 · PR #41: launch documentation and competition README
+
+Branch `docs/launch-and-competition-readme` from verified main `92cfb72` (the PR #40 merge). Documentation only; no engineering change. The owner published `0.3.0-beta.1` on 18 December - GitHub prerelease with the PowerShell installer, npm under the `beta` tag, crates.io - and this PR reconciles the public tree with that fact.
+
+- **README.** Rewritten around the published beta: one banner, the tagline, CI/release/npm/crates.io/Rust/license badges, the approved 60.6 s demonstration video and poster (poster links to the file; no inline playback claimed), verified install commands per channel, quickstart with project selection, account connection and the trust model, the inspect/share/propose/review/verify/repair/apply/recover workflow, Atlas evidence selection with the recorded offline measurements (106 indexed files, 4,421 symbols, 27,718 edges, 74 skipped, 9,016 evidence bytes over 11 files, 3,021,676 full-context bytes at a 4,194,304-byte budget - labelled offline context construction, bytes not tokens), a module-level architecture diagram, the permission/privacy/platform matrix, the roadmap, a Savant development/runtime section with a reproducible offline example and an opt-in live one, and the Subquadratic Contextmaxxing Competition section. Long references are collapsed.
+- **Media.** `docs/media/recall-demo.mp4` (60.6 s, 1920x1080, 30 fps, H.264, 1.63 MB) and `docs/media/recall-demo-poster.png` replace the obsolete 72 s workspace still.
+- **Reconciliation.** SECURITY, ROADMAP, ARCHITECTURE, RELEASING, the docs index and CONTRIBUTING now state the published channels instead of pending ones. The byte-preservation claim became the actual guarantee (the checkout is not written before the final approval), and the platform notes distinguish CI-tested from manually verified.
+- **Limitations kept.** Windows filesystem/network confinement is unavailable (unconfined execution needs an explicit approval), Atlas relationships are syntactic and heuristic, native Unix npm installation is not independently verified, and the binaries are unsigned.
+- **Evidence (local, Windows 11):** formatting and strict Clippy clean; 1,086 workspace tests pass; the offline demo runs; every relative Markdown link in the tracked documents resolves.
+- **Next:** owner review of the draft PR.
+
 ## 2026-12-18 · PR #40: distribution engineering and release candidate
 
 Branch `release/preview-distribution` from verified main `4c0469b` (the 1,085-test baseline was reproduced before any change). Prepares the first three-channel preview for owner-controlled publication; nothing is published and no tag is created.

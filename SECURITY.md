@@ -2,15 +2,15 @@
 
 ## Supported versions
 
-Recall has two published previews (`v0.1.0-alpha.1`, `v0.2.0-alpha.1`) and no
-stable release yet. Security fixes are applied to `main` and to the latest
-preview. A packaged preview (`0.3.0-beta.1`) is prepared but not published;
-this table changes only when it actually is.
+Recall has three published previews (`v0.1.0-alpha.1`, `v0.2.0-alpha.1`,
+`v0.3.0-beta.1`) and no stable release yet. Security fixes are applied to
+`main` and to the latest preview.
 
 | Version | Supported |
 |---|---|
 | `main` (pre-release) | Yes, best effort |
-| `v0.2.0-alpha.1` | Yes, until a newer preview supersedes it |
+| `v0.3.0-beta.1` | Yes, until a newer preview supersedes it |
+| `v0.2.0-alpha.1` | Superseded |
 | `v0.1.0-alpha.1` | Superseded |
 
 ## Reporting a vulnerability
@@ -54,8 +54,9 @@ directory handle, so paths that escape the workspace - including through
 symlinks, junctions or Windows device paths - are refused. Credential stores,
 environment files, private keys, Recall runtime data and internal research
 material are excluded even when requested by name. This scoping is a
-filesystem boundary, not a process sandbox: it does not execute code and makes
-no containment claim for code execution, which remains a later milestone.
+filesystem boundary, not a process sandbox: the project tools do not execute
+code. Code execution exists only in the separate verification path, with its
+own approvals and containment (below).
 
 Workspace trust authorizes local inspection only. Four authorizations stay
 separate and none implies another: local project inspection (`/project
@@ -80,11 +81,11 @@ The snapshot copies the current working tree (including uncommitted changes),
 respects the same exclusion policy as the read tools, never follows links, and
 is bounded in files, bytes and time. Its deterministic manifest is re-checked
 before execution and before a result is attached; a changed input invalidates
-the result. The checkout is byte-identical until the owner separately approves
+the result. The checkout is never written until the owner separately approves
 the final application.
 
 The owner makes two distinct decisions: which patches are verified, and -
-after verification - whether the exact verified bytes may be written. The
+after verification - whether the verified change may be written. The
 final approval shows the complete diff, the actual stage results, bounded
 diagnostics, the repair history and policy warnings, and is bound to the
 proposal digests and the evidence; an answer bound to anything else is
@@ -254,12 +255,12 @@ included and indexed file counts agree.
 
 ### Release artifacts and installation channels
 
-No package channel is published yet; the first packaged preview
-(`0.3.0-beta.1`) is prepared for owner review. When it is published, the same
-`recall` executable will be delivered through GitHub Releases (Windows
+The `recall` executable is delivered through GitHub Releases (Windows
 PowerShell installer), npm (launcher plus per-platform binary packages for
 Windows x64, Linux x64 glibc and macOS ARM64/x64) and crates.io (source build,
-Rust 1.90+). The PowerShell installer accepts HTTPS sources only, verifies
+Rust 1.90+). `0.3.0-beta.1` was published on 2026-12-18; npm carries it under
+the `beta` tag because the `latest` tag points at a staging placeholder. The
+PowerShell installer accepts HTTPS sources only, verifies
 SHA-256 against the release's `SHA256SUMS`, and checks that the executable
 reports exactly the requested version before changing the destination, the
 previous installation or PATH. It records ownership in a manifest
