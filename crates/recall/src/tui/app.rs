@@ -2344,6 +2344,21 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                 Screen::Chat if state.recovery.is_some() => {}
                 Screen::Chat if state.preferences_open => {}
                 Screen::Chat if state.palette_open => state.palette_query.insert(&text),
+                // A paste while the sidebar filter or rename field is active
+                // edits that field, never the hidden composer.
+                Screen::Chat
+                    if state.sidebar_open
+                        && !state.composer_focused
+                        && matches!(
+                            state.sidebar_mode,
+                            SidebarMode::Search | SidebarMode::Rename
+                        ) =>
+                {
+                    state.sidebar_search.insert(&text);
+                    if state.sidebar_mode == SidebarMode::Search {
+                        normalize_sidebar(state);
+                    }
+                }
                 Screen::Chat => state.composer.insert(&text),
                 // A pasted path is one insertion; it never navigates by itself.
                 Screen::Picker
@@ -2605,6 +2620,24 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                             return Vec::new();
                         }
                     }
+                    if state.notice.is_some() && (!state.sidebar_open || state.sidebar_docked()) {
+                        // A truncated notice keeps its full text one click away.
+                        let area = ratatui::layout::Rect::new(0, 0, state.width, state.height);
+                        let notice = crate::tui::render::chat::notice_rect(state, area);
+                        if column >= notice.x
+                            && column < notice.x + notice.width
+                            && row >= notice.y
+                            && row < notice.y + notice.height
+                        {
+                            if let Some(notice) = state.notice.take() {
+                                state.tool_output = Some(OutputPanel::info(
+                                    "notice · full text",
+                                    vec![notice.text],
+                                ));
+                            }
+                            return Vec::new();
+                        }
+                    }
                     if state.sidebar_open {
                         let sidebar = state.workspace_rects().sidebar;
                         let inside_sidebar = column >= sidebar.x
@@ -2633,6 +2666,18 @@ pub fn reduce(state: &mut AppState, event: AppEvent) -> Vec<Effect> {
                             }
                             if row == crate::tui::render::sidebar::NEW_CHAT_ROW {
                                 return new_chat_from_sidebar(state);
+                            }
+                            if crate::tui::render::sidebar::search_row_at(state, column, row) {
+                                // The visible × is the mouse clear action; an
+                                // empty search row focuses deliberate search.
+                                if state.sidebar_search.trimmed().is_empty() {
+                                    state.sidebar_mode = SidebarMode::Search;
+                                    return Vec::new();
+                                }
+                                clear_sidebar_filter(state);
+                                return vec![Effect::RefreshSessions {
+                                    query: String::new(),
+                                }];
                             }
                             if let Some(index) =
                                 crate::tui::render::sidebar::session_row_at(state, column, row)
@@ -3046,7 +3091,8 @@ pub fn switch_workspace(
     state.scroll_top = 0;
     state.max_scroll = 0;
     state.follow_tail = true;
-    state.composer.clear();
+    // The draft is the owner's own text, not workspace state: it stays in the
+    // composer for explicit review and is never sent by a switch.
     state.parked_draft = None;
     state.saved_viewports.clear();
     state.sessions.clear();
@@ -3096,7 +3142,7 @@ pub fn switch_workspace(
         state.notify(
             NoticeKind::Warning,
             format!(
-                "Workspace: {} ({}). The previous draft was discarded.",
+                "Workspace: {} ({}). Your draft was kept for review and was not sent.",
                 state.project,
                 state.project_dir.display()
             ),
@@ -4153,8 +4199,12 @@ pub fn replace_sessions(state: &mut AppState, sessions: Vec<crate::session_store
 fn new_chat_from_sidebar(state: &mut AppState) -> Vec<Effect> {
     if start_new_conversation(state) {
         state.notify(NoticeKind::Info, "New conversation.");
+        vec![Effect::RefreshSessions {
+            query: String::new(),
+        }]
+    } else {
+        Vec::new()
     }
-    Vec::new()
 }
 
 fn open_selected_session(state: &mut AppState) -> Vec<Effect> {
@@ -4270,7 +4320,20 @@ fn sidebar_key(state: &mut AppState, key: Key) -> Vec<Effect> {
             }
         },
         SidebarMode::Browse => match key {
-            Key::Esc | Key::CtrlB | Key::Char('q') => {
+            Key::Esc => {
+                // With a filter applied, Escape clears it (the visible state)
+                // before it closes the sidebar; Ctrl+B always closes.
+                if !state.sidebar_search.trimmed().is_empty() {
+                    clear_sidebar_filter(state);
+                    return vec![Effect::RefreshSessions {
+                        query: String::new(),
+                    }];
+                }
+                state.sidebar_open = false;
+                state.composer_focused = true;
+                Vec::new()
+            }
+            Key::CtrlB | Key::Char('q') => {
                 state.sidebar_open = false;
                 state.composer_focused = true;
                 Vec::new()
@@ -4336,7 +4399,17 @@ fn sidebar_key(state: &mut AppState, key: Key) -> Vec<Effect> {
                 }
                 Vec::new()
             }
-            Key::Char('/') | Key::CtrlF => {
+            Key::Char('/') => {
+                // A slash always starts a command: send it to the composer
+                // instead of turning "/new" into a filter for "new" that hides
+                // the conversation. Ctrl+F is the deliberate search.
+                state.composer_focused = true;
+                state.composer.insert("/");
+                state.slash_selected = 0;
+                state.suggestions_dismissed = false;
+                Vec::new()
+            }
+            Key::CtrlF => {
                 state.sidebar_mode = SidebarMode::Search;
                 state.sidebar_search.clear();
                 Vec::new()
@@ -4554,13 +4627,54 @@ pub fn start_new_conversation(state: &mut AppState) -> bool {
     state.suggestions_dismissed = false;
     state.palette_open = false;
     state.last_click = None;
+    // A filter typed for the previous conversation is stale in a new one.
+    clear_sidebar_filter(state);
     state.sidebar_new_selected = state.sidebar_open;
-    // Agent presentation belongs to the detached conversation too.
+    // Agent presentation belongs to the detached conversation too: a stale
+    // outcome, usage, evidence, timing or progress from the previous
+    // conversation must never appear beside the new one.
     state.agent_active = None;
     state.agent_state = None;
     state.agent_started_ms = None;
     state.agent_answer_open = false;
+    state.agent_progress = None;
+    state.agent_tool_label = None;
+    state.agent_tool_stream = None;
+    state.agent_first_event_ms = None;
+    state.agent_first_text_ms = None;
+    state.agent_render_latency_ms = None;
+    state.pending_repair = None;
+    state.request_started_ms = None;
+    state.last_request_elapsed_ms = None;
+    state.last_task_outcome = None;
+    state.last_agent_run = None;
+    state.last_agent_evidence.clear();
+    state.agent_usage = crate::provider::UsageAccumulator::default();
+    state.last_verification = None;
+    // A notice belonged to the previous conversation's run.
+    state.notice = None;
     true
+}
+
+/// Clear the sidebar filter while keeping the highlighted conversation the
+/// same one: the selection is an identity, not a row number.
+fn clear_sidebar_filter(state: &mut AppState) {
+    let selected_id = state
+        .filtered_sessions()
+        .get(state.sidebar_selected)
+        .map(|session| session.id.clone());
+    state.sidebar_search.clear();
+    state.sidebar_mode = SidebarMode::Browse;
+    if let Some(id) = selected_id {
+        if let Some(index) = state
+            .filtered_sessions()
+            .iter()
+            .position(|session| session.id == id)
+        {
+            state.sidebar_selected = index;
+        }
+    }
+    normalize_sidebar(state);
 }
 
 /// Conversation context for the next provider request. Cancelled partial
@@ -4644,6 +4758,21 @@ fn chat_send(state: &mut AppState) -> Vec<Effect> {
             ),
         );
         return Vec::new();
+    }
+    // "Fix A but do not modify any files" asks for two incompatible things.
+    // The terminal asks before anything runs; the draft stays editable.
+    if state.project_access == ProjectAccess::Trusted {
+        let intent = crate::agent::edit_intent(&text);
+        if intent.is_conflict() {
+            state.notify(
+                NoticeKind::Warning,
+                format!(
+                    "This request asks for a change (\"{}\") and also says not to modify files. Clarify which one you mean; nothing was sent.",
+                    intent.verb.unwrap_or("edit")
+                ),
+            );
+            return Vec::new();
+        }
     }
     let request_id = state.next_request_id;
     state.next_request_id += 1;
@@ -4755,8 +4884,12 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
                     NoticeKind::Success,
                     "Conversation cleared and detached. The previous conversation stays saved; /chats can reopen it, and only deleting removes it.",
                 );
+                vec![Effect::RefreshSessions {
+                    query: String::new(),
+                }]
+            } else {
+                Vec::new()
             }
-            Vec::new()
         }
         Some("/new") => {
             // Never submits a pending draft and never mixes request histories:
@@ -4771,8 +4904,12 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
                         "New conversation."
                     },
                 );
+                vec![Effect::RefreshSessions {
+                    query: String::new(),
+                }]
+            } else {
+                Vec::new()
             }
-            Vec::new()
         }
         Some("/status") => {
             let usage = state
@@ -5041,9 +5178,12 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
             use crate::session_store::HistoryMode;
             match argument {
                 "" => {
-                    // The sidebar is where storage status is visible.
+                    // The sidebar is where storage status is visible. Opening
+                    // the unfiltered history view clears a stale filter from an
+                    // earlier search instead of silently hiding conversations.
                     state.sidebar_open = true;
                     state.composer_focused = false;
+                    clear_sidebar_filter(state);
                     let (history_override, _) =
                         crate::tui::preferences::Preferences::env_overridden();
                     let override_note = if history_override {
@@ -5070,7 +5210,7 @@ fn execute_command(state: &mut AppState, text: &str) -> Vec<Effect> {
                         ),
                     );
                     vec![Effect::RefreshSessions {
-                        query: state.sidebar_search.trimmed(),
+                        query: String::new(),
                     }]
                 }
                 "on" => vec![
@@ -6843,8 +6983,8 @@ fn finish_agent(state: &mut AppState, request_id: u64, outcome: &AgentOutcome) -
         };
         let text = match outcome.task {
             crate::agent::TaskOutcome::NoChanges => String::from(
-                "no changes made · the model inspected the project but proposed no edit. \
-                 Next: make the request more specific, or ask it to explain what it found.",
+                "no changes made · next: make the request more specific, or ask it to explain \
+                 what it found (the model inspected the project but proposed no edit).",
             ),
             _ => format!(
                 "{} · the model turn {}.",
@@ -7296,6 +7436,9 @@ fn chat_key(state: &mut AppState, key: Key) -> Vec<Effect> {
     if key == Key::CtrlN {
         if start_new_conversation(state) {
             state.notify(NoticeKind::Info, "New conversation.");
+            return vec![Effect::RefreshSessions {
+                query: String::new(),
+            }];
         }
         return Vec::new();
     }
@@ -8112,7 +8255,12 @@ mod tests {
         app.last_usage = Some(crate::provider::Usage::default());
         app.scroll_top = 40;
         let effects = send_message(&mut app, "/clear");
-        assert!(effects.is_empty());
+        assert!(
+            effects
+                .iter()
+                .all(|effect| matches!(effect, Effect::RefreshSessions { .. })),
+            "nothing may be sent or saved, only the sidebar refresh: {effects:?}"
+        );
         assert!(
             app.active_session.is_none(),
             "detached from the stored session"
@@ -8692,7 +8840,12 @@ mod tests {
         }
         let effects = reduce(&mut app, AppEvent::Key(Key::Enter));
         assert!(!app.palette_open);
-        assert!(effects.is_empty());
+        assert!(
+            effects
+                .iter()
+                .all(|effect| matches!(effect, Effect::RefreshSessions { .. })),
+            "a local command only refreshes the sidebar: {effects:?}"
+        );
         assert!(app.notice_text().unwrap_or("").contains("cleared"));
     }
 
@@ -8751,7 +8904,12 @@ mod tests {
         send_message(&mut app, "first question");
         finish(&mut app, 1, ChatOutcome::Completed);
         let effects = send_message(&mut app, "/new keep this draft?");
-        assert!(effects.is_empty(), "no model request is made");
+        assert!(
+            effects
+                .iter()
+                .all(|effect| matches!(effect, Effect::RefreshSessions { .. })),
+            "no model request is made: {effects:?}"
+        );
         assert!(app.transcript.is_empty(), "transcript restarts");
         assert_eq!(app.chat_phase, ChatPhase::Idle);
         let effects = send_message(&mut app, "second question");
@@ -9777,6 +9935,122 @@ mod tests {
     }
 
     #[test]
+    fn a_new_conversation_drops_the_previous_runs_presentation() {
+        let mut app = agent_state(51);
+        app.agent_generation = app.conversation_generation;
+        let mut outcome = answer_outcome("I only read the files.");
+        outcome.task = crate::agent::TaskOutcome::NoChanges;
+        feed_agent(&mut app, 51, AgentEvent::Finished(Box::new(outcome)));
+        assert_eq!(
+            app.last_task_outcome,
+            Some(crate::agent::TaskOutcome::NoChanges)
+        );
+        app.agent_usage.reports = 2;
+        app.agent_usage.prompt_tokens = Some(10);
+        app.last_agent_evidence = vec![String::from("E1 = read src/lib.rs")];
+        app.last_request_elapsed_ms = Some(1_234);
+        app.agent_progress = Some(crate::agent::ProgressUpdate {
+            request: 3,
+            remaining_ms: Some(1_000),
+            detail: String::from("reading"),
+        });
+        app.agent_first_text_ms = Some(10);
+        app.agent_tool_label = Some(String::from("reading src/lib.rs"));
+        app.sidebar_search = TextBuffer::with_text("new");
+        app.notify(NoticeKind::Warning, "old run");
+        let request_id = app.next_request_id;
+        let connection = app.connection.label.clone();
+        let trusted = app.project_access;
+
+        reduce(&mut app, AppEvent::Key(Key::CtrlN));
+
+        assert_eq!(app.last_task_outcome, None, "no stale outcome");
+        assert_eq!(app.agent_usage.reports, 0, "no stale token counts");
+        assert!(app.agent_usage.prompt_tokens.is_none());
+        assert!(app.last_agent_run.is_none());
+        assert!(app.last_agent_evidence.is_empty());
+        assert_eq!(app.last_request_elapsed_ms, None);
+        assert_eq!(app.agent_progress, None);
+        assert_eq!(app.agent_first_text_ms, None);
+        assert_eq!(app.agent_tool_label, None);
+        assert!(app.sidebar_search.trimmed().is_empty(), "stale filter");
+        assert_ne!(
+            app.notice.as_ref().map(|notice| notice.text.as_str()),
+            Some("old run")
+        );
+        // Process-wide state keeps its scope.
+        assert_eq!(app.next_request_id, request_id, "IDs stay monotonic");
+        assert_eq!(app.connection.label, connection, "credentials persist");
+        assert_eq!(app.project_access, trusted, "workspace policy persists");
+    }
+
+    #[test]
+    fn a_slash_in_the_sidebar_goes_to_the_composer_not_the_filter() {
+        let mut app = chat_state();
+        app.sessions = vec![stored(0, 0), stored(1, 0)];
+        reduce(&mut app, AppEvent::Key(Key::CtrlB));
+        assert!(app.sidebar_open && !app.composer_focused);
+        // "/new" typed while browsing must not become the filter "new"
+        // that hides the conversation.
+        for character in "/new".chars() {
+            reduce(&mut app, AppEvent::Key(Key::Char(character)));
+        }
+        assert_eq!(app.sidebar_search.text(), "", "the filter is untouched");
+        assert_eq!(app.sidebar_mode, SidebarMode::Browse);
+        assert!(app.composer_focused);
+        assert_eq!(app.composer.text(), "/new");
+        assert_eq!(app.filtered_sessions().len(), 2, "nothing is hidden");
+    }
+
+    #[test]
+    fn pasting_into_an_active_sidebar_search_edits_the_filter_not_the_composer() {
+        let mut app = chat_state();
+        app.sessions = vec![stored(0, 0), stored(1, 0)];
+        app.sidebar_open = true;
+        app.composer_focused = false;
+        app.sidebar_mode = SidebarMode::Search;
+        reduce(&mut app, AppEvent::Paste(String::from("chat 1")));
+        assert_eq!(app.sidebar_search.text(), "chat 1");
+        assert!(app.composer.is_empty(), "the hidden composer is untouched");
+        assert_eq!(app.filtered_sessions().len(), 1);
+    }
+
+    #[test]
+    fn escape_clears_an_applied_filter_before_closing_the_sidebar() {
+        let mut app = chat_state();
+        app.sessions = vec![stored(0, 0), stored(1, 0)];
+        app.sidebar_open = true;
+        app.composer_focused = false;
+        app.sidebar_search = TextBuffer::with_text("chat 1");
+        app.sidebar_mode = SidebarMode::Browse;
+        normalize_sidebar(&mut app);
+
+        let effects = reduce(&mut app, AppEvent::Key(Key::Esc));
+        assert!(app.sidebar_open, "the filter is cleared first");
+        assert!(app.sidebar_search.trimmed().is_empty());
+        assert!(matches!(&effects[0], Effect::RefreshSessions { query } if query.is_empty()));
+
+        reduce(&mut app, AppEvent::Key(Key::Esc));
+        assert!(!app.sidebar_open, "a second Escape closes the sidebar");
+    }
+
+    #[test]
+    fn history_view_clears_a_stale_filter_and_refreshes_unfiltered() {
+        let mut app = chat_state();
+        app.sidebar_search = TextBuffer::with_text("new");
+        app.sidebar_mode = SidebarMode::Browse;
+        let effects = send_message(&mut app, "/history");
+        assert!(app.sidebar_search.trimmed().is_empty());
+        assert_eq!(app.sidebar_mode, SidebarMode::Browse);
+        assert!(
+            effects.iter().any(
+                |effect| matches!(effect, Effect::RefreshSessions { query } if query.is_empty())
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
     fn approval_prompt_is_modal_and_resolves_a_decision() {
         let mut app = agent_state(5);
         let request = ApprovalRequest::new(
@@ -10513,6 +10787,18 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn a_contradictory_request_is_clarified_before_it_is_sent() {
+        let dir = temp_project("conflict");
+        let mut app = trusted_state(&dir);
+        let text = "Fix the bug but do not modify any files.";
+        let effects = send_message(&mut app, text);
+        assert!(effects.is_empty(), "nothing is dispatched: {effects:?}");
+        assert_eq!(app.composer.text(), text, "the draft stays editable");
+        assert!(app.notice_text().unwrap_or("").contains("Clarify"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     // ---- Workspace management ----
 
     fn handle(dir: &std::path::Path) -> crate::project::WorkspaceHandle {
@@ -10552,7 +10838,11 @@ mod tests {
             "provider sharing resets"
         );
         assert!(app.transcript.is_empty());
-        assert!(app.composer.is_empty());
+        assert_eq!(
+            app.composer.text(),
+            "unfinished draft",
+            "the draft is kept for review, never sent"
+        );
         assert!(app.tool_output.is_none());
         assert!(app.last_agent_run.is_none());
         assert!(app.sessions.is_empty());
@@ -10571,8 +10861,8 @@ mod tests {
             "the credential survives"
         );
         assert!(
-            app.notice_text().unwrap().contains("draft"),
-            "loss is announced"
+            app.notice_text().unwrap().contains("kept"),
+            "the kept draft is announced"
         );
         std::fs::remove_dir_all(&first).ok();
         std::fs::remove_dir_all(&second).ok();
