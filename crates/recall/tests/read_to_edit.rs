@@ -138,6 +138,8 @@ enum Turn {
         verification: Vec<&'static str>,
         any_digest: bool,
     },
+    /// Create new files: no expected digest, because there is nothing to read.
+    Create(Vec<(String, String)>),
     Answer(String),
 }
 
@@ -271,6 +273,28 @@ impl AgentTransport for ObservationProvider {
                 (String::new(), vec![call])
             }
             Turn::Answer(text) => (text, Vec::new()),
+            Turn::Create(files) => {
+                let patches: Vec<serde_json::Value> = files
+                    .iter()
+                    .map(|(path, content)| {
+                        serde_json::json!({
+                            "path": path,
+                            "content": content,
+                            "expected_sha256": null,
+                        })
+                    })
+                    .collect();
+                let call = RawToolCall {
+                    id: call_id(),
+                    name: String::from("propose_file_edits"),
+                    arguments: serde_json::json!({
+                        "patches": patches,
+                        "verification": [],
+                    })
+                    .to_string(),
+                };
+                (String::new(), vec![call])
+            }
         };
         if self.profile.capabilities.native_tool_calling {
             return Ok(AgentModelReply {
@@ -956,6 +980,47 @@ async fn calculator_acceptance_reads_repairs_verifies_and_applies() {
     assert!(
         summary.contains("9 passed") || summary.contains("9 passed; 0 failed"),
         "all nine tests ran: {summary}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_new_file_is_created_and_an_existing_file_modified_in_reviewed_proposals() {
+    let dir = unique_dir("create-modify");
+    std::fs::write(dir.join("src/lib.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
+    let transport = ObservationProvider::new(
+        ProviderProfile::subq_savant_1_4(),
+        vec![
+            Turn::Read(read_call("src/lib.rs")),
+            Turn::Edit {
+                contents: vec![(
+                    String::from("src/lib.rs"),
+                    String::from("pub fn value() -> u8 { 2 }\n"),
+                )],
+                verification: Vec::new(),
+                any_digest: false,
+            },
+            Turn::Create(vec![(
+                String::from("src/extra.rs"),
+                String::from("pub fn extra() -> u8 { 7 }\n"),
+            )]),
+            Turn::Answer(String::from("Done.")),
+        ],
+    );
+    let setup = RunSetup::unverified(
+        vec![vec![PatchDecision::Apply], vec![PatchDecision::Apply]],
+        vec![vec![PatchDecision::Apply], vec![PatchDecision::Apply]],
+    );
+    let (outcome, _events) = drive(&dir, &transport, setup, None).await;
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+        "pub fn value() -> u8 { 2 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/extra.rs")).unwrap(),
+        "pub fn extra() -> u8 { 7 }\n",
+        "a new file is created with exactly the reviewed bytes"
     );
     std::fs::remove_dir_all(&dir).ok();
 }
