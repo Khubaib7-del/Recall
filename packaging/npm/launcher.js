@@ -7,11 +7,12 @@
 const { spawn } = require("node:child_process");
 
 // One entry per platform package the release workflow can produce. The key is
-// Node's <platform>-<arch>; the suffix completes the package name.
+// Node's <platform>-<arch>; the suffix completes the package name. A platform
+// appears here only when a native artifact is actually built and tested for
+// it - Linux ARM64 and Windows ARM64 are not shipped.
 const PLATFORMS = {
   "win32-x64": { suffix: "win32-x64-msvc", binary: "recall.exe" },
   "linux-x64": { suffix: "linux-x64-gnu", binary: "recall" },
-  "linux-arm64": { suffix: "linux-arm64-gnu", binary: "recall" },
   "darwin-x64": { suffix: "darwin-x64", binary: "recall" },
   "darwin-arm64": { suffix: "darwin-arm64", binary: "recall" },
 };
