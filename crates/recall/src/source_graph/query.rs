@@ -472,6 +472,20 @@ fn file_of_node_id(id: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Explain a missing match honestly. An index with no source files cannot
+/// match anything - that is different from a name that is simply not there.
+fn empty_index_note(graph: &SourceGraph) -> Option<String> {
+    let files = graph
+        .nodes()
+        .filter(|node| node.kind == SymbolKind::File)
+        .count();
+    (files == 0).then(|| {
+        String::from(
+            "no source files are indexed in this workspace, so nothing can match; open a project folder that contains source files",
+        )
+    })
+}
+
 /// What naming one target established.
 struct Target<'a> {
     resolution: Resolution,
@@ -669,11 +683,16 @@ fn symbols_result(index: &SourceIndex, text: &str, limit: usize) -> AtlasResult 
     } else {
         let exact = graph.find_symbols(text, limit);
         let (matches, resolution, reason) = if exact.is_empty() {
-            (
-                graph.search_symbols(text, limit),
-                Resolution::Heuristic,
-                "substring match on names and paths, not a definition lookup",
-            )
+            let fuzzy = graph.search_symbols(text, limit);
+            if fuzzy.is_empty() {
+                (fuzzy, Resolution::None, "")
+            } else {
+                (
+                    fuzzy,
+                    Resolution::Heuristic,
+                    "substring match on names and paths, not a definition lookup",
+                )
+            }
         } else if exact.len() == 1 {
             (
                 exact,
@@ -692,7 +711,15 @@ fn symbols_result(index: &SourceIndex, text: &str, limit: usize) -> AtlasResult 
             .map(|node| AtlasSymbol::from_node(node))
             .collect();
         result.resolution = resolution;
-        result.notes.push(reason.to_string());
+        if resolution == Resolution::None {
+            result
+                .notes
+                .push(empty_index_note(graph).unwrap_or_else(|| {
+                    String::from("no symbol matched; try a shorter name or a path fragment")
+                }));
+        } else {
+            result.notes.push(reason.to_string());
+        }
     }
     if result.symbols.len() >= limit {
         result.truncated = true;
@@ -837,9 +864,10 @@ fn relation_result(
         .collect();
     let Some(node) = found.node else {
         if found.resolution == Resolution::None {
-            result
-                .notes
-                .push(String::from("no symbol matched; try a shorter name"));
+            result.notes.push(
+                empty_index_note(graph)
+                    .unwrap_or_else(|| String::from("no symbol matched; try a shorter name")),
+            );
         } else {
             result.notes.push(String::from(
                 "several symbols matched and none was chosen; repeat with one qualified path from the list",
@@ -992,9 +1020,9 @@ fn inspect_result(
         .collect();
     let Some(node) = found.node else {
         match found.resolution {
-            Resolution::None => result
-                .notes
-                .push(String::from("no symbol matched; try /atlas symbols <text>")),
+            Resolution::None => result.notes.push(empty_index_note(graph).unwrap_or_else(|| {
+                String::from("no symbol matched; try /atlas symbols <text>")
+            })),
             _ => result.notes.push(String::from(
                 "several symbols matched and none was chosen; repeat with one qualified path from the list",
             )),

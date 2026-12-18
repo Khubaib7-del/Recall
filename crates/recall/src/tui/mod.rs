@@ -1807,6 +1807,8 @@ mod tests {
     use crate::auth::{FakeStore, Secret};
     use crate::tui::clipboard::FakeClipboard;
 
+    mod acceptance;
+
     fn clipboard() -> FakeClipboard {
         FakeClipboard::default()
     }

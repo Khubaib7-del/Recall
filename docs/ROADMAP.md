@@ -9,16 +9,15 @@ testable and useful.
 ## Where we are
 
 `v0.2.0-alpha.1` is the latest published preview. The main branch through
-PR #35 (`59d3d43`) includes project tools, reviewed edits, process containment
+PR #38 (`d1b2ddd`) includes project tools, reviewed edits, process containment
 with typed execution approvals, offline Rust graph queries, local packaging
 preparation, agent-driven verification with bounded repair and a separate
 final write approval, recovery checkpoints with an explicit `/recover`
-prompt, a measured activity line, and Atlas in the agent and the terminal
-(Windows isolation remains unavailable and is refused). PR #36 is a
-stabilization pass over everything shipped so far - budget-aware completion,
-evidence reuse, streaming and clock correctness, tool diagnostics and a
-pre-release audit - before the CLI is distributed through PowerShell, npm and
-crates.io. Public live evidence is pending.
+prompt, a measured activity line, Atlas in the agent and the terminal, and the
+privacy, integrity and terminal-performance stabilization passes (Windows
+isolation remains unavailable and is refused). PR #39 corrects the interaction
+regressions found in real Windows acceptance and runs the integrated engine
+acceptance before distribution. Public live evidence is pending.
 
 | # | Milestone | Status | Exit condition |
 |---|---|---|---|
@@ -93,8 +92,9 @@ numbers change. The capability table above has its own numbering.
 | 34 | Checkpoints | Merged | Resume after interruption without repeating a write. |
 | 35 | Atlas in chat | Merged (#35) | Ask for callers and dependencies in natural language, or use `/atlas`; cite current source spans, disclose ambiguity and keep trust and sharing separate. |
 | 36 | Stabilization and audit | This PR | Budget-aware completion, evidence reuse, truthful clocks and diagnostics; a comprehensive audit of PRs #1-35 with release-blocking findings classified. |
-| 37-39 | Remaining stabilization | Next | TUI/interaction, engine integrity and security corrections from the audit, then a release candidate with distribution readiness. |
-| 40+ | Deferred milestones | Planned | Durable jobs, reconciliation, rewind, resource accounting and fault injection resume in order after distribution. |
+| 37-39 | Remaining stabilization | This PR | TUI/interaction, engine integrity and security corrections from the audit, then Windows interaction regressions plus the integrated engine acceptance. |
+| 40 | Distribution readiness | Next | Version policy, npm platform metadata, MSRV CI and release preparation. |
+| 41+ | Deferred milestones | Planned | Durable jobs, reconciliation, rewind, resource accounting and fault injection resume in order after distribution. |
 | 41–43 | Project memory | Persistent Atlas, reuse before writing and change-impact analysis, respectively. |
 
 The first packaged preview is targeted after the Atlas chat milestone.

@@ -2541,6 +2541,60 @@ async fn an_edit_request_with_only_reads_reports_no_changes() {
 }
 
 #[tokio::test]
+async fn a_read_only_investigation_that_answers_is_completed_not_no_changes() {
+    // The recorded prompt: an investigation ending in "Do not modify any files".
+    let harness = Harness::new("readonly").asking(
+        "Investigate how sessions are stored. Use the project tools.\n\nDo not modify any files.",
+    );
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![read_call("src/session_store.rs")]),
+        ScriptedReply::Answer(String::from(
+            "History is stored in src/session_store.rs [E1].",
+        )),
+    ]);
+    let (outcome, _events) = harness
+        .run_with(&transport, session_consent(), Vec::new(), limits())
+        .await;
+    // A diagnostic answer to a read-only request is a completed task, not a
+    // failed edit.
+    assert_eq!(outcome.stop, AgentStopReason::Completed);
+    assert_eq!(outcome.task, TaskOutcome::Completed);
+    assert!(outcome.task.is_success());
+}
+
+#[tokio::test]
+async fn a_read_only_request_refuses_a_proposed_edit_at_the_host() {
+    let harness = Harness::new("readonly-refuse")
+        .asking("Explain how the parser works. Do not modify any files.");
+    let transport = ScriptedTransport::native(vec![
+        ScriptedReply::Calls(vec![edit_call("src/main.rs", "fn main() {}\n", None)]),
+        ScriptedReply::Answer(String::from("The parser splits the input into tokens.")),
+    ]);
+    let (outcome, _events) = harness
+        .run_with(&transport, session_consent(), Vec::new(), limits())
+        .await;
+    // The mutation never ran, no edit observation exists, and the refusal was
+    // told to the model in the conversation.
+    assert!(
+        outcome
+            .observations
+            .iter()
+            .all(|observation| observation.outcome.edit.is_none()),
+        "a read-only request must not stage an edit"
+    );
+    let requests = transport.requests();
+    assert!(requests.iter().skip(1).any(|request| {
+        request.messages.iter().any(|message| {
+            matches!(
+                message,
+                AgentMessage::ToolResult { content, .. } if content.contains("[read-only]")
+            )
+        })
+    }));
+    assert_eq!(outcome.task, TaskOutcome::Completed);
+}
+
+#[tokio::test]
 async fn an_ordinary_question_after_reads_still_completes() {
     let harness = Harness::new("qa");
     let transport = ScriptedTransport::native(vec![
