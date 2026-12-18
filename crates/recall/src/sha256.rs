@@ -21,8 +21,8 @@ const H0: [u32; 8] = [
 
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for (i, chunk) in block.chunks_exact(4).enumerate() {
-        w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes(*chunk);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -60,13 +60,10 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
 
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut state = H0;
-    let mut chunks = data.chunks_exact(64);
-    for block in &mut chunks {
-        let mut b = [0u8; 64];
-        b.copy_from_slice(block);
-        compress(&mut state, &b);
+    let (blocks, remainder) = data.as_chunks::<64>();
+    for block in blocks {
+        compress(&mut state, block);
     }
-    let remainder = chunks.remainder();
     let mut tail = Vec::with_capacity(128);
     tail.extend_from_slice(remainder);
     tail.push(0x80);
@@ -74,10 +71,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
         tail.push(0);
     }
     tail.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-    for block in tail.chunks_exact(64) {
-        let mut b = [0u8; 64];
-        b.copy_from_slice(block);
-        compress(&mut state, &b);
+    for block in tail.as_chunks::<64>().0 {
+        compress(&mut state, block);
     }
     state.iter().map(|word| format!("{word:08x}")).collect()
 }
