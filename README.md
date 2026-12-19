@@ -21,13 +21,18 @@ Recall treats that as an engineering problem. Evidence is tied to the exact snap
 
 ## Demonstration
 
+Five tickets should cost $100. The code charges $125. Watch Recall and SubQ Savant fix `ticket_total`, run Cargo on a staged copy and wait for approval before writing the change. All three tests pass in the checkout.
+
 <p align="center">
-  <a href="docs/media/recall-demo.mp4"><img src="docs/media/recall-demo-poster.png" alt="Recall's apply review: a verified ticket-pricing patch with its Cargo test receipt" width="100%"></a>
+  <a href="docs/media/recall-demo.mp4">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/recall-demo-poster.png">
+      <img src="docs/media/recall-demo-preview.gif" alt="Recall proposes the group discount, shows the verified patch for approval and applies it. All three Rust tests pass." width="100%">
+    </picture>
+  </a>
 </p>
 
-<p align="center"><sub>60 s · a real Savant session on Windows · click the poster to open the video file</sub></p>
-
-The recording follows one change end to end: two failing tests in a Rust ticket-pricing project, a request to fix `ticket_total` without touching the tests, the proposed diff, separate approvals for sharing content, running Cargo and applying the patch, then three passing tests and a clean Clippy run.
+<p align="center"><a href="docs/media/recall-demo.mp4"><strong>Open the full demo (1:01)</strong></a> · Windows · <a href="docs/media/recall-demo-poster.png">Still image</a></p>
 
 ## Installation
 
