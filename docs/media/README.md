@@ -8,13 +8,13 @@ after the section of the README that uses it.
 
 | File | What it is | Source |
 |---|---|---|
+| `recall-demo-preview.gif` | 15 s looping preview, 960×540, 6 fps | Selected excerpts of `recall-demo.mp4` at double speed |
 | `recall-demo.mp4` | 60.6 s edited demonstration, 1920x1080, 30 fps, H.264, 1.63 MB | The owner's recorded Windows session, edited for time |
 | `recall-demo-poster.png` | 1920x1080 still from the demonstration (the apply review with the verification receipt) | A frame of `recall-demo.mp4` |
 
-The README shows the poster and links it to the video file. GitHub Markdown
-does not embed a committed video inline, so no inline playback is claimed: the
-link opens the committed video file on GitHub, where it can be downloaded or
-played by the viewer if the browser supports it.
+The README links the preview and its caption to the full MP4. Viewers that
+honor the reduced-motion media query show the poster instead. A separate
+link opens the still image directly.
 
 ## What the demonstration shows
 
